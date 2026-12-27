@@ -1303,6 +1303,7 @@ dependencies = [
  "winres",
  "xmltree",
  "xxhash-rust",
+ "zeroize",
  "zip",
  "zstd 0.14.0",
 ]

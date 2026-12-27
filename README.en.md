@@ -9,7 +9,9 @@ The current generation is a native desktop application: Tauri, WebView, Vite and
 are no longer part of the main UI path.
 
 > Platform status: Windows 10/11 is the primary supported platform. Linux is in testing
-> (GDK games can run through Proton/Wine, but Xbox achievements and presence are incomplete).
+> (GDK games run through Proton/Wine, with managed Xbox profiles, gamer pictures, presence,
+> friends and achievements supplied by the Rust runtime; Realms availability still depends on
+> the account subscription, game version and Microsoft services).
 > macOS support is in the planning and technical specification phase; application support is not yet available.
 
 ## Status
@@ -18,7 +20,7 @@ are no longer part of the main UI path.
 | --- | --- |
 | UI | Native GPUI, no WebView |
 | Primary platform | Windows 10 / Windows 11 |
-| Linux | Testing: Proton/Wine GDK launch works; achievements/presence incomplete |
+| Linux | Testing: Proton/Wine GDK launch works; managed Xbox profiles, presence, friends and achievements are available |
 | macOS | Planning and technical specification phase; application support not yet available |
 | Rendering | GPUI nova-gfx path: DX11, DX12, Vulkan, OpenGL 4.5 on Windows (default DX11); Vulkan + OpenGL on Linux (default Vulkan) |
 | Plugins | WASM sandbox, plugin API `1.0.0`, manifest schema `1` |
@@ -31,10 +33,10 @@ are no longer part of the main UI path.
   accounts alongside the Windows system account. The selected GDK player's data directory follows
   account changes.
 - Xbox profiles, gamer pictures, presence, friends and achievements have been restored for managed
-  accounts on Windows Win32 GDK. Availability depends on the game version, account permissions and
-  network connectivity.
-- Opt-in custom cloud saves for Windows Win32 GDK (testing), and independent incremental world
-  backups using HTTPS WebDAV, S3-compatible storage or a sync folder.
+  accounts on Windows Win32 GDK and Linux Proton/Wine GDK paths. Availability depends on the game
+  version, account permissions and network connectivity.
+- Opt-in custom cloud saves for Windows Win32 GDK and Linux Proton (testing), and independent
+  incremental world backups using HTTPS WebDAV, S3-compatible storage or a sync folder.
 - CurseForge browsing/import and management of mods, resource packs, behavior packs, maps,
   screenshots and servers.
 - Skin management and previews, including 4D/custom geometry skins.
@@ -63,8 +65,27 @@ are no longer part of the main UI path.
 - Windows system accounts continue to use Microsoft's official sign-in. BMCBL-managed accounts
   support verified game sessions on Windows Win32 GDK, including session revalidation and updates
   in compatible running games. UWP / AppContainer does not support BLoader-managed sessions.
-- Linux GDK login is provided through WineGDK / Proton. RoundMCDev / UMU is the currently
-  documented supported login path; achievements and presence on Linux remain in testing.
+- Linux reuses the same managed multi-account session data through the UMU
+  (RoundMCDev GDK-Proton) runner. The launcher pre-fills a small one-time bootstrap frame
+  (a local abstract Unix socket name plus a random key) into an anonymous stderr pipe;
+  BLoader reopens its own fd 2 read-only through procfs inside the Wine process, reads the
+  bootstrap frame, receives the full session frame over the abstract Unix socket after a
+  same-user and one-time-key check, drains runner stderr, and forwards the session in-process
+  to the Rust `xgameruntime.dll` downloaded from the BMCBL/xgameruntime GitHub release by the launcher (SHA-256 verified and cached after the first network fetch); refresh tokens are no longer
+  written to the Wine registry, environment variables, command line or temporary files. The
+  runtime implements XUser login and user state, token signing (including the achievements
+  XSTS token), XGame, XSystem, XNetworking and XThreading so Xbox profiles, presence, friends
+  and achievements can be read on Linux. Online availability still depends on account
+  permissions, network and game version. Minecraft's own temporary cache is cleaned before
+  launch and its CRT standard streams are not rebound during startup to avoid startup hangs,
+  and the runtime clears the Xbox presence record when the game window closes or the process
+  exits. Other ProtonGDK sources do not enable this login path yet.
+- BLoader includes a Persona delisted-piece repair. When a saved character references a
+  marketplace piece the catalog can no longer resolve, the game falls back to a default cast for
+  the whole appearance. Using the game's own single-piece catalog searches, the loader rewrites the
+  local appearance response to omit these unobtainable pieces without writing account data. It
+  remembers them in the loader cache `cache/persona-unresolvable.json` and probes again after 30
+  days.
 - Official Xbox cloud sync depends on the game version and Microsoft services. It is independent
   of BMCBL's custom cloud saves.
 
@@ -73,9 +94,12 @@ are no longer part of the main UI path.
 - Use Cloud Save Settings to manage, test and switch named storage profiles for HTTPS WebDAV,
   S3-compatible object storage, or a local sync folder. Remote credentials are kept in the system
   credential store.
-- Enable the BLoader custom cloud save provider in a Windows Win32 GDK instance's settings to let
-  compatible games read and write saves using the selected storage. This feature is opt-in and
-  remains in testing; per-player storage isolation is enabled by default.
+- Enable the BLoader custom cloud save provider in a Windows Win32 GDK or Linux Proton instance's
+  settings to let compatible games read and write saves using the selected storage. This feature is
+  opt-in and remains in testing; per-player storage isolation is enabled by default. On Linux the
+  sealed credentials for remote storage travel to BLoader over the one-time managed session channel
+  and are opened in-process; nothing is written to the Wine registry, environment or files, and sync
+  folders are handed over as Wine `Z:` paths.
 - Open Maps → Cloud Saves in an instance to browse remote custom saves, export copies and back
   them up without starting the game. Local official Xbox WGS cache copies can also be read and
   exported; BMCBL does not directly access or modify official saves on Microsoft's cloud.

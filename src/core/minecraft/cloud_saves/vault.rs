@@ -112,6 +112,25 @@ pub(super) fn load(profile: &Profile) -> Result<Option<Connection>> {
     }
 }
 
+/// Key and sealed record straight from the vault, without opening them, for a
+/// loader that runs under a different OS keyring.
+#[cfg(target_os = "linux")]
+pub(super) fn sealed_material(profile: &Profile) -> Result<Option<super::SealedMaterial>> {
+    let vault = Vault::new(profile)?;
+    let record = match vault.record.get_secret() {
+        Ok(bytes) => Zeroizing::new(bytes),
+        Err(Error::NoEntry) => return Ok(None),
+        Err(_) => return Err(Failure::Authentication),
+    };
+    let key = Zeroizing::new(
+        vault
+            .key
+            .get_secret()
+            .map_err(|_| Failure::Authentication)?,
+    );
+    Ok(Some(super::SealedMaterial { key, record }))
+}
+
 impl Profile {
     pub(crate) fn remember(&self, connection: Option<&Connection>) -> Result<()> {
         if matches!(self.destination, Destination::Folder(_)) {

@@ -13,6 +13,8 @@ pub mod preflight;
 pub mod start;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 pub mod task;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod xgameruntime;
 pub(crate) use task::start_launch_task_observed;
 pub use task::LaunchRequest;
 #[cfg(target_os = "linux")]

@@ -517,6 +517,15 @@ fn run_headless_launch(runtime: &AppRuntime, context: &DirectLaunchContext) -> R
             .map_err(anyhow::Error::msg)?;
     }
 
+    // On Linux the managed Xbox session is served over an in-process private
+    // socket; wait for that one-shot handoff before the headless process exits.
+    #[cfg(target_os = "linux")]
+    if result.is_ok() {
+        runtime
+            .block_on(launch.wait_for_handoff())
+            .map_err(anyhow::Error::msg)?;
+    }
+
     crate::config::settings::flush_now();
     crate::utils::log_manager::flush_async_logs_now();
     result

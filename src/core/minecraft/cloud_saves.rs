@@ -67,6 +67,65 @@ pub(crate) fn apply_storage(
     Ok(())
 }
 
+/// Key and sealed record exactly as the vault stores them, for a loader that
+/// cannot read this OS keyring. It opens the record with the same
+/// storage-bound AAD it uses for its own vault; plaintext never leaves here.
+#[cfg(target_os = "linux")]
+pub(crate) struct SealedMaterial {
+    key: Zeroizing<Vec<u8>>,
+    record: Zeroizing<Vec<u8>>,
+}
+
+#[cfg(target_os = "linux")]
+impl SealedMaterial {
+    const KEY_FIELD: &'static str = "cloud_saves_key_b64";
+    const RECORD_FIELD: &'static str = "cloud_saves_record_b64";
+
+    /// Session document fields carrying the sealed record over the loader's
+    /// one-shot session channel.
+    pub(crate) fn session_fields(&self) -> [(String, serde_json::Value); 2] {
+        use base64::Engine as _;
+        let encode = |bytes: &[u8]| {
+            serde_json::Value::String(base64::engine::general_purpose::STANDARD.encode(bytes))
+        };
+        [
+            (Self::KEY_FIELD.to_owned(), encode(&self.key)),
+            (Self::RECORD_FIELD.to_owned(), encode(&self.record)),
+        ]
+    }
+}
+
+/// Applies the launcher's storage selection to a BLoader config root before a
+/// launch. `catalog` is only read when custom saves are enabled; `folder_root`
+/// rewrites the folder backend location into the loader's path namespace.
+/// Returns sealed credentials for remote backends.
+#[cfg(target_os = "linux")]
+pub(crate) fn apply_launch_storage(
+    object: &mut serde_json::Map<String, serde_json::Value>,
+    catalog: impl FnOnce() -> Result<profiles::Catalog>,
+    mut folder_root: impl FnMut(&Path) -> Result<String>,
+) -> Result<Option<SealedMaterial>> {
+    remove_plaintext_credentials(object);
+    if object
+        .get("enable_custom_cloud_saves")
+        .and_then(serde_json::Value::as_bool)
+        != Some(true)
+    {
+        return Ok(None);
+    }
+    let catalog = catalog()?;
+    let profile = catalog.selected().ok_or(Failure::Profile)?;
+    apply_storage(object, profile)?;
+    match &profile.destination {
+        Destination::Folder(directory) => {
+            let root = folder_root(directory)?;
+            object.insert("custom_cloud_saves_root".into(), root.into());
+            Ok(None)
+        }
+        Destination::WebDav(_) | Destination::S3(_) => vault::sealed_material(profile),
+    }
+}
+
 /// Read BLoader custom XGameSave switches from an instance root config.json.
 pub(crate) fn load_bloader_custom_cloud_flags(instance_dir: &Path) -> (bool, bool) {
     let text = fs::read_to_string(instance_dir.join("config.json")).unwrap_or_default();

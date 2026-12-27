@@ -36,7 +36,6 @@ const PROTON_PREFIX_INITIALIZATION_TIMEOUT: Duration = Duration::from_secs(120);
 const ROUNDMCDEV_PREFIX_READY_TIMEOUT: Duration = Duration::from_secs(30);
 const ROUNDMCDEV_PREFIX_READY_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const RECENT_RUNNER_OUTPUT_LIMIT: usize = 256;
-const GDK_GNUTLS_PRIORITY: &[u8] = b"[priorities]\nSYSTEM = NORMAL:-VERS-TLS1.3:%COMPAT\n";
 
 #[derive(Clone, Debug)]
 pub struct LaunchRequest {
@@ -90,7 +89,7 @@ fn proton_wine_prefix_path(compatibility_path: &Path) -> PathBuf {
     compatibility_path.join("pfx")
 }
 
-fn runner_supports_winegdk_login(kind: RunnerKind) -> bool {
+fn runner_supports_managed_xuser(kind: RunnerKind) -> bool {
     kind == RunnerKind::Umu
 }
 
@@ -133,14 +132,6 @@ async fn configure_proton_command(
     let proton_log_directory = game_log_directory
         .map(Path::to_path_buf)
         .unwrap_or_else(|| crate::utils::file_ops::logs_dir().join("proton"));
-    let gnutls_priority_file = if runner.kind == RunnerKind::Umu {
-        bundle_root
-            .as_ref()
-            .ok_or_else(|| "无法确定 RoundMCDev UMU 资源包目录".to_string())?
-            .join("etc/gnutls-no-tls13.cfg")
-    } else {
-        crate::utils::file_ops::config_dir().join("compat/gnutls-no-tls13.cfg")
-    };
     tokio::fs::create_dir_all(&steam_client_path)
         .await
         .map_err(|error| {
@@ -157,27 +148,20 @@ async fn configure_proton_command(
                 proton_log_directory.display()
             )
         })?;
-    if let Some(parent) = gnutls_priority_file.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|error| format!("创建 GDK TLS 配置目录失败：{error}"))?;
-    }
-    let priority_is_current = tokio::fs::read(&gnutls_priority_file)
-        .await
-        .is_ok_and(|contents| contents == GDK_GNUTLS_PRIORITY);
-    if !priority_is_current {
-        tokio::fs::write(&gnutls_priority_file, GDK_GNUTLS_PRIORITY)
-            .await
-            .map_err(|error| format!("写入 GDK TLS 兼容配置失败：{error}"))?;
-    }
-
     command
         .env("STEAM_COMPAT_CLIENT_INSTALL_PATH", &steam_client_path)
         .env("UMU_ID", "bmcbl-minecraft-bedrock")
         .env("STORE", "none")
-        .env("GNUTLS_SYSTEM_PRIORITY_FILE", &gnutls_priority_file)
-        .env("GNUTLS_SYSTEM_PRIORITY_FAIL_ON_INVALID", "0")
-        .env("WINEDLLOVERRIDES", "dxgi,d3d11,d3d10core,d3d9,advapi32=b")
+        // Wine's secur32 treats any non-"/dev/null" priority file as a request
+        // to call gnutls_set_default_priority(), which ignores the system
+        // priority override with the bundled GnuTLS 3.7.1 and negotiates
+        // TLS 1.3. Several Xbox endpoints reject that session with a fatal
+        // record alert, so force Wine's explicit TLS 1.2 priority path.
+        .env("GNUTLS_SYSTEM_PRIORITY_FILE", "/dev/null")
+        .env(
+            "WINEDLLOVERRIDES",
+            "dxgi,d3d11,d3d10core,d3d9,advapi32=b,xgameruntime=n,b",
+        )
         .env("VKD3D_CONFIG", "force_raw_va_cbv")
         .env(
             "MICROSOFT_WINDOWSAPPRUNTIME_BOOTSTRAP_INITIALIZE_SHOWUI",
@@ -384,7 +368,10 @@ async fn initialize_roundmcdev_prefix(
         .env("STEAM_COMPAT_DATA_PATH", compatibility_path)
         .env("STEAM_COMPAT_CLIENT_INSTALL_PATH", &steam_client_path)
         .env("WINEDEBUG", "-all")
-        .env("WINEDLLOVERRIDES", "dxgi,d3d11,d3d10core,d3d9,advapi32=b")
+        .env(
+            "WINEDLLOVERRIDES",
+            "dxgi,d3d11,d3d10core,d3d9,advapi32=b,xgameruntime=n,b",
+        )
         .env("SDL_VIDEODRIVER", "dummy");
     set_runner_ld_library_path(&mut command, runner);
     command
@@ -511,12 +498,87 @@ async fn ensure_gdk_data_directories(
     Ok(())
 }
 
+fn directory_size(path: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            total = total.saturating_add(directory_size(&entry.path()));
+        } else if file_type.is_file() {
+            total = total.saturating_add(entry.metadata().map(|meta| meta.len()).unwrap_or(0));
+        }
+    }
+    total
+}
+
+/// Minecraft Bedrock for Windows keeps its catalog/content cache below the
+/// Wine user's AppData/Local/Temp. A stale cache makes Proton/GDK launches hang
+/// in the "not responding" state, so remove the game-owned temporary cache
+/// before every launch while preserving every other Windows temporary file.
+async fn clean_minecraft_temp(wine_prefix: &Path, task_id: &str) {
+    let prefix = wine_prefix.to_path_buf();
+    let result =
+        crate::tasks::runtime::blocking::run_io(move || -> Result<(usize, u64), String> {
+            let users = prefix.join("drive_c/users");
+            let entries = match std::fs::read_dir(&users) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
+                Err(error) => return Err(error.to_string()),
+            };
+            let mut removed = 0usize;
+            let mut bytes = 0u64;
+            for entry in entries.flatten() {
+                let cache = entry.path().join("AppData/Local/Temp/Minecraft Bedrock");
+                if !cache.is_dir() {
+                    continue;
+                }
+                bytes = bytes.saturating_add(directory_size(&cache));
+                match std::fs::remove_dir_all(&cache) {
+                    Ok(()) => removed += 1,
+                    Err(error) => {
+                        return Err(format!("清理 {} 失败：{error}", cache.display()));
+                    }
+                }
+            }
+            Ok((removed, bytes))
+        })
+        .await;
+    match result {
+        Ok(Ok((removed, bytes))) if removed > 0 => {
+            append_task_log(
+                task_id,
+                format!(
+                    "已清理 Minecraft 临时缓存：{removed} 个目录，{} MiB",
+                    bytes / (1024 * 1024)
+                ),
+            );
+        }
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => {
+            warn!(task_id, %error, "清理 Minecraft 临时缓存失败，继续启动");
+            append_task_log(
+                task_id,
+                format!("清理 Minecraft 临时缓存失败（非致命）：{error}"),
+            );
+        }
+        Err(error) => {
+            warn!(task_id, %error, "清理 Minecraft 临时缓存任务失败，继续启动");
+        }
+    }
+}
+
 /// A started launch task plus the structured result channel used by the
 /// command-line launch mode. The GUI still calls start_launch_task and
 /// ignores the channel.
 pub(crate) struct LaunchTask {
     task_id: String,
     completion: tokio::sync::oneshot::Receiver<Result<Option<u32>, String>>,
+    handoff: tokio::sync::oneshot::Receiver<()>,
     spawn_error: Option<String>,
 }
 
@@ -532,6 +594,15 @@ impl LaunchTask {
         (&mut self.completion)
             .await
             .map_err(|_| "启动任务未返回结果".to_string())?
+    }
+
+    /// Waits until the one-shot managed-session socket handoff has finished
+    /// (or was never needed) so the headless launcher process stays alive
+    /// long enough to deliver the Xbox session to BLoader.
+    pub(crate) async fn wait_for_handoff(self) -> Result<(), String> {
+        match self.handoff.await {
+            Ok(()) | Err(_) => Ok(()),
+        }
     }
 }
 
@@ -549,9 +620,10 @@ pub(crate) fn start_launch_task_observed(request: LaunchRequest) -> LaunchTask {
     append_task_log(&task_id, format!("准备启动 {}", request.display_name));
 
     let (completion_tx, completion) = tokio::sync::oneshot::channel();
+    let (handoff_tx, handoff) = tokio::sync::oneshot::channel();
     let task_id_for_task = task_id.clone();
     let join_handle = match crate::tasks::runtime::spawn_io(async move {
-        let result = launch_game(&request, &task_id_for_task).await;
+        let result = launch_game(&request, &task_id_for_task, handoff_tx).await;
         match &result {
             Ok(Some(process_id)) => {
                 append_task_log(
@@ -590,6 +662,7 @@ pub(crate) fn start_launch_task_observed(request: LaunchRequest) -> LaunchTask {
             return LaunchTask {
                 task_id,
                 completion,
+                handoff,
                 spawn_error: Some(error),
             };
         }
@@ -598,6 +671,7 @@ pub(crate) fn start_launch_task_observed(request: LaunchRequest) -> LaunchTask {
     LaunchTask {
         task_id,
         completion,
+        handoff,
         spawn_error: None,
     }
 }
@@ -615,7 +689,7 @@ async fn inject_bloader(exe_path: &Path, task_id: &str) -> Result<(), String> {
         let disk_bytes = tokio::fs::read(&injector_path)
             .await
             .map_err(|error| format!("读取现有 BLoader.dll 失败：{error}"))?;
-        bloader::version_string(&disk_bytes).as_deref() != Some(bloader::embedded_version_string())
+        bloader::bytes().map_or(true, |embedded| disk_bytes != embedded)
     } else {
         true
     };
@@ -648,7 +722,12 @@ async fn inject_bloader(exe_path: &Path, task_id: &str) -> Result<(), String> {
     Ok(())
 }
 
-async fn launch_game(request: &LaunchRequest, task_id: &str) -> Result<Option<u32>, String> {
+async fn launch_game(
+    request: &LaunchRequest,
+    task_id: &str,
+    handoff_tx: tokio::sync::oneshot::Sender<()>,
+) -> Result<Option<u32>, String> {
+    let mut handoff_tx = Some(handoff_tx);
     let runner = crate::tasks::runtime::blocking::run_io(resolve_runner)
         .await
         .map_err(|error| format!("检测 Proton/Wine 任务失败：{error}"))??;
@@ -720,6 +799,15 @@ async fn launch_game(request: &LaunchRequest, task_id: &str) -> Result<Option<u3
     }
 
     apply_roundmcdev_game_fixes(&runner, &game_executable, task_id).await?;
+    if runner.kind == RunnerKind::Umu {
+        let wine_prefix = proton_wine_prefix_path(&prefix_path);
+        deploy_linux_xgameruntime(&runner, &wine_prefix, task_id).await?;
+    }
+    let runtime_wine_prefix = match runner.kind {
+        RunnerKind::Wine => prefix_path.clone(),
+        RunnerKind::Proton | RunnerKind::Umu => proton_wine_prefix_path(&prefix_path),
+    };
+    clean_minecraft_temp(&runtime_wine_prefix, task_id).await;
 
     update_progress(
         task_id,
@@ -768,25 +856,50 @@ async fn launch_game(request: &LaunchRequest, task_id: &str) -> Result<Option<u3
         }
     };
 
-    let launch_auth = if runner_supports_winegdk_login(runner.kind) {
-        let wine_prefix = proton_wine_prefix_path(&prefix_path);
-        let launch_auth = crate::core::bedrock_auth::prepare_launch(&wine_prefix).await?;
+    let launch_auth = if runner_supports_managed_xuser(runner.kind) {
+        let launch_auth = crate::core::bedrock_auth::prepare_launch().await?;
         append_task_log(
             task_id,
             if launch_auth.is_some() {
-                "已准备 RoundMCDev WineGDK 登录会话"
+                "已准备托管 Xbox 登录会话：将通过私有单向管道交给 BLoader，并由其转发到 Rust xgameruntime.dll"
             } else {
-                "未检测到 WineGDK 登录凭证，将以未登录状态启动"
+                "未检测到托管 Xbox 登录会话，将以未登录状态启动"
             },
         );
         launch_auth
     } else {
         append_task_log(
             task_id,
-            "当前运行器不提供 RoundMCDev WineGDK 登录，以游戏原生未登录状态启动",
+            "当前运行器不提供托管 Xbox 登录，以游戏原生未登录状态启动",
         );
         None
     };
+
+    // Mirror the Windows launch: strip plaintext credentials and apply the
+    // selected storage profile to BLoader's config.json. Remote backends hand
+    // their sealed vault record to BLoader over the session socket, since the
+    // loader inside Wine cannot read this OS keyring.
+    if let Some(material) = configure_bloader_cloud_saves(&game_executable).await? {
+        match &launch_auth {
+            Some(auth) => {
+                auth.extend_payload(material.session_fields())?;
+                append_task_log(
+                    task_id,
+                    "已将密封的云存档存储凭据交给 Xbox 会话通道，由 BLoader 在进程内解封",
+                );
+            }
+            None => {
+                warn!(
+                    task_id,
+                    "custom cloud saves use remote storage, but this launch has no managed Xbox session channel"
+                );
+                append_task_log(
+                    task_id,
+                    "自定义云存档使用远程存储，但本次启动没有托管 Xbox 会话通道；BLoader 无法取得存储凭据",
+                );
+            }
+        }
+    }
 
     // Proton's native output is isolated per launch. Task IDs may repeat
     // across launcher restarts; UUIDs avoid cross-instance log contamination.
@@ -864,14 +977,19 @@ async fn launch_game(request: &LaunchRequest, task_id: &str) -> Result<Option<u3
     }
     if let Some(auth) = &launch_auth {
         auth.apply_to_command(&mut command)?;
+        // The Xbox session bootstrap travels in an anonymous stderr pipe
+        // configured by apply_to_command; stdout stays reserved for logs.
     }
     if let Some(ref session) = virtual_mod_session {
         session.apply_to_command(&mut command);
     }
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    // apply_to_command 已为托管会话把匿名 stderr 凭证管道绑定到子进程；
+    // stdout 始终走日志泵，仅在无托管会话时才使用 null stdin + piped stderr。
+    command.stdout(Stdio::piped());
+    if launch_auth.is_none() {
+        command.stdin(Stdio::null());
+        command.stderr(Stdio::piped());
+    }
     debug!(task_id, command = ?command, "prepared compatibility runner command");
     append_task_log(task_id, "正在启动 Minecraft Bedrock");
 
@@ -895,9 +1013,45 @@ async fn launch_game(request: &LaunchRequest, task_id: &str) -> Result<Option<u3
     let mut child = command
         .spawn()
         .map_err(|error| format!("无法启动兼容环境 {}：{error}", runner.executable.display()))?;
+    // The intro frame (socket name + one-time key) was pre-filled into the
+    // anonymous stderr pipe; serve the full session over the private abstract
+    // socket once BLoader connects. Failures degrade to native XUser login.
+    if let Some(auth) = &launch_auth {
+        if let Some(serve) = auth.take_socket_server() {
+            let task_id_for_serve = task_id.to_string();
+            let handoff = handoff_tx.take();
+            let serve_task = crate::tasks::runtime::spawn_io(async move {
+                let serve_result = crate::tasks::runtime::blocking::run_io(serve)
+                    .await
+                    .and_then(|inner| inner);
+                match serve_result {
+                    Ok(()) => {
+                        info!(task_id = %task_id_for_serve, "已通过私有套接字通道交付 Xbox 会话");
+                    }
+                    Err(error) => {
+                        warn!(task_id = %task_id_for_serve, %error, "Xbox session socket delivery failed; game falls back to native login");
+                        append_task_log(
+                            &task_id_for_serve,
+                            format!("Xbox 会话套接字投递失败，游戏将以原生登录运行：{error}"),
+                        );
+                    }
+                }
+                if let Some(handoff) = handoff {
+                    let _ = handoff.send(());
+                }
+            });
+            if let Err(error) = serve_task {
+                warn!(task_id, %error, "failed to schedule Xbox session socket server");
+            }
+        }
+    }
     let process_id = child
         .id()
         .ok_or_else(|| "兼容环境已启动，但没有返回进程 PID".to_string())?;
+    if let Some(handoff) = handoff_tx.take() {
+        // No managed session socket: nothing to wait for in headless mode.
+        let _ = handoff.send(());
+    }
     // Create the diagnostic session before the early-exit grace window and
     // before game-time statistics I/O. The PID here belongs to the native
     // Wine/Proton/UMU runner, not the Windows Minecraft guest.
@@ -1038,6 +1192,142 @@ async fn launch_game(request: &LaunchRequest, task_id: &str) -> Result<Option<u3
     Ok(Some(process_id))
 }
 
+async fn write_deployed_xgameruntime(target: &Path, bytes: &[u8]) -> Result<bool, String> {
+    if tokio::fs::read(target)
+        .await
+        .is_ok_and(|current| current == bytes)
+    {
+        return Ok(false);
+    }
+    let parent = target
+        .parent()
+        .ok_or_else(|| "xgameruntime.dll 目标路径没有父目录".to_string())?;
+    tokio::fs::create_dir_all(parent)
+        .await
+        .map_err(|error| format!("创建 xgameruntime.dll 目录失败：{error}"))?;
+    let temporary = target.with_extension("dll.bmcbl-tmp");
+    tokio::fs::write(&temporary, bytes)
+        .await
+        .map_err(|error| format!("写入 Rust xgameruntime.dll 失败：{error}"))?;
+    if tokio::fs::rename(&temporary, target).await.is_err() {
+        let _ = tokio::fs::remove_file(&temporary).await;
+        tokio::fs::write(target, bytes)
+            .await
+            .map_err(|error| format!("保存 Rust xgameruntime.dll 失败：{error}"))?;
+    }
+    Ok(true)
+}
+
+async fn deploy_linux_xgameruntime(
+    runner: &crate::core::linux_runtime::Runner,
+    wine_prefix: &Path,
+    task_id: &str,
+) -> Result<(), String> {
+    let proton_root =
+        runner_runtime_root(runner).ok_or_else(|| "无法确定 GDK-Proton 安装目录".to_string())?;
+    let asset = super::super::xgameruntime::obtain().await?;
+    let version = asset.version.as_deref().unwrap_or("未知版本");
+    if asset.from_cache {
+        append_task_log(
+            task_id,
+            format!("使用已缓存的 Rust xgameruntime.dll（版本 {version}）"),
+        );
+    } else {
+        append_task_log(
+            task_id,
+            format!(
+                "已从 GitHub Release 下载并校验 Rust xgameruntime.dll（版本 {version}，{} 字节）",
+                asset.bytes.len()
+            ),
+        );
+    }
+    let bytes = asset.bytes.as_slice();
+    // Proton/UMU copies its runtime DLLs from the runner into the prefix on
+    // every launch, so the runner copy must be replaced as well; otherwise the
+    // original WineGDK xgameruntime.dll overwrites the prefix copy.
+    let runner_target = proton_root.join("files/lib/wine/x86_64-windows/xgameruntime.dll");
+    let prefix_target = wine_prefix.join("drive_c/windows/system32/xgameruntime.dll");
+    let runner_changed = write_deployed_xgameruntime(&runner_target, bytes).await?;
+    let prefix_changed = write_deployed_xgameruntime(&prefix_target, bytes).await?;
+    if runner_changed || prefix_changed {
+        append_task_log(
+            task_id,
+            format!(
+                "已部署 Rust xgameruntime.dll：{}（Prefix：{}）",
+                runner_target.display(),
+                prefix_target.display()
+            ),
+        );
+    } else {
+        append_task_log(task_id, "Rust xgameruntime.dll 已是最新版本");
+    }
+    Ok(())
+}
+
+fn registry_file_contains_value(path: &Path, section: &str, value: &str) -> bool {
+    let Ok(contents) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let mut current_section = "";
+    for line in contents.lines() {
+        let line = line.trim_end_matches('\r');
+        if let Some(rest) = line.strip_prefix('[')
+            && let Some(end) = rest.find(']')
+        {
+            current_section = &rest[..end];
+            continue;
+        }
+        if current_section == section && line.trim() == value {
+            return true;
+        }
+    }
+    false
+}
+
+fn winegdk_prerequisites_present(wine_prefix: &Path) -> bool {
+    let system = wine_prefix.join("system.reg");
+    let user = wine_prefix.join("user.reg");
+    [
+        (
+            &system,
+            r"Software\\Microsoft\\Windows NT\\CurrentVersion\\OEM",
+            r#""ConsoleMode"=dword:00000008"#,
+        ),
+        (
+            &system,
+            r"Software\\Microsoft\\WindowsRuntime\\ActivatableClassId\\Microsoft.Windows.Storage.Pickers.FileOpenPicker",
+            r#""DllPath"="C:\\windows\\system32\\windows.storage.dll""#,
+        ),
+        (
+            &system,
+            r"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\WinHttp",
+            r#""DefaultSecureProtocols"=dword:00000a00"#,
+        ),
+        (
+            &system,
+            r"Software\\Microsoft\\SchannelTLS\\Protocols\\TLS 1.3\\Client",
+            r#""DisabledByDefault"=dword:00000001"#,
+        ),
+        (
+            &user,
+            "Environment",
+            r#""MICROSOFT_WINDOWSAPPRUNTIME_BOOTSTRAP_INITIALIZE_SHOWUI"="0""#,
+        ),
+        (
+            &user,
+            "Environment",
+            r#""MICROSOFT_WINDOWSAPPRUNTIME_BOOTSTRAP_INITIALIZE_FAILFAST"="0""#,
+        ),
+        (
+            &user,
+            "Environment",
+            r#""MICROSOFT_WINDOWSAPPRUNTIME_DEPLOYMENT_INITIALIZE_ONERRORSHOWUI"="0""#,
+        ),
+    ]
+    .iter()
+    .all(|(path, section, value)| registry_file_contains_value(path, section, value))
+}
+
 async fn apply_roundmcdev_winegdk_prerequisites(
     runner: &crate::core::linux_runtime::Runner,
     wine_prefix: &Path,
@@ -1048,6 +1338,16 @@ async fn apply_roundmcdev_winegdk_prerequisites(
     let wine = proton_root.join("files/bin/wine");
     if !wine.is_file() {
         return Err(format!("RoundMCDev 缺少 wine：{}", wine.display()));
+    }
+    // Each `wine reg add` cold-starts wineserver and takes 10-14 seconds in
+    // the bundled runner. These prerequisites are static per prefix, so skip
+    // the seven Wine invocations when the prefix registry already has them.
+    if winegdk_prerequisites_present(wine_prefix) {
+        append_task_log(
+            task_id,
+            "已检测到 BedrockBoot WineGDK 注册表前置项，跳过重复写入",
+        );
+        return Ok(());
     }
     let registry_values = [
         (
@@ -1414,6 +1714,7 @@ async fn apply_roundmcdev_game_fixes(
     let stdio_workaround_enabled = crate::tasks::runtime::blocking::run_io(move || {
         copy_directory_contents(&game_fix, &game_directory)
             .map_err(|error| format!("复制 RoundMCDev gameFix 失败：{error}"))?;
+        install_xcurl_ca_bundle(&game_fix, &game_directory)?;
         install_roundmcdev_bloader_mod(
             &game_directory,
             &game_patch,
@@ -1438,6 +1739,33 @@ async fn apply_roundmcdev_game_fixes(
             bundle_root_for_log.display()
         ),
     );
+    Ok(())
+}
+
+/// GDK's XCurl/OpenSSL resolves its default CA bundle relative to the game
+/// directory's parent (`../etc/ssl/certs/ca-bundle.crt`). The gameFix payload
+/// only installs `etc` inside the game directory, so copy the same bundle to
+/// the shared versions root as well; otherwise every libHttpClient HTTPS
+/// request fails with CURLE_SSL_CACERT_BADFILE (77).
+fn install_xcurl_ca_bundle(game_fix: &Path, game_directory: &Path) -> Result<(), String> {
+    let source = game_fix.join("etc/ssl/certs/ca-bundle.crt");
+    if !source.is_file() {
+        return Ok(());
+    }
+    let Some(versions_root) = game_directory.parent() else {
+        return Ok(());
+    };
+    let target = versions_root.join("etc/ssl/certs/ca-bundle.crt");
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("创建 XCurl CA 目录 {} 失败：{error}", parent.display()))?;
+    }
+    let unchanged = std::fs::read(&target)
+        .is_ok_and(|existing| std::fs::read(&source).is_ok_and(|wanted| existing == wanted));
+    if !unchanged {
+        std::fs::copy(&source, &target)
+            .map_err(|error| format!("部署 XCurl CA 证书 {} 失败：{error}", target.display()))?;
+    }
     Ok(())
 }
 
@@ -1496,6 +1824,44 @@ fn remove_legacy_roundmcdev_preload(game_directory: &Path) -> Result<(), String>
     }
     std::fs::remove_file(&legacy_path)
         .map_err(|error| format!("清理错误启动链路遗留的 preload GamePatch 失败：{error}"))
+}
+
+/// Applies the launcher's custom cloud-save selection to this instance's
+/// BLoader config.json, mirroring the Windows launch. Folder locations are
+/// rewritten into the Wine `Z:` namespace; remote backends return their sealed
+/// vault record, which travels to BLoader over the session socket.
+async fn configure_bloader_cloud_saves(
+    game_executable: &Path,
+) -> Result<Option<crate::core::minecraft::cloud_saves::SealedMaterial>, String> {
+    use crate::core::minecraft::cloud_saves::{Failure, apply_launch_storage, profiles::Catalog};
+    use crate::core::version::{game_info::write_json_atomically, settings::read_json_object};
+    let Some(game_directory) = game_executable.parent() else {
+        return Err(format!("游戏路径没有父目录：{}", game_executable.display()));
+    };
+    let config_path = game_directory.join("config.json");
+    let storage_message = |failure: Failure| match failure {
+        Failure::Profile => "请在云存档设置中选择存储，或在实例设置中关闭自定义云存档".to_string(),
+        _ => "无法应用云存档设置".to_string(),
+    };
+    crate::tasks::runtime::blocking::run_io(move || {
+        if !config_path.is_file() {
+            return Ok(None);
+        }
+        let original = read_json_object(&config_path)?;
+        let mut config = original.clone();
+        let material = apply_launch_storage(&mut config, Catalog::load, |directory| {
+            wine_z_path(directory)
+                .map(|root| root.to_string_lossy().into_owned())
+                .map_err(|_| Failure::UnsafePath)
+        })
+        .map_err(storage_message)?;
+        if config != original {
+            write_json_atomically(&config_path, &config)?;
+        }
+        Ok(material)
+    })
+    .await
+    .map_err(|error| format!("应用云存档设置任务失败：{error}"))?
 }
 
 fn configure_stdout_capture_blocker(
@@ -2320,11 +2686,16 @@ fn spawn_process_monitor(
     stderr_pump: Option<tokio::task::JoinHandle<()>>,
     recent_output: Arc<Mutex<VecDeque<String>>>,
     first_fault: Arc<Mutex<Option<crate::core::minecraft::diagnostics::CompatibilityFault>>>,
-    _launch_auth: Option<crate::core::bedrock_auth::PreparedLaunchAuth>,
+    launch_auth: Option<crate::core::bedrock_auth::PreparedLaunchAuth>,
     mut session: Option<crate::core::version::game_info::GameSession>,
 ) {
     let task_id_for_monitor = task_id.clone();
     if let Err(error) = crate::tasks::runtime::spawn_io(async move {
+        // Keep the credential pipe read end and one-shot socket listener alive
+        // for the game lifetime. Dropping PreparedLaunchAuth right after spawn
+        // closes the launcher's read end while the runner still writes stderr,
+        // causing an early SIGPIPE/EPIPE exit before BLoader can connect.
+        let _launch_auth = launch_auth;
         let task_id = task_id_for_monitor;
         let mut checkpoint = tokio::time::interval(Duration::from_secs(5 * 60));
         checkpoint.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

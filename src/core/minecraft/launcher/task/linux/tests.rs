@@ -5,7 +5,8 @@ use super::{
     configure_stdout_capture_blocker, install_roundmcdev_bloader_mod, normalize_runner_output_line,
     prefix_requires_backup, proton_game_input_is_ready, proton_wine_prefix_path,
     remove_legacy_roundmcdev_preload, request_uses_preview_data, roundmcdev_prefix_is_ready,
-    runner_supports_winegdk_login, sanitize_instance_folder_name, wine_z_path,
+    runner_supports_managed_xuser, sanitize_instance_folder_name, wine_z_path,
+    winegdk_prerequisites_present,
 };
 use crate::core::linux_runtime::RunnerKind;
 use std::path::{Path, PathBuf};
@@ -102,10 +103,10 @@ fn release_launch_request_uses_release_gdk_data_root() {
 }
 
 #[test]
-fn only_roundmcdev_umu_runner_uses_winegdk_login() {
-    assert!(runner_supports_winegdk_login(RunnerKind::Umu));
-    assert!(!runner_supports_winegdk_login(RunnerKind::Proton));
-    assert!(!runner_supports_winegdk_login(RunnerKind::Wine));
+fn only_roundmcdev_umu_runner_uses_managed_xuser() {
+    assert!(runner_supports_managed_xuser(RunnerKind::Umu));
+    assert!(!runner_supports_managed_xuser(RunnerKind::Proton));
+    assert!(!runner_supports_managed_xuser(RunnerKind::Wine));
 }
 
 #[test]
@@ -355,5 +356,46 @@ fn fixed_bloader_removes_linux_process_capture_blocker() -> Result<(), Box<dyn s
     assert!(!capture_path.exists());
 
     std::fs::remove_dir_all(game_directory)?;
+    Ok(())
+}
+
+#[test]
+fn detects_roundmcdev_winegdk_prerequisites_in_prefix_registry()
+-> Result<(), Box<dyn std::error::Error>> {
+    let prefix = temporary_test_directory("winegdk-prereqs");
+    std::fs::create_dir_all(&prefix)?;
+    std::fs::write(
+        prefix.join("system.reg"),
+        r#"[Software\\Microsoft\\Windows NT\\CurrentVersion\\OEM] 1
+"ConsoleMode"=dword:00000008
+
+[Software\\Microsoft\\WindowsRuntime\\ActivatableClassId\\Microsoft.Windows.Storage.Pickers.FileOpenPicker] 1
+"DllPath"="C:\\windows\\system32\\windows.storage.dll"
+
+[Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\WinHttp] 1
+"DefaultSecureProtocols"=dword:00000a00
+
+[Software\\Microsoft\\SchannelTLS\\Protocols\\TLS 1.3\\Client] 1
+"DisabledByDefault"=dword:00000001
+"#,
+    )?;
+    std::fs::write(
+        prefix.join("user.reg"),
+        r#"[Environment] 1
+"MICROSOFT_WINDOWSAPPRUNTIME_BOOTSTRAP_INITIALIZE_SHOWUI"="0"
+"MICROSOFT_WINDOWSAPPRUNTIME_BOOTSTRAP_INITIALIZE_FAILFAST"="0"
+"MICROSOFT_WINDOWSAPPRUNTIME_DEPLOYMENT_INITIALIZE_ONERRORSHOWUI"="0"
+"#,
+    )?;
+    assert!(winegdk_prerequisites_present(&prefix));
+
+    std::fs::write(
+        prefix.join("system.reg"),
+        r#"[Software\\Microsoft\\SchannelTLS\\Protocols\\TLS 1.3\\Client] 1
+"DisabledByDefault"=dword:00000000
+"#,
+    )?;
+    assert!(!winegdk_prerequisites_present(&prefix));
+    std::fs::remove_dir_all(prefix)?;
     Ok(())
 }

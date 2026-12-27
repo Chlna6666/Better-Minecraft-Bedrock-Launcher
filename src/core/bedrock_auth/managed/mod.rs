@@ -1,4 +1,3 @@
-#[cfg(target_os = "windows")]
 mod device_ticket;
 #[cfg(target_os = "windows")]
 mod gdk_bridge;
@@ -11,8 +10,6 @@ mod xbox;
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use std::future::Future;
-#[cfg(target_os = "linux")]
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::sync::watch;
 use tokio_stream::wrappers::WatchStream;
@@ -278,8 +275,11 @@ pub(crate) fn switch_account(account_id: String) -> Result<(), String> {
             let pending = super::PENDING_MANAGED_SWITCH.lock().unwrap_or_else(|e| e.into_inner());
             if pending.as_deref() == Some(&account_id) && current_generation(generation) {
                 let cache = PREAUTH_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-                let (_, payload, _) = cache.as_ref()
-                    .filter(|(id, data, _)| id == &account_id && gdk_bridge::session_is_current(data, id))
+                let (_, payload, _) = cache
+                    .as_ref()
+                    .filter(|(id, data, _)| {
+                        id == &account_id && gdk_bridge::session_is_current(data, id)
+                    })
                     .ok_or(AuthError::InvalidResponse("游戏会话无效，请重试验证"))?;
                 crate::core::inject::runtime::update_managed_game(&game, payload)
                     .map_err(|_| AuthError::Protocol("未能更新运行中的游戏会话，请重试验证".into()))?;
@@ -312,9 +312,7 @@ pub(crate) fn remove_account(account_id: String) -> Result<(), String> {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) async fn prepare_launch(
-    prefix_path: &Path,
-) -> Result<Option<PreparedLaunchAuth>, String> {
+pub(crate) async fn prepare_launch() -> Result<Option<PreparedLaunchAuth>, String> {
     let generation = FLOW_GENERATION.load(Ordering::Acquire);
     let active_account = crate::tasks::runtime::blocking::run_io(|| {
         let _guard = ACCOUNT_LOCK
@@ -334,7 +332,10 @@ pub(crate) async fn prepare_launch(
         cache
             .as_ref()
             .and_then(|(cached_xuid, cached_json, timestamp)| {
-                if cached_xuid == &expected_profile.xuid && timestamp.elapsed().as_secs() < 7200 {
+                if cached_xuid == &expected_profile.xuid
+                    && timestamp.elapsed().as_secs() < 7200
+                    && wine_bridge::session_is_current(cached_json, &expected_profile.xuid)
+                {
                     Some(cached_json.clone())
                 } else {
                     None
@@ -344,7 +345,7 @@ pub(crate) async fn prepare_launch(
 
     if let Some(device_json) = cached_device_json {
         let profile_for_storage = expected_profile.clone();
-        let prefix_path = prefix_path.to_path_buf();
+        let _ = refresh_token;
 
         let prepared = crate::tasks::runtime::blocking::run_io(move || {
             let _guard = ACCOUNT_LOCK
@@ -353,7 +354,11 @@ pub(crate) async fn prepare_launch(
             if !current_generation(generation) {
                 return Err("Microsoft 登录状态已在启动期间发生变化".to_string());
             }
-            let prepared = wine_bridge::prepare(&prefix_path, &refresh_token, &device_json)?;
+            let prepared = wine_bridge::prepare(
+                &profile_for_storage.xuid,
+                &profile_for_storage.gamertag,
+                &device_json,
+            )?;
             Ok(prepared)
         })
         .await
@@ -377,7 +382,6 @@ pub(crate) async fn prepare_launch(
     let device_json = preauth
         .winegdk_json()
         .map_err(|error| error.user_message())?;
-    let prefix_path = prefix_path.to_path_buf();
     let profile_for_storage = profile.clone();
     let prepared = crate::tasks::runtime::blocking::run_io(move || {
         let _guard = ACCOUNT_LOCK
@@ -387,7 +391,11 @@ pub(crate) async fn prepare_launch(
             return Err("Microsoft 登录状态已在启动期间发生变化".to_string());
         }
         let catalog = secret_store::store_account(&profile_for_storage, &token.refresh_token)?;
-        let prepared = wine_bridge::prepare(&prefix_path, &token.refresh_token, &device_json)?;
+        let prepared = wine_bridge::prepare(
+            &profile_for_storage.xuid,
+            &profile_for_storage.gamertag,
+            &device_json,
+        )?;
         Ok((catalog, prepared))
     })
     .await

@@ -134,6 +134,11 @@ pub fn runners_dir() -> PathBuf {
     bmcbl_subdir("runners")
 }
 
+/// BMCBL 自身管理的运行时组件目录（如 xgameruntime.dll）。
+pub fn runtime_dir() -> PathBuf {
+    bmcbl_subdir("runtime")
+}
+
 pub fn prefixes_dir() -> PathBuf {
     bmcbl_subdir("prefixes")
 }
@@ -153,6 +158,7 @@ pub fn create_initial_directories() {
         runtime_downloads_dir(),
         bmcbl_subdir("plugins"),
         bmcbl_subdir("versions"),
+        runtime_dir(),
         api_cache_dir(),
         curseforge_api_cache_dir(),
         versions_api_cache_dir(),

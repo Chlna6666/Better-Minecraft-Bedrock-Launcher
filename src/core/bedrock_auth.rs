@@ -9,7 +9,9 @@ pub(crate) use managed::{AuthPhase, AuthSnapshot, XboxProfile};
 use once_cell::sync::Lazy;
 #[cfg(target_os = "windows")]
 use std::io::Cursor;
-use std::path::{Path, PathBuf};
+#[cfg(target_os = "windows")]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Instant;
@@ -180,11 +182,9 @@ pub(crate) fn remove_account(account_id: String) -> Result<(), String> {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) async fn prepare_launch(
-    prefix_path: &Path,
-) -> Result<Option<PreparedLaunchAuth>, String> {
+pub(crate) async fn prepare_launch() -> Result<Option<PreparedLaunchAuth>, String> {
     initialize();
-    managed::prepare_launch(prefix_path).await
+    managed::prepare_launch().await
 }
 
 #[cfg(target_os = "windows")]

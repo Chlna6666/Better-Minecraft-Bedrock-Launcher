@@ -13,7 +13,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const DEVICE_AUTH_ENDPOINT: &str = "https://device.auth.xboxlive.com/device/authenticate";
 const USER_AUTH_ENDPOINT: &str = "https://user.auth.xboxlive.com/user/authenticate";
 const XSTS_ENDPOINT: &str = "https://xsts.auth.xboxlive.com/xsts/authorize";
-#[cfg(target_os = "windows")]
 const TITLE_AUTH_ENDPOINT: &str = "https://title.auth.xboxlive.com/title/authenticate";
 const SISU_ENDPOINT: &str = "https://sisu.xboxlive.com/authorize";
 #[cfg(target_os = "windows")]
@@ -28,6 +27,11 @@ const REALMS_RELYING_PARTY: &str = "https://pocket.realms.minecraft.net/";
 const LICENSING_RELYING_PARTY: &str = "http://licensing.xboxlive.com";
 const WINDOWS_FILE_TIME_EPOCH_OFFSET_SECONDS: u64 = 11_644_473_600;
 
+struct TitleRefreshTokens {
+    rps_device: Token,
+    title: Token,
+}
+
 pub(super) struct XboxPreauth {
     pub(super) profile: XboxProfile,
     device_id: String,
@@ -36,6 +40,7 @@ pub(super) struct XboxPreauth {
     user: Token,
     profile_token: TokenWithClaims,
     title_xsts: Option<TokenWithClaims>,
+    title_refresh: Option<TitleRefreshTokens>,
     achievements: Option<TokenWithClaims>,
     playfab: TokenWithClaims,
     multiplayer: TokenWithClaims,
@@ -104,7 +109,6 @@ struct SisuResponse {
 struct DisplayClaims {
     #[serde(default)]
     xui: Vec<HashMap<String, Value>>,
-    #[cfg(target_os = "windows")]
     #[serde(default)]
     xti: HashMap<String, Value>,
 }
@@ -160,17 +164,20 @@ pub(super) async fn authenticate(
     .await?;
     let user = token_from_response(user_response)?;
 
-    #[cfg(target_os = "windows")]
-    let title_xsts =
-        match acquire_title_scoped_xsts(client, &identity.signing_key, &proof_key, &user).await {
-            Ok(token) => Some(token),
-            Err(error) => {
-                tracing::warn!(%error, "Minecraft XSTS 获取失败，仅保留 Xbox 档案登录，启动时将重新认证");
-                None
-            }
-        };
-    #[cfg(not(target_os = "windows"))]
-    let title_xsts = None;
+    let (title_xsts, title_refresh) = match acquire_title_scoped_xsts(
+        client,
+        &identity.signing_key,
+        &proof_key,
+        &user,
+    )
+    .await
+    {
+        Ok((token, refresh)) => (Some(token), Some(refresh)),
+        Err(error) => {
+            tracing::warn!(%error, "Minecraft XSTS 获取失败，仅保留 Xbox 档案登录，启动时将重新认证");
+            (None, None)
+        }
+    };
     let achievements = if title_xsts.is_none() {
         xsts(
             client,
@@ -247,6 +254,7 @@ pub(super) async fn authenticate(
         user,
         profile_token,
         title_xsts,
+        title_refresh,
         achievements,
         playfab,
         multiplayer,
@@ -424,13 +432,12 @@ fn proof_key(signing_key: &SigningKey) -> Result<Value, AuthError> {
     }))
 }
 
-#[cfg(target_os = "windows")]
 async fn acquire_title_scoped_xsts(
     client: &reqwest::Client,
     signing_key: &SigningKey,
     proof_key: &Value,
     user: &Token,
-) -> Result<TokenWithClaims, AuthError> {
+) -> Result<(TokenWithClaims, TitleRefreshTokens), AuthError> {
     const MINECRAFT_TITLE_ID: u64 = 896928775;
     let device_ticket = super::device_ticket::acquire_device_rps_ticket(client).await?;
     let rps_device_response: TokenResponse = post_signed_json(
@@ -494,7 +501,9 @@ async fn acquire_title_scoped_xsts(
         return Err(AuthError::InvalidResponse("Xbox XSTS 缺少用户哈希"));
     }
     expiry_epoch(&token.token.not_after)?;
-    Ok(token)
+    expiry_epoch(&rps_device.not_after)?;
+    expiry_epoch(&title.not_after)?;
+    Ok((token, TitleRefreshTokens { rps_device, title }))
 }
 
 async fn xsts(
@@ -887,6 +896,11 @@ impl XboxPreauth {
                 .map_err(|_| AuthError::Protocol("系统时间早于 Unix epoch".to_string()))?
                 .as_secs(),
         });
+        if let Some(refresh) = &self.title_refresh {
+            value["rps_device_token"] =
+                Value::String(refresh.rps_device.value.expose_secret().to_string());
+            value["title_token"] = Value::String(refresh.title.value.expose_secret().to_string());
+        }
         if let Some(achievements) = self.title_xsts.as_ref().or(self.achievements.as_ref()) {
             value["achievements_token"] =
                 Value::String(achievements.token.value.expose_secret().to_string());
@@ -908,7 +922,6 @@ impl XboxPreauth {
             serde_json::to_vec(value)
                 .map_err(|error| AuthError::Protocol(format!("编码 WineGDK 预认证失败：{error}")))
         };
-        #[cfg(target_os = "windows")]
         if let Some(path) = crate::core::xbox_avatar_cache::cached_avatar_path(&self.profile)
             && let Ok(bytes) = std::fs::read(path)
             && bytes.len() <= 96 * 1024
@@ -917,7 +930,7 @@ impl XboxPreauth {
             value["gamer_picture_b64"] =
                 Value::String(base64::engine::general_purpose::STANDARD.encode(bytes));
             let payload = encode(&value)?;
-            if payload.len() <= super::gdk_bridge::MAX_LAUNCH_PREAUTH_SIZE {
+            if payload.len() <= 256 * 1024 {
                 return Ok(payload);
             }
             if let Some(fields) = value.as_object_mut() {

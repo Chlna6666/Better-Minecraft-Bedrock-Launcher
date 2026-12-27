@@ -229,7 +229,6 @@ pub(super) fn delete_legacy_refresh_token() -> Result<(), String> {
 }
 
 // Keep the existing keyring names. A digest detects interrupted or interleaved chunk writes.
-#[cfg(target_os = "windows")]
 pub(super) fn load_chunked_secret(prefix: &str) -> Result<Option<String>, String> {
     use sha2::{Digest, Sha256};
     let manifest = match entry(&format!("{prefix}:count"))?.get_password() {
@@ -255,7 +254,6 @@ pub(super) fn load_chunked_secret(prefix: &str) -> Result<Option<String>, String
     Ok(Some(value))
 }
 
-#[cfg(target_os = "windows")]
 pub(super) fn store_chunked_secret(prefix: &str, value: &str) -> Result<(), String> {
     use sha2::{Digest, Sha256};
     // Windows Credential Manager stores passwords as UTF-16.

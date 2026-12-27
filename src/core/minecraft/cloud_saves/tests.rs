@@ -553,3 +553,69 @@ fn switching_storage_preserves_instance_settings_and_drops_previous_credentials(
     assert!(save_bloader_custom_cloud_flags(dir.path(), true, true).is_err());
     assert_eq!(fs::read_to_string(path).unwrap(), "{");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn launch_storage_follows_the_selection_and_rewrites_the_folder_namespace() {
+    let folder = profiles::Profile {
+        id: Uuid::new_v4(),
+        name: "home".into(),
+        destination: Destination::Folder(PathBuf::from("/home/player/synced saves")),
+    };
+    let selected = profiles::Catalog {
+        profiles: vec![folder.clone()],
+        active: Some(folder.id),
+    };
+    let mut object = serde_json::json!({
+        "enable_custom_cloud_saves": true,
+        "custom_cloud_saves_root": "CloudSaves",
+        "custom_cloud_saves_webdav_password": "test-only"
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    let material = apply_launch_storage(
+        &mut object,
+        || Ok(selected.clone()),
+        |directory| {
+            Ok(format!(
+                "Z:{}",
+                directory.display().to_string().replace('/', "\\")
+            ))
+        },
+    )
+    .unwrap();
+    assert!(material.is_none());
+    assert!(!object.contains_key("custom_cloud_saves_webdav_password"));
+    assert_eq!(
+        object["custom_cloud_saves_root"],
+        "Z:\\home\\player\\synced saves"
+    );
+
+    // Disabling custom saves keeps the stored location untouched.
+    let mut disabled = object.clone();
+    disabled.insert("enable_custom_cloud_saves".into(), false.into());
+    let untouched = disabled.clone();
+    assert!(
+        apply_launch_storage(
+            &mut disabled,
+            || unreachable!("catalog is not read"),
+            |_| { unreachable!("folder location is not rewritten") }
+        )
+        .unwrap()
+        .is_none()
+    );
+    assert_eq!(disabled, untouched);
+
+    // Enabling without a selected storage is an explicit launch error.
+    let mut unselected = object.clone();
+    unselected.insert("enable_custom_cloud_saves".into(), true.into());
+    assert!(matches!(
+        apply_launch_storage(
+            &mut unselected,
+            || Ok(profiles::Catalog::default()),
+            |_| unreachable!("no folder to rewrite")
+        ),
+        Err(Failure::Profile)
+    ));
+}

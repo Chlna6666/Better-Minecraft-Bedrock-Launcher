@@ -10,7 +10,8 @@ Minecraft Bedrock Edition 桌面启动器。当前版本已经从 Tauri / WebVie
 可编辑地图的单体桌面启动器。
 
 > 当前状态：Windows 是主要支持平台；Linux 的 GDK 游戏启动链路处于测试阶段，已经可以
-> 通过 Proton / Wine 正常运行 GDK 游戏，但 Xbox 成就、在线状态等在线能力仍存在问题。
+> 通过 Proton / Wine 正常运行 GDK 游戏，并通过托管 Xbox 会话与 Rust 运行时提供个人资料、
+> 头像、在线状态、好友和成就等在线能力（Realms 等能力仍取决于账号订阅、游戏版本与微软服务）。
 > macOS 支持处于规划与技术规范设计阶段，目前尚未提供应用支持。
 
 ## 项目状态
@@ -19,7 +20,7 @@ Minecraft Bedrock Edition 桌面启动器。当前版本已经从 Tauri / WebVie
 | --- | --- |
 | UI 框架 | GPUI 原生界面，非 WebView |
 | 主要平台 | Windows 10 / Windows 11（主要支持平台） |
-| Linux | 测试阶段：支持通过 Proton / Wine 运行 GDK 游戏；成就、在线状态等不完整 |
+| Linux | 测试阶段：支持通过 Proton / Wine 运行 GDK 游戏；托管 Xbox 个人资料、在线状态、好友与成就可用 |
 | macOS | 规划与技术规范设计阶段，尚未提供应用支持 |
 | Minecraft 版本类型 | UWP、GDK，含正式版 / 预览版 / 教育版相关分支 |
 | 渲染后端 | GPUI nova-gfx 路径，Windows 提供 DX11、DX12、Vulkan、OpenGL 4.5，默认 DX11；Linux 提供 Vulkan、OpenGL 4.5，默认 Vulkan |
@@ -35,7 +36,7 @@ Minecraft Bedrock Edition 桌面启动器。当前版本已经从 Tauri / WebVie
 | 功能 | 状态 | 说明 |
 | --- | --- | --- |
 | Windows UWP / GDK 启动 | ✅ 支持 | 支持正式版、预览版、教育版等版本分支 |
-| Linux GDK 游戏启动 | 🧪 测试阶段 | 通过 Proton / Wine 运行；基本游戏运行可用，目前仅 RoundMCDev / UMU 登录路径有明确支持，在线能力仍有问题 |
+| Linux GDK 游戏启动 | 🧪 测试阶段 | 通过 Proton / Wine 运行；基本游戏运行与托管 Xbox 个人资料、在线状态、好友和成就可用，目前仅 RoundMCDev / UMU 登录路径有明确支持 |
 | 游戏版本下载与安装 | ✅ 支持 | 版本搜索、筛选、本地包识别、重新下载和完整性检查 |
 | CurseForge 资源 | ✅ 支持 | 浏览、筛选、分页、详情、分享导入和 Bedrock 资源安装 |
 | 资源与存档管理 | ✅ 支持 | Mod、资源包、行为包、地图、截图、服务器和备份操作 |
@@ -43,7 +44,7 @@ Minecraft Bedrock Edition 桌面启动器。当前版本已经从 Tauri / WebVie
 | 高级地图窗口 | 🧪 测试阶段 | 2D / 3D 地图编辑、版本匹配的方块搜索、模型与图片导入、地图画、区块与记录编辑、撤销/重做 |
 | Windows 多用户登录 | ✅ 支持 | 系统账号与多个 BMCBL 托管账号的登录、保存、切换和重新验证，GDK 玩家目录随所选账号切换 |
 | Windows GDK 托管账号在线能力 | ✅ 已修复 | 已恢复 Xbox 个人资料、头像、在线状态、好友与成就；可用性受游戏版本、账号权限和网络影响 |
-| 自定义云存档（Windows GDK） | 🧪 测试阶段 | 可选启用 BLoader 自定义云存档代理，支持 HTTPS WebDAV、S3 兼容服务和同步文件夹，默认按玩家隔离 |
+| 自定义云存档（Windows GDK / Linux Proton） | 🧪 测试阶段 | 可选启用 BLoader 自定义云存档代理，支持 HTTPS WebDAV、S3 兼容服务和同步文件夹，默认按玩家隔离 |
 | 存档备份与恢复 | ✅ 支持 | 本地地图增量快照、官方 Xbox 本机缓存及自定义云存档副本管理，支持校验、导出与预览导入 |
 | 插件工具 | ✅ Windows / 🧪 Linux | 启用插件注册页面后显示「工具」入口 |
 | WASM 插件 | ✅ Windows / 🧪 Linux | 沙箱插件、页面/窗口注入、权限和任务能力 |
@@ -58,8 +59,21 @@ Minecraft Bedrock Edition 桌面启动器。当前版本已经从 Tauri / WebVie
   和更新托管会话。在线能力仍受账号权限、网络及游戏版本影响。
 - Windows 系统账号继续使用微软官方登录；UWP / AppContainer 不支持 BLoader 托管会话。
   官方 Xbox 云同步是否可用取决于游戏版本和微软服务，与自定义云存档是两套独立功能。
-- Linux 通过 WineGDK / Proton 准备 GDK 登录。当前仅 RoundMCDev / UMU 路径有明确的登录
-  支持标记，其他 ProtonGDK 来源可能无法登录；成就、在线状态等在线能力仍在测试中。
+- Linux 通过 UMU（RoundMCDev GDK-Proton）运行器复用同一套托管多账号登录数据：启动器先向
+  匿名 stderr 管道预填一小段一次性引导帧（本机抽象 Unix 套接字名 + 随机密钥），BLoader
+  在 Wine 进程内通过 `/proc/self/fd/2` 只读打开管道读取引导帧，再经校验对端用户与一次性
+  密钥的抽象 Unix 套接字接收完整会话帧，随后在进程内转发给由启动器从 BMCBL/xgameruntime GitHub Release 下载、SHA-256 校验并缓存的 Rust
+  `xgameruntime.dll`（首次启动需联网，之后使用本地缓存）；同时持续排空 stderr 以保留兼容层输出。不再把刷新令牌写入 Wine
+  注册表、环境变量、命令行或临时文件。该运行时实现 XUser 登录/用户状态、Token 签名
+  （含成就 XSTS）、XGame、XSystem、XNetworking 与 XThreading 等接口，使 Xbox 个人资料、
+  在线状态、好友和成就读取可在 Linux 下使用；在线能力仍受账号权限、网络和游戏版本影响。
+  启动前会清理 Minecraft 自有的临时缓存，并避免在游戏启动期间重绑定其 CRT 标准流，以防止
+  启动阶段卡死；游戏窗口关闭或进程退出时由运行时清理 Xbox 在线状态。其他 ProtonGDK 来源暂未
+  启用该登录路径。
+- BLoader 内置 Persona 已下架部件修复：已保存的角色若引用了游戏无法从目录解析的市场部件，
+  游戏会把整条外观回退为默认皮肤。加载器会根据游戏自身的单部件目录查询结果，在本机改写
+  外观读取响应并移除这些不可获取部件，不写入账号数据；不可获取部件记录在加载器缓存
+  `cache/persona-unresolvable.json` 中，30 天后重新探测。
 
 ## 版本与发布
 
@@ -109,8 +123,10 @@ Minecraft Bedrock Edition 桌面启动器。当前版本已经从 Tauri / WebVie
 
 - 在「云存档设置」管理、测试并切换命名存储配置，支持 HTTPS WebDAV、S3 兼容对象存储
   和本地同步文件夹；远程连接凭据由系统凭据库保存。
-- Windows Win32 GDK 实例可在「实例设置」显式启用 BLoader 自定义云存档代理，使兼容
-  游戏使用所选存储读写云存档。默认关闭，多账号存储隔离默认开启；该功能仍处于测试阶段。
+- Windows Win32 GDK 与 Linux Proton 实例可在「实例设置」显式启用 BLoader 自定义云存档代理，
+  使兼容游戏使用所选存储读写云存档。默认关闭，多账号存储隔离默认开启；该功能仍处于测试阶段。
+  Linux 下远程存储的密封凭据随一次性托管会话通道交给 BLoader 在进程内解封，不写入 Wine
+  注册表、环境变量或文件；同步文件夹按 Wine `Z:` 路径交给 BLoader。
 - 从实例「地图 → 云存档」查看自定义存储中的远程世界、导出副本或备份，不需要启动游戏；
   也可读取本机官方 Xbox WGS 缓存中的存档副本，不直接访问或修改微软云端的官方存档。
 - 独立的本地世界备份使用内容寻址的增量快照，只传输存储中缺失的数据块；支持查看快照
