@@ -692,12 +692,14 @@ fn primary(
 }
 
 pub(super) fn text(locale: Locale, key: &'static str) -> SharedString {
+    catalog::initialize();
     catalog::lookup(locale, &format!("WelcomeGuide.{key}"))
         .map(|entry| SharedString::new_static(entry.text))
         .unwrap_or_else(|| key.into())
 }
 
 fn copy(locale: Locale, key: &'static str) -> SharedString {
+    catalog::initialize();
     catalog::lookup(locale, key)
         .map(|entry| SharedString::new_static(entry.text))
         .unwrap_or_else(|| key.into())
@@ -1341,7 +1343,9 @@ mod tests {
             let security = AccountSection::Privacy.steps(locale);
             assert_eq!(security.len(), 3);
             assert!(security[0].1.contains("Windows") && security[0].1.contains("Linux"));
-            assert!(security[1].1.contains("Wine"));
+            assert!(
+                security[1].1.contains("BLoader") && security[1].1.contains("xgameruntime.dll")
+            );
         }
     }
 
