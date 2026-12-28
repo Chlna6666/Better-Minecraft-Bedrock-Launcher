@@ -182,10 +182,10 @@ impl SceneResources {
                 self.generated_arguments,
                 output,
             )?;
-            if let Some((shader, (bytes, opaque_bytes))) = packed
-                && opaque_bytes > 16
+            if let Some((shader, (bytes, work))) = packed
+                && work > 0
             {
-                culling.pack_runs(device, shader, bytes, opaque_bytes, output)?;
+                culling.pack_runs(device, shader, bytes, work, output)?;
             }
             if let Some((_, _, commands)) = &pass.cached {
                 if packed.is_some() {

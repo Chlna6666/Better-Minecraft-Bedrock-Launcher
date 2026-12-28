@@ -584,7 +584,7 @@ impl CullResources {
     }
 
     pub(super) fn visible_bytes(&self) -> u64 {
-        self.instance_capacity as u64 * if self.linear_instances && self.run_base().is_some() { 16 } else { 4 }
+        self.instance_capacity as u64 * if self.run_base().is_some() { 16 } else { 4 }
     }
 
     pub(super) fn upload_runs(
@@ -612,15 +612,13 @@ impl CullResources {
 
     pub(super) fn pack_runs(
         &mut self, device: &mut dyn ExtensionDevice, shader: ShaderModuleId,
-        bytes: usize, active_bytes: usize, output: Option<&ShadowOutput>,
+        bytes: usize, count: usize, output: Option<&ShadowOutput>,
     ) -> gpui::Result<()> {
         let base = self.run_base().context("missing generated run storage")?;
         let ordered = ordered_storage(self.backend, self.batch_capacity);
         // A shadow cascade consumes only the opaque prefix. Keep the entire
         // permutation bound: at most 63 extra lanes in the final group may
         // gather valid tail records, which have no corresponding shadow draw.
-        debug_assert!(active_bytes <= bytes && active_bytes > 16);
-        let count = if ordered { self.count.min((active_bytes - 16) / 4) } else { active_bytes / 16 - 1 };
         debug_assert!(count > 0 && count <= base);
         // The culler writes the lower argument half first. No indirect data
         // returns to the CPU. Both passes execute on the same ordered queue.
@@ -635,7 +633,7 @@ impl CullResources {
             compute_binding(0, self.batches, size, ComputeBufferAccess::ReadOnly),
             compute_binding(1, args, argument_bytes(base, true, ordered), ComputeBufferAccess::ReadWrite),
             compute_binding(2, visible, self.visible_bytes(), ComputeBufferAccess::ReadWrite),
-            compute_binding(3, self.slot_map, self.instances as u64 * 4, ComputeBufferAccess::ReadOnly),
+            compute_binding(3, self.slot_map, self.instance_capacity as u64 * 4, ComputeBufferAccess::ReadOnly),
         ];
         if ordered {
             bindings[0].buffer.offset = base as u64 * ARGUMENT_STRIDE;
@@ -643,7 +641,7 @@ impl CullResources {
         }
         dispatch_profiled(device, &[ComputeDispatch {
             shader,
-            bindings: if ordered { &bindings[..2] } else { &bindings },
+            bindings: &bindings,
             workgroups: grid,
         }], gfx_core::GpuTimestampStage::DrawCompaction)?;
         Ok(())
@@ -1749,8 +1747,8 @@ fn argument_bytes(batches: usize, packed: bool, ordered: bool) -> u64 {
     batches as u64 * stride
 }
 
-// One extra argument per candidate. No additional visible-instance storage
-// or per-vertex indirection is required by native multi-draw.
+// DX12 reserves an ordered output suffix. Dense runs share the same
+// per-instance span storage as the DX11 compactor.
 fn ordered_storage(backend: BackendKind, batches: usize) -> bool {
     backend == BackendKind::Dx12 && (4096..=262_144).contains(&batches)
 }
@@ -1774,7 +1772,7 @@ fn create_buffers(
             argument_bytes(batches, packed, ordered),
             argument_usage(linear_instances && !ordered),
         ),
-        (instances as u64 * if packed { 16 } else { 4 }, write),
+        (instances as u64 * if packed || ordered { 16 } else { 4 }, write),
         (48, BufferUsage::UNIFORM | BufferUsage::COPY_DST),
         (instances as u64 * 4, read),
     ];

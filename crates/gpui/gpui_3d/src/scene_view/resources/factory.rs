@@ -78,7 +78,7 @@ impl RendererResources {
                     label: Some("gpui_3d generated runs".into()),
                     binary: embedded_shader(context, ShaderStage::Compute, entry)?,
                 })?);
-                if multi { "vs_generated_voxel" } else { "vs_generated_runs" }
+                "vs_generated_runs"
             } else {
                 "vs_generated_voxel"
             };

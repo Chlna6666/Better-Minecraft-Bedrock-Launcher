@@ -32,6 +32,8 @@ pub(super) struct GeneratedRuns {
     pub(super) opaque_revision: u64,
     opaque_commands: usize,
     opaque_bytes: usize,
+    opaque_work: usize,
+    work: usize,
     rows: Vec<u8>,
     // Reused scratch, indexed by native binding slot and raster state.
     indices: Vec<[u32; STATES]>,
@@ -109,7 +111,7 @@ impl SceneResources {
             if let Some(prefix) = upload {
                 culling.upload_runs(device, &runs.rows, prefix)?;
             }
-            culling.pack_runs(device, shader, runs.rows.len(), runs.rows.len(), None)?;
+            culling.pack_runs(device, shader, runs.rows.len(), runs.work, None)?;
         }
         let output = (runs.commands.clone(), runs.plan.clone());
         self.generated_runs.key = Some(key);
@@ -224,7 +226,7 @@ impl GeneratedRuns {
     pub(super) fn shadow_rows(&self, revision: u64, arguments: BufferId) -> Option<(usize, usize)> {
         let (current, _, buffer) = self.key?;
         (current == revision && buffer == arguments && !self.casters.is_empty())
-            .then_some((self.rows.len(), self.opaque_bytes))
+            .then_some((self.rows.len(), self.opaque_work))
     }
 
     pub(super) fn shadow_plan(
@@ -253,11 +255,6 @@ impl GeneratedRuns {
         compact_limit: u32,
     ) -> gpui::Result<bool> {
         let multi = scene.backend == BackendKind::Dx12;
-        let limit = if multi {
-            compact_limit as usize
-        } else {
-            MAX_RUN
-        };
         let count = scene.batches.len();
         let opaque = scene.first_blended_batch_index().unwrap_or(count);
         let blends = scene.blended_order();
@@ -277,6 +274,10 @@ impl GeneratedRuns {
                     .iter()
                     .all(|source| source.max_indices <= INDEX_COUNT)
             };
+        // Indexed multi-draw consumes individual meshes. Otherwise the GPU
+        // concatenates up to MAX_RUN visible triangle lists per command.
+        let dense = multi && !indexed_stream;
+        let limit = if indexed_stream { compact_limit as usize } else { MAX_RUN };
         // A non-indexed multi-draw stream never reads the shared quad
         // buffer. Allocate it only on the first compatible revision.
         if (!multi || indexed_stream) && self.indices_buffer.is_none() {
@@ -382,7 +383,7 @@ impl GeneratedRuns {
                             pipeline,
                             group.binding,
                             arguments,
-                            slot,
+                            if dense { base + commands.len() } else { slot },
                             base,
                             multi,
                             self.indices_buffer.filter(|_| indexed),
@@ -392,6 +393,13 @@ impl GeneratedRuns {
             }
             self.opaque_commands = commands.len();
             self.opaque_bytes = self.rows.len();
+            self.opaque_work = if dense {
+                self.opaque_commands
+            } else if multi {
+                (self.opaque_bytes - 16) / 4
+            } else {
+                self.opaque_bytes / 16 - 1
+            };
         }
         // Only adjacent equal-state translucent rows can share a draw.
         // Stable GPU compaction preserves the painter permutation.
@@ -435,7 +443,7 @@ impl GeneratedRuns {
                 pipeline,
                 binding,
                 arguments,
-                slot,
+                if dense { base + commands.len() } else { slot },
                 base,
                 multi,
                 self.indices_buffer.filter(|_| indexed),
@@ -446,11 +454,16 @@ impl GeneratedRuns {
             debug_assert_eq!(self.rows.len(), 16 + count * 4);
             self.rows[8] = u8::from(indexed_stream);
             self.rows[4..8].copy_from_slice(&(base as u32).to_le_bytes());
+            if dense {
+                self.rows[12..16].copy_from_slice(&(count as u32).to_le_bytes());
+                append_run_ranges(&mut self.rows, &self.lengths);
+            }
             self.rows.resize(self.rows.len().next_multiple_of(16), 0);
-            count as u32
+            if dense { commands.len() as u32 } else { count as u32 }
         } else {
             (self.rows.len() / 16 - 1) as u32
         };
+        self.work = count as usize;
         self.rows[..4].copy_from_slice(&count.to_le_bytes());
         if trace_timings() {
             eprintln!(
@@ -466,7 +479,7 @@ impl GeneratedRuns {
             );
         }
         self.commands = commands.into();
-        self.plan = if multi {
+        self.plan = if indexed_stream {
             Some(Arc::new(DrawRunPlan::from_representatives(
                 &self.commands,
                 self.lengths.clone(),
@@ -476,6 +489,18 @@ impl GeneratedRuns {
             None
         };
         Ok(true)
+    }
+}
+
+// One word per command follows the logical IDs. The low 24 bits hold
+// the first ID's offset and the high byte holds length minus one.
+fn append_run_ranges(rows: &mut Vec<u8>, lengths: &[u32]) {
+    let mut first = 0u32;
+    for &length in lengths {
+        debug_assert!((1..=MAX_RUN as u32).contains(&length));
+        debug_assert!(first < 1 << 24);
+        rows.extend_from_slice(&(first | ((length - 1) << 24)).to_le_bytes());
+        first += length;
     }
 }
 
@@ -538,6 +563,26 @@ fn take_run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dense_draws_keep_source_order_and_disjoint_span_storage() {
+        let mut rows = Vec::new();
+        let lengths = [1, 2, 3, 4, 5, 1, 127, 128, 2];
+        append_run_ranges(&mut rows, &lengths);
+        let mut cursor = 0;
+        let mut end = 0;
+        for (bytes, len) in rows.chunks_exact(4).zip(lengths) {
+            let word = u32::from_le_bytes(bytes.try_into().unwrap());
+            assert_eq!(word & 0xffffff, cursor);
+            assert_eq!((word >> 24) + 1, len);
+            if len > 1 {
+                assert!(cursor / 2 >= end);
+                end = cursor / 2 + len.div_ceil(4);
+            }
+            cursor += len;
+        }
+        assert!(end <= cursor / 2);
+    }
 
     #[test]
     fn ordered_draws_keep_disjoint_contiguous_ranges_across_run_limits() {

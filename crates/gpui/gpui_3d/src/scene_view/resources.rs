@@ -926,7 +926,7 @@ fn create_pipeline(
             }
             .ok_or_else(|| anyhow!("GPUI 3D vertex shader is unavailable"))?,
             vertex_entry_point: if variant == 2 {
-                if context.backend_kind() == BackendKind::Dx11 && resources.generated_runs_shader.is_some() {
+                if resources.generated_runs_shader.is_some() {
                     "vs_generated_runs"
                 } else {
                     "vs_generated_voxel"
