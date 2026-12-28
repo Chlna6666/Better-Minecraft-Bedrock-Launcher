@@ -10,4 +10,4 @@ Terminal=false
 Categories=Game;Utility;
 Keywords=Minecraft;Bedrock;Launcher;
 StartupNotify=true
-StartupWMClass=BMCBL
+StartupWMClass=io.github.chlna6666.BMCBL

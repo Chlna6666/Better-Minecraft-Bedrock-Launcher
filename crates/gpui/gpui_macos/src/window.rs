@@ -748,7 +748,7 @@ impl MacWindow {
             window_background: _window_background,
             window_min_size,
             tabbing_identifier,
-            window_icon: _,
+            window_icons: _,
             window_corner_preference: _,
         }: WindowParams,
         executor: ForegroundExecutor,

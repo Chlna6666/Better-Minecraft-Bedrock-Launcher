@@ -98,7 +98,9 @@ impl Window {
             WindowParams {
                 bounds,
                 titlebar,
-                window_icon: window_icon.or_else(|| cx.default_window_icon.clone()),
+                window_icons: window_icon
+                    .map(|icon| std::sync::Arc::from([icon]))
+                    .unwrap_or_else(|| cx.default_window_icons.clone()),
                 kind,
                 is_movable,
                 is_resizable,
@@ -474,8 +476,8 @@ impl Window {
             })
         });
 
-        if let Some(app_id) = app_id {
-            platform_window.set_app_id(&app_id);
+        if let Some(app_id) = app_id.as_deref().or(cx.default_window_app_id.as_deref()) {
+            platform_window.set_app_id(app_id);
         }
 
         platform_window.map_window().unwrap();

@@ -320,6 +320,7 @@ impl Render for AppChromeView {
                 self.titlebar_over_photo,
                 self.index,
                 window.viewport_size().width,
+                window.scale_factor(),
                 cx,
             )));
         if self.panel == Panel::Search {

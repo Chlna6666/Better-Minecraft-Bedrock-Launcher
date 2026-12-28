@@ -147,7 +147,17 @@ jobs:
           BMCBL_BUILD_CHANNEL: ${{ inputs.channel }}
           GDK_RELEASE_KEY: ${{ secrets.GDK_RELEASE_KEY }}
           GDK_PREVIEW_KEY: ${{ secrets.GDK_PREVIEW_KEY }}
-        run: cargo build --release --bin BMCBL --locked
+        run: |
+          cargo build --release --bin BMCBL --locked \
+            --message-format=json-render-diagnostics > "$RUNNER_TEMP/bmcbl-build.json"
+          package_id="$(cargo metadata --locked --no-deps --format-version 1 | \
+            jq -er --arg manifest "$(realpath Cargo.toml)" \
+              '.packages[] | select(.manifest_path == $manifest) | .id')"
+          out_dir="$(jq -ers --arg id "$package_id" \
+            '[.[] | select(.reason == "build-script-executed" and .package_id == $id) | .out_dir] | last // error("BMCBL build outputs missing")' \
+            "$RUNNER_TEMP/bmcbl-build.json")"
+          test -s "$out_dir/linux-desktop/icon-files.txt"
+          echo "BMCBL_DESKTOP_ASSETS=$out_dir/linux-desktop" >> "$GITHUB_ENV"
 
       - name: Mark complete Linux release dependency cache eligible
         run: echo "CACHE_ON_FAILURE=true" >> "$GITHUB_ENV"
@@ -163,11 +173,12 @@ jobs:
             --version "${{ inputs.build_version }}" \
             --channel "${{ inputs.channel }}" \
             --binary target/release/BMCBL \
+            --desktop-assets "$BMCBL_DESKTOP_ASSETS" \
             --output-dir dist/linux
 
       - name: Validate package metadata
         run: |
-          desktop-file-validate packaging/linux/io.github.chlna6666.BMCBL.desktop
+          desktop-file-validate packaging/linux/*.desktop
           appstreamcli validate --no-net packaging/linux/io.github.chlna6666.BMCBL.metainfo.xml
           dpkg-deb --info dist/linux/*.deb
           rpm -qip dist/linux/*.rpm

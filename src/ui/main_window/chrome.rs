@@ -209,6 +209,7 @@ pub(super) fn titlebar(
     over_photo: bool,
     index: usize,
     viewport_width: Pixels,
+    scale_factor: f32,
     cx: &App,
 ) -> Div {
     let gutter = px((viewport_width / px(1.) * 0.031).clamp(24., 64.));
@@ -230,7 +231,7 @@ pub(super) fn titlebar(
         .gap(px(11.))
         .child(
             div().size(px(31.)).flex_none().child(
-                crate::ui::interface::logo(cx, false)
+                crate::ui::interface::logo(cx, false, scale_factor)
                     .size_full()
                     .object_fit(ObjectFit::Contain),
             ),

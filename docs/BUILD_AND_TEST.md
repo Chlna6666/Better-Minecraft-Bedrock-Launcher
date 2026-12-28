@@ -40,6 +40,14 @@ pwsh -File scripts/size-report.ps1 -NoBuild
 `-Baseline <json>` 对比包含 `exe_bytes` 的基线 JSON。资源与 EXE 的原始数据只写入
 `target/`，不提交到仓库。
 
+### Linux 桌面图标
+
+Cargo 构建阶段通过 `build/linux_desktop.rs` 在本次 `OUT_DIR/linux-desktop/` 生成多分辨率 PNG 和安装清单。GPUI 的 X11 窗口直接使用其中同一批编译图标，不在启动时缩放。打包脚本只安装清单中的文件及 `packaging/linux/` 静态桌面条目；通过 `--desktop-assets` 传入本次编译的资源目录，CI 从 Cargo 的 JSON 构建消息读取准确的路径。
+
+DEB、RPM 由系统软件包管理器注册启动器与游戏桌面标识。AppImage 与 Flatpak 使用各自的桌面集成机制；未经桌面集成的便携版或源码运行在 Wayland 上可能使用系统默认图标。构建和启动程序均不主动写入用户或系统桌面注册文件。
+
+启动器及其子窗口使用 `io.github.chlna6666.BMCBL`。Wine 按 `minecraft.windows.exe` 匹配游戏，不匹配通用 Wine 或 Steam。图标按照 hicolor 1x/2x 目录提供到 512 物理像素，Minecraft 像素画采用点采样保留原始颜色。Flatpak 使用自身命名空间导出游戏条目，匹配依赖桌面支持 `StartupWMClass`。
+
 ## 3. Feature 与后端矩阵
 
 根 package 的默认 feature：

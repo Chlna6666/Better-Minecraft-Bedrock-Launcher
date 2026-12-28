@@ -3,6 +3,9 @@
     reason = "Windows shell identity API consumes a process-lifetime UTF-16 pointer"
 )]
 
+#[cfg(target_os = "linux")]
+mod linux_desktop;
+
 use crate::http::gpui_client::create;
 use crate::i18n::Locale;
 use crate::launch::LaunchMode;
@@ -380,7 +383,10 @@ pub(crate) fn run(bootstrap: AppBootstrap) -> Result<()> {
     };
 
     // Native events and GPUI run on the HWND-owning thread. RenderOwner is independent.
-    gpui_platform::application_with_renderer_options(renderer_options)
+    let application = gpui_platform::application_with_renderer_options(renderer_options);
+    #[cfg(target_os = "linux")]
+    let application = linux_desktop::configure(application);
+    application
         .with_image_pipeline_config(image_pipeline)
         .with_platform_default_font(default_font)
         .with_assets(crate::assets::asset_source::AppAssets)

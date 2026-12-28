@@ -63,6 +63,7 @@ pub(crate) fn initialize(choice: Interface, offer: bool, cx: &mut App) {
 // whole wallpapers, account avatars or images from a downloaded instance.
 #[derive(Default)]
 struct SwitchArtwork {
+    scale_factor: f32,
     logo: Option<SizedImagePreload>,
     empty: Option<SizedImagePreload>,
     samples: [Option<SizedImagePreload>; 2],
@@ -81,6 +82,7 @@ fn prepare_artwork(window: &Window, resume_settings: bool, cx: &mut App) {
         Some(cx.preload_sized_image(target))
     };
     let artwork = SwitchArtwork {
+        scale_factor: window.scale_factor(),
         logo: preload("images/logo.png", 31., 31., ObjectFit::Contain),
         empty: preload("images/logo.png", 124., 124., ObjectFit::Contain),
         samples: [false, true].map(|dark| {
@@ -103,8 +105,11 @@ fn prepare_artwork(window: &Window, resume_settings: bool, cx: &mut App) {
     cx.set_global(artwork);
 }
 
-pub(super) fn logo(cx: &App, home: bool) -> Img {
+pub(super) fn logo(cx: &App, home: bool, scale_factor: f32) -> Img {
+    // The preload is tied to the initial physical size. After moving the
+    // window to a HiDPI display, let GPUI size the original image anew.
     cx.try_global::<SwitchArtwork>()
+        .filter(|art| art.scale_factor == scale_factor)
         .and_then(|art| {
             if home {
                 art.empty.as_ref()

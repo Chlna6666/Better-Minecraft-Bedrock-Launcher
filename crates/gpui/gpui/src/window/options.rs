@@ -232,7 +232,7 @@ pub struct WindowParams {
     #[cfg_attr(feature = "wayland", allow(dead_code))]
     pub titlebar: Option<TitlebarOptions>,
 
-    pub window_icon: Option<WindowIconSource>,
+    pub window_icons: Arc<[WindowIconSource]>,
 
     /// The kind of window to create
     #[cfg_attr(any(target_os = "linux", target_os = "freebsd"), allow(dead_code))]

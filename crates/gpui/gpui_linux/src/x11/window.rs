@@ -105,6 +105,7 @@ x11rb::atom_manager! {
         WM_CHANGE_STATE,
         WM_TRANSIENT_FOR,
         _NET_WM_PID,
+        _NET_WM_ICON,
         _NET_WM_NAME,
         _NET_WM_STATE,
         _NET_WM_STATE_MAXIMIZED_VERT,
@@ -127,6 +128,49 @@ x11rb::atom_manager! {
         _GTK_FRAME_EXTENTS,
         _GTK_EDGE_CONSTRAINTS,
         _NET_CLIENT_LIST_STACKING,
+    }
+}
+
+// EWMH uses host-order CARDINALs in ARGB order (not raw RGBA bytes).
+/// EWMH encodes consecutive width/height/ARGB blocks. A window manager can
+/// choose the closest physical size instead of enlarging a single small icon.
+fn net_wm_icon(icons: &[gpui::WindowIconSource], max_request_bytes: usize) -> Option<Vec<u32>> {
+    // Reserve the ChangeProperty header and extended request length.
+    let max_words = max_request_bytes.saturating_sub(28) / 4;
+    let mut data = Vec::new();
+    for icon in icons {
+        let Some(pixels) = (icon.width as usize).checked_mul(icon.height as usize) else {
+            continue;
+        };
+        let Some(bytes) = pixels.checked_mul(4) else {
+            continue;
+        };
+        if pixels == 0 || bytes != icon.rgba.len()
+            || pixels.checked_add(2).and_then(|size| data.len().checked_add(size))
+                .is_none_or(|size| size > max_words)
+        {
+            continue;
+        }
+        data.reserve(pixels + 2);
+        data.extend([icon.width, icon.height]);
+        data.extend(icon.rgba.chunks_exact(4).map(|p| u32::from_be_bytes([p[3], p[0], p[1], p[2]])));
+    }
+    (!data.is_empty()).then_some(data)
+}
+
+#[cfg(test)]
+mod icon_tests {
+    use super::net_wm_icon;
+    use gpui::WindowIconSource;
+
+    #[test]
+    fn multiple_sizes_use_ewmh_argb_order() {
+        let small = WindowIconSource::from_rgba(1, 1, vec![0x11, 0x22, 0x33, 0x44]).unwrap();
+        let large = WindowIconSource::from_rgba(2, 2, vec![0xff; 16]).unwrap();
+        let icons = [small, large];
+        assert_eq!(net_wm_icon(&icons, 64).unwrap(), vec![1, 1, 0x44112233, 2, 2, u32::MAX, u32::MAX, u32::MAX, u32::MAX]);
+        assert_eq!(net_wm_icon(&icons, 40).unwrap(), vec![1, 1, 0x44112233]);
+        assert!(net_wm_icon(&icons, 39).is_none());
     }
 }
 
@@ -679,6 +723,17 @@ impl X11WindowState {
                     &[pid],
                 ),
             )?;
+
+            if let Some(data) = net_wm_icon(&params.window_icons, xcb.maximum_request_bytes()) {
+                // An optional icon must never prevent the window from opening.
+                check_reply(
+                    || "X11 ChangeProperty for _NET_WM_ICON failed.",
+                    xcb.change_property32(
+                        xproto::PropMode::REPLACE, x_window, atoms._NET_WM_ICON,
+                        xproto::AtomEnum::CARDINAL, &data,
+                    ),
+                ).log_err();
+            }
 
             if let Some(size) = params.window_min_size {
                 let mut size_hints = WmSizeHints::new();

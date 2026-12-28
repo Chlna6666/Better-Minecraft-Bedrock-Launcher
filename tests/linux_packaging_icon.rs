@@ -1,71 +1,100 @@
-use std::fs;
-use std::path::Path;
+use std::{collections::BTreeSet, fs, path::Path};
+
+#[path = "../build/linux_desktop.rs"]
+mod desktop_assets;
 
 #[test]
-fn test_linux_packaging_icon_configuration() {
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let script_path = manifest_dir.join("scripts").join("package-linux.sh");
-    assert!(script_path.is_file(), "package-linux.sh must exist");
+fn linux_desktop_assets_have_native_dpi_sizes() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let temp = tempfile::tempdir().unwrap();
+    desktop_assets::generate(root, temp.path()).unwrap();
 
-    let script_content = fs::read_to_string(&script_path).expect("failed to read package-linux.sh");
-
-    // Must prefer high resolution logo.png rather than icon.ico frame [0]
-    assert!(
-        script_content.contains("assets/images/logo.png"),
-        "package-linux.sh must reference assets/images/logo.png as high-res icon source"
-    );
-
-    // Verify logo.png exists and is high-resolution
-    let logo_path = manifest_dir.join("assets").join("images").join("logo.png");
-    assert!(logo_path.is_file(), "assets/images/logo.png must exist");
-
-    let logo_img = image::open(&logo_path).expect("failed to open assets/images/logo.png");
-    assert!(
-        logo_img.width() >= 512 && logo_img.height() >= 512,
-        "assets/images/logo.png should be at least 512x512, got {}x{}",
-        logo_img.width(),
-        logo_img.height()
-    );
-
-    // Check all standard hicolor sizes are generated
-    for size in [16, 32, 48, 64, 128, 256, 512] {
-        let size_str = format!("{size}x{size}");
-        assert!(
-            script_content.contains(&format!("icons/hicolor/{size_str}/apps")),
-            "package-linux.sh must install {size_str} icon"
+    let output = temp.path().join("linux-desktop");
+    let manifest = fs::read_to_string(output.join("icon-files.txt")).unwrap();
+    let listed: BTreeSet<_> = manifest.lines().map(str::to_owned).collect();
+    let mut expected = BTreeSet::new();
+    let master = image::open(root.join("assets/images/minecraft/Release.png"))
+        .unwrap()
+        .into_rgba8();
+    let original_palette: BTreeSet<_> = master.pixels().map(|pixel| pixel.0).collect();
+    let mut physical = BTreeSet::new();
+    let mut timestamps = Vec::new();
+    for (folder, edge) in desktop_assets::targets() {
+        physical.insert(edge);
+        for name in [desktop_assets::APP_ID, desktop_assets::GAME_ID] {
+            let relative = format!("hicolor/{folder}/apps/{name}.png");
+            expected.insert(relative.clone());
+            let path = output.join(relative);
+            let icon = image::open(&path).unwrap().into_rgba8();
+            assert_eq!(icon.dimensions(), (edge, edge));
+            if name == desktop_assets::GAME_ID {
+                assert!(
+                    icon.pixels()
+                        .all(|pixel| original_palette.contains(&pixel.0))
+                );
+            }
+            timestamps.push((
+                path.clone(),
+                fs::metadata(path).unwrap().modified().unwrap(),
+            ));
+        }
+    }
+    assert_eq!(listed, expected);
+    assert_eq!(listed.len(), 50);
+    assert_eq!(physical.len(), 16);
+    let embedded = fs::read_to_string(output.join("window_icons.rs")).unwrap();
+    assert_eq!(embedded.matches("include_bytes!").count(), physical.len());
+    for edge in physical {
+        assert!(embedded.contains(&format!("({edge}, include_bytes!")));
+    }
+    // 32 logical pixels at 2x must use exactly the same artwork as 64 at 1x.
+    for name in [desktop_assets::APP_ID, desktop_assets::GAME_ID] {
+        let path = |folder| output.join(format!("hicolor/{folder}/apps/{name}.png"));
+        assert_eq!(
+            fs::read(path("32x32@2")).unwrap(),
+            fs::read(path("64x64")).unwrap()
         );
     }
-
-    // Check pixmaps fallback is installed
-    assert!(
-        script_content.contains("usr/share/pixmaps"),
-        "package-linux.sh must install pixmaps fallback icon"
-    );
-
-    // Check RPM spec %files lists the installed icons
-    for size in [16, 32, 48, 64, 128, 256, 512] {
-        let size_str = format!("{size}x{size}");
-        assert!(
-            script_content.contains(&format!(
-                "/usr/share/icons/hicolor/{size_str}/apps/$APP_ID.png"
-            )),
-            "rpm spec %files must list /usr/share/icons/hicolor/{size_str}/apps/$APP_ID.png"
-        );
+    desktop_assets::generate(root, temp.path()).unwrap();
+    for (path, before) in timestamps {
+        assert_eq!(fs::metadata(path).unwrap().modified().unwrap(), before);
     }
-    assert!(
-        script_content.contains("/usr/share/pixmaps/$APP_ID.png"),
-        "rpm spec %files must list /usr/share/pixmaps/$APP_ID.png"
-    );
+}
 
-    // Check desktop file references io.github.chlna6666.BMCBL
-    let desktop_path = manifest_dir
-        .join("packaging")
-        .join("linux")
-        .join("io.github.chlna6666.BMCBL.desktop");
-    assert!(desktop_path.is_file(), "desktop file must exist");
-    let desktop_content = fs::read_to_string(&desktop_path).expect("failed to read desktop file");
-    assert!(
-        desktop_content.contains("Icon=io.github.chlna6666.BMCBL"),
-        "desktop file must specify Icon=io.github.chlna6666.BMCBL"
-    );
+#[test]
+fn compiler_rejects_upscaling_a_low_resolution_source() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::create_dir_all(temp.path().join("assets/images")).unwrap();
+    image::RgbaImage::new(64, 64)
+        .save(temp.path().join("assets/images/logo.png"))
+        .unwrap();
+    let error = desktop_assets::generate(temp.path(), &temp.path().join("out")).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+}
+
+#[test]
+fn linux_packaging_only_installs_compiled_assets() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let script = fs::read_to_string(root.join("scripts/package-linux.sh")).unwrap();
+    assert!(script.contains("--desktop-assets"));
+    assert!(script.contains("$DESKTOP_ASSETS/icon-files.txt"));
+    assert!(script.contains("/usr/share/icons/hicolor/*/apps/$APP_ID.png"));
+    assert!(script.contains("/usr/share/icons/hicolor/*/apps/$GAME_ID.png"));
+    assert!(script.contains("/usr/share/pixmaps/$APP_ID.png"));
+    assert!(!script.contains("python3"));
+    let launcher = fs::read_to_string(root.join(format!(
+        "packaging/linux/{}.desktop",
+        desktop_assets::APP_ID
+    )))
+    .unwrap();
+    let game = fs::read_to_string(root.join(format!(
+        "packaging/linux/{}.desktop",
+        desktop_assets::GAME_ID
+    )))
+    .unwrap();
+    assert!(launcher.contains("Icon=io.github.chlna6666.BMCBL\n"));
+    assert!(launcher.contains("StartupWMClass=io.github.chlna6666.BMCBL\n"));
+    assert!(game.contains("StartupWMClass=minecraft.windows.exe\n"));
+    assert!(game.contains("Icon=io.github.chlna6666.BMCBL.Game\n"));
+    assert!(game.contains("NoDisplay=true\n"));
 }

@@ -1979,7 +1979,7 @@ impl WindowsWindow {
             .and_then(|titlebar| titlebar.title.as_ref())
             .map(|title| title.to_string())
             .unwrap_or_else(String::new);
-        let native_icon = params.window_icon.as_ref().and_then(|icon| {
+        let native_icon = params.window_icons.first().and_then(|icon| {
             ::winit::window::Icon::from_rgba(icon.rgba.as_ref().to_vec(), icon.width, icon.height)
                 .log_err()
         });
@@ -2070,7 +2070,7 @@ impl WindowsWindow {
                 winit_window.is_maximized(),
             );
         }
-        if params.window_icon.is_none()
+        if params.window_icons.is_empty()
             && let Some(hwnd) = hwnd
         {
             Self::apply_process_default_window_icon(hwnd);
@@ -3835,7 +3835,7 @@ mod tests {
                 traffic_light_position: None,
                 transparent_caption_height: None,
             }),
-            window_icon: None,
+            window_icons: std::sync::Arc::from([]),
             kind: WindowKind::Normal,
             is_movable: true,
             is_resizable: true,

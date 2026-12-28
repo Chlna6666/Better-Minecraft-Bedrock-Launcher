@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Minecraft Bedrock Edition
+Comment=Minecraft Bedrock game window managed by BMCBL
+Exec=BMCBL
+Icon=io.github.chlna6666.BMCBL.Game
+StartupWMClass=minecraft.windows.exe
+NoDisplay=true
+Terminal=false
+Categories=Game;

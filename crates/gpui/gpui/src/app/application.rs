@@ -164,11 +164,26 @@ impl Application {
         self
     }
 
+    /// Sets the desktop entry ID for windows without an explicit `WindowOptions::app_id`.
+    /// On Linux this is the Wayland app_id and X11 WM_CLASS, without ".desktop".
+    pub fn with_default_window_app_id(self, app_id: impl Into<String>) -> Self {
+        self.0.borrow_mut().default_window_app_id = Some(app_id.into());
+        self
+    }
+
     /// Registers the default native window icon for the application.
     ///
     /// Windows opened without an explicit [`crate::WindowOptions::window_icon`] will inherit it.
     pub fn with_default_window_icon(self, icon: crate::WindowIconSource) -> Self {
-        self.0.borrow_mut().default_window_icon = Some(icon);
+        self.with_default_window_icons(vec![icon])
+    }
+
+    /// Registers native icons at multiple physical pixel sizes. The first is the
+    /// primary icon on platforms that only support a single size. Platforms
+    /// with native multi-size selection can use the full set without upscaling.
+    /// An explicit per-window icon replaces the entire default set.
+    pub fn with_default_window_icons(self, icons: Vec<crate::WindowIconSource>) -> Self {
+        self.0.borrow_mut().default_window_icons = icons.into();
         self
     }
 

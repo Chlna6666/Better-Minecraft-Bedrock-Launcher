@@ -4,7 +4,7 @@ set -euo pipefail
 sudo apt-get update
 sudo apt-get install -y --no-install-recommends \
   appstream build-essential clang cmake curl desktop-file-utils file \
-  flatpak flatpak-builder imagemagick libasound2-dev libdbus-1-dev \
+  flatpak flatpak-builder jq libasound2-dev libdbus-1-dev \
   libegl1-mesa-dev libfontconfig1-dev libfreetype6-dev libgl1-mesa-dev \
   libpipewire-0.3-dev libssl-dev libudev-dev libvulkan-dev libwayland-dev \
   libx11-dev libx11-xcb-dev libxcb-render0-dev libxcb-shape0-dev \

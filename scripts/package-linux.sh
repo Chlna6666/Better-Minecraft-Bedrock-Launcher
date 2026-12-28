@@ -2,6 +2,8 @@
 set -euo pipefail
 
 APP_ID="io.github.chlna6666.BMCBL"
+GAME_ID="$APP_ID.Game"
+WINE_DESKTOP_ID="minecraft.windows.exe"
 PACKAGE_NAME="bmcbl"
 DISPLAY_NAME="BMCBL"
 ARCH="x86_64"
@@ -11,6 +13,7 @@ FLATPAK_RUNTIME_VERSION="24.08"
 VERSION=""
 CHANNEL="stable"
 BINARY="target/release/BMCBL"
+DESKTOP_ASSETS="${BMCBL_DESKTOP_ASSETS:-}"
 OUTPUT_DIR="dist/linux"
 
 usage() {
@@ -20,6 +23,7 @@ Usage: $0 --version VERSION [options]
 Options:
   --channel stable|nightly   Build channel (default: stable)
   --binary PATH              Compiled BMCBL binary (default: target/release/BMCBL)
+  --desktop-assets PATH      The same build's Cargo OUT_DIR/linux-desktop
   --output-dir PATH          Output directory (default: dist/linux)
   -h, --help                 Show this help
 USAGE
@@ -37,6 +41,10 @@ while (($#)); do
       ;;
     --binary)
       BINARY="${2:?missing value for --binary}"
+      shift 2
+      ;;
+    --desktop-assets)
+      DESKTOP_ASSETS="${2:?missing value for --desktop-assets}"
       shift 2
       ;;
     --output-dir)
@@ -68,6 +76,12 @@ if [[ ! -x "$BINARY" ]]; then
   exit 1
 fi
 
+if [[ -z "$DESKTOP_ASSETS" || ! -s "$DESKTOP_ASSETS/icon-files.txt" ]]; then
+  echo "Missing compiled Linux desktop resources. Pass --desktop-assets with Cargo OUT_DIR/linux-desktop." >&2
+  exit 1
+fi
+DESKTOP_ASSETS="$(cd "$DESKTOP_ASSETS" && pwd)"
+
 for command in dpkg-deb rpmbuild curl file ldd flatpak flatpak-builder; do
   if ! command -v "$command" >/dev/null 2>&1; then
     echo "Required packaging command is unavailable: $command" >&2
@@ -78,13 +92,7 @@ done
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DESKTOP_SOURCE="$ROOT_DIR/packaging/linux/$APP_ID.desktop"
 METAINFO_SOURCE="$ROOT_DIR/packaging/linux/$APP_ID.metainfo.xml"
-if [[ -f "$ROOT_DIR/assets/images/logo.png" ]]; then
-  ICON_SOURCE="$ROOT_DIR/assets/images/logo.png"
-else
-  ICON_SOURCE="$ROOT_DIR/assets/icons/icon.ico"
-fi
-
-for source in "$DESKTOP_SOURCE" "$METAINFO_SOURCE" "$ICON_SOURCE"; do
+for source in "$DESKTOP_SOURCE" "$METAINFO_SOURCE" "$ROOT_DIR/packaging/linux/$GAME_ID.desktop"; do
   if [[ ! -f "$source" ]]; then
     echo "Required packaging source is missing: $source" >&2
     exit 1
@@ -107,35 +115,30 @@ else
 fi
 BUILD_DATE="$(date -u +%F)"
 
-convert_icon() {
-  local destination="$1"
-  local size="${2:-256x256}"
-  local source="$ICON_SOURCE"
-  if [[ "$source" =~ \.ico$ ]]; then
-    # In Windows ICO files, frame [0] is often 16x16. Frame [5] is 256x256.
-    source="${source}[5]"
-  fi
-  if command -v magick >/dev/null 2>&1; then
-    magick "$source" -background none -alpha on -resize "$size" "$destination"
-  elif command -v convert >/dev/null 2>&1; then
-    convert "$source" -background none -alpha on -resize "$size" "$destination"
-  else
-    echo "ImageMagick is required to convert $ICON_SOURCE" >&2
-    exit 1
-  fi
-}
-
 install_payload() {
   local root="$1"
   install -Dm755 "$BINARY" "$root/usr/bin/BMCBL"
   install -Dm644 "$DESKTOP_SOURCE" "$root/usr/share/applications/$APP_ID.desktop"
+  # Upstream Wine advertises the lowercase PE basename as the window app_id.
+  # An exact filename works even for compositors without WM_CLASS heuristics.
+  install -Dm644 "$ROOT_DIR/packaging/linux/$GAME_ID.desktop" \
+    "$root/usr/share/applications/$WINE_DESKTOP_ID.desktop"
   install -Dm644 "$METAINFO_SOURCE" "$root/usr/share/metainfo/$APP_ID.metainfo.xml"
   install -Dm644 "$ROOT_DIR/LICENSE" "$root/usr/share/licenses/$PACKAGE_NAME/LICENSE"
 
-  for size in 16 32 48 64 128 256 512; do
-    install -d "$root/usr/share/icons/hicolor/${size}x${size}/apps"
-    convert_icon "$root/usr/share/icons/hicolor/${size}x${size}/apps/$APP_ID.png" "${size}x${size}"
-  done
+  # The build script is the sole producer of these assets. Packaging only
+  # installs files from its explicit manifest into freedesktop locations.
+  while IFS= read -r relative; do
+    local directory="${relative%/apps/*}"
+    local filename="${relative##*/}"
+    if [[ ! "$directory" =~ ^hicolor/[0-9]+x[0-9]+(@2)?$ ]] ||
+        [[ "$relative" != "$directory/apps/$filename" ]] ||
+        [[ "$filename" != "$APP_ID.png" && "$filename" != "$GAME_ID.png" ]]; then
+      echo "Invalid compiled icon path: $relative" >&2
+      exit 1
+    fi
+    install -Dm644 "$DESKTOP_ASSETS/$relative" "$root/usr/share/icons/$relative"
+  done < "$DESKTOP_ASSETS/icon-files.txt"
 
   install -d "$root/usr/share/pixmaps"
   cp "$root/usr/share/icons/hicolor/256x256/apps/$APP_ID.png" "$root/usr/share/pixmaps/$APP_ID.png"
@@ -204,13 +207,9 @@ cp -a usr %{buildroot}/
 %files
 /usr/bin/BMCBL
 /usr/share/applications/$APP_ID.desktop
-/usr/share/icons/hicolor/16x16/apps/$APP_ID.png
-/usr/share/icons/hicolor/32x32/apps/$APP_ID.png
-/usr/share/icons/hicolor/48x48/apps/$APP_ID.png
-/usr/share/icons/hicolor/64x64/apps/$APP_ID.png
-/usr/share/icons/hicolor/128x128/apps/$APP_ID.png
-/usr/share/icons/hicolor/256x256/apps/$APP_ID.png
-/usr/share/icons/hicolor/512x512/apps/$APP_ID.png
+/usr/share/applications/$WINE_DESKTOP_ID.desktop
+/usr/share/icons/hicolor/*/apps/$GAME_ID.png
+/usr/share/icons/hicolor/*/apps/$APP_ID.png
 /usr/share/pixmaps/$APP_ID.png
 /usr/share/metainfo/$APP_ID.metainfo.xml
 /usr/share/licenses/$PACKAGE_NAME/LICENSE
@@ -256,6 +255,10 @@ chmod 0755 "$APPIMAGE_OUTPUT"
 FLATPAK_SOURCE="$WORK_DIR/flatpak-source"
 mkdir -p "$FLATPAK_SOURCE"
 cp -a "$APPDIR/usr" "$FLATPAK_SOURCE/usr"
+# Flatpak only exports entries in its own app namespace; keep StartupWMClass
+# for desktop shells that match the Wine window by class.
+mv "$FLATPAK_SOURCE/usr/share/applications/$WINE_DESKTOP_ID.desktop" \
+  "$FLATPAK_SOURCE/usr/share/applications/$GAME_ID.desktop"
 cat > "$FLATPAK_SOURCE/BMCBL-flatpak" <<'FLATPAK_RUN'
 #!/bin/sh
 export LD_LIBRARY_PATH="/app/lib:/app/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"

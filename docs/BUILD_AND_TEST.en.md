@@ -41,6 +41,14 @@ The script runs `cargo build --release --bin BMCBL` by default; `-NoBuild` reads
 artifacts. Pass `-Baseline <json>` to compare against a baseline containing `exe_bytes`.
 Raw resource/EXE measurements stay under `target/` and are not committed.
 
+### Linux taskbar icons
+
+Cargo compiles the multi-resolution PNGs and installation manifest in the current build's `OUT_DIR/linux-desktop/` via `build/linux_desktop.rs`. GPUI uses the same compiled artwork for X11 without startup resampling. Packaging installs the files listed by that manifest and the static desktop entries in `packaging/linux/`; pass the build's asset directory with `--desktop-assets`. CI selects the exact output directory from Cargo JSON build messages.
+
+DEB and RPM delegate desktop registration to the package manager. AppImage and Flatpak use their own desktop integration mechanisms; a portable or source build without desktop integration can use the shell's generic icon on Wayland. Neither compilation nor launching the application modifies the user's desktop registration.
+
+The launcher and its child windows use `io.github.chlna6666.BMCBL`, and Wine is matched only on `minecraft.windows.exe`, never a generic Wine or Steam class. Hicolor 1x/2x entries supply up to 512 physical pixels; nearest-neighbor sampling preserves the Minecraft pixel-art colors. Flatpak exports a namespaced game entry and relies on desktop support for `StartupWMClass`.
+
 ## 3. Features and backend matrix
 
 Root package default features:
