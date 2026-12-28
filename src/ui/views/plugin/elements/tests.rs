@@ -8,10 +8,9 @@ struct JoinRow {
 
 impl Render for JoinRow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let chrome = crate::ui::components::page_shell::PAGE_INSET_X * 2.
-            + crate::ui::components::page_shell::SPLIT_PAGE_SIDEBAR_WIDTH
-            + crate::ui::components::page_shell::SPLIT_PAGE_GAP
-            + px(30.); // Tools content inset and panel border.
+        let width = window.bounds().size.width;
+        // Standalone plugin detail pages have no settings sidebar.
+        let chrome = crate::ui::components::tabs::section_content_inset(width) * 2.;
         let row = render_validated_view_tree(&self.tree, "fixture", Some("room"), window, cx);
         let input = window.use_keyed_state::<PluginInput>(
             "plugin-input-fixture-room-room-code-1",
@@ -19,7 +18,7 @@ impl Render for JoinRow {
             |_, _| panic!("row input should already be registered"),
         );
         self.input = Some(input.read(cx).input.clone());
-        div().w(window.bounds().size.width - chrome).child(row)
+        div().debug_selector(|| "plugin-host-row".to_owned()).w(width - chrome).child(row)
     }
 }
 
@@ -103,7 +102,9 @@ fn assert_action_row(cx: &mut TestAppContext, text_size: TextSizeToken, height: 
         assert_eq!(paste.right() + px(8.), join.origin.x);
         assert!((input.center().y - paste.center().y).abs() <= px(1.));
         assert!((paste.center().y - join.center().y).abs() <= px(1.));
-        assert_eq!(join.right(), px(width - 370.));
+        let host = window.debug_bounds("plugin-host-row").unwrap();
+        assert_eq!(input.left(), host.left());
+        assert_eq!(join.right(), host.right());
         assert_eq!(input.size.height, height);
         let text = window.update(|_, cx| {
             probe
