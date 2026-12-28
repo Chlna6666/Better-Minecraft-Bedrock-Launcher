@@ -4420,6 +4420,9 @@ mod platform {
             // Count bindings are validated as strictly ordered. Walk them
             // alongside the commands rather than binary-searching per draw.
             let mut remaining_counts = counts;
+            // Staged signatures write root constants and draw arguments only.
+            // The IA binding survives consecutive ExecuteIndirect calls.
+            let mut staged_index = None;
             let mut step_iter = steps.iter().enumerate().peekable();
             let mut planned_runs = run_plan.into_iter().flat_map(|plan| plan.runs().iter().copied());
             while let Some((command_index, step)) = step_iter.next() {
@@ -4516,6 +4519,7 @@ mod platform {
                     &mut binding_state,
                 )?;
                 if let Some(count) = count {
+                    staged_index = None;
                     let pipeline = self.render_pipelines.get(step.pipeline())?;
                     let (signature, arguments, offset, index_view) = match step {
                         RenderCommand::DrawIndirect(draw) => (
@@ -4582,10 +4586,12 @@ mod platform {
                         indirect_count += 1;
                         run_count += 1;
                     }
-                    let index_view = self.index_buffer_view(draw.index_buffer, 0, 1)?;
-                    // SAFETY: the staging pass validated and transitioned the
-                    // index buffer and packed arguments; the pipeline is bound.
-                    unsafe { command_list.IASetIndexBuffer(Some(&index_view)); }
+                    if staged_index != Some(draw.index_buffer) {
+                        let index_view = self.index_buffer_view(draw.index_buffer, 0, 1)?;
+                        // SAFETY: staging validated and transitioned this index buffer.
+                        unsafe { command_list.IASetIndexBuffer(Some(&index_view)); }
+                        staged_index = Some(draw.index_buffer);
+                    }
                     self.execute_indirect(
                         &command_list,
                         encoder_id,
@@ -4594,6 +4600,7 @@ mod platform {
                         run_count,
                     )?;
                 } else {
+                    staged_index = None;
                     self.record_render_step_draw(
                         &command_list,
                         draw_step_constants_root_index,

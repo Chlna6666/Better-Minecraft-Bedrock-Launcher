@@ -19,6 +19,7 @@ struct Dx11PassState<'a> {
     groups: Option<&'a [BindGroupId]>,
     scissor: Option<(i32, i32, i32, i32)>,
     bindings: bindings::Bindings,
+    index_buffer: Option<IndexBufferBinding>,
 }
 
 impl CommandDevice for Dx11Device {
@@ -602,7 +603,10 @@ impl Dx11Device {
                             "index buffer range/usage mismatch".into(),
                         ));
                     }
-                    self.bind_index_buffer(index)?;
+                    if state.index_buffer != Some(index) {
+                        self.bind_index_buffer(index)?;
+                        state.index_buffer = Some(index);
+                    }
                     self.context.DrawIndexedInstanced(
                         draw.index_count,
                         draw.instance_count,
@@ -626,7 +630,10 @@ impl Dx11Device {
                     }
                     // The index range travels in the argument record, so only the binding
                     // and the buffer usage can be checked here.
-                    self.bind_index_buffer(draw.index_buffer)?;
+                    if state.index_buffer != Some(draw.index_buffer) {
+                        self.bind_index_buffer(draw.index_buffer)?;
+                        state.index_buffer = Some(draw.index_buffer);
+                    }
                     self.context
                         .DrawIndexedInstancedIndirect(&buffer.native, draw.offset as u32);
                 }
