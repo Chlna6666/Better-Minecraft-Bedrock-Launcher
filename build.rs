@@ -12,9 +12,8 @@ use std::process::Command;
 
 use pelite::pe64::{Pe, PeFile};
 
-mod entity_avatar;
-
 mod build {
+    pub mod entity_avatar;
     pub mod linux_desktop;
     pub mod locales;
     pub mod vibrant;
@@ -1073,7 +1072,7 @@ fn main() {
     compile_windows_resources();
 
     let (image_report, icon_report) = generate_asset_bundles_rs();
-    entity_avatar::generate();
+    build::entity_avatar::generate();
     let bloader_embedded = generate_embedded_bloader();
 
     generate_dependency_metadata_rs();
