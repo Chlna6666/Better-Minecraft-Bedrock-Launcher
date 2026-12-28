@@ -1,6 +1,9 @@
-#![expect(
-    unsafe_code,
-    reason = "console logging configures native Windows output handles"
+#![cfg_attr(
+    windows,
+    expect(
+        unsafe_code,
+        reason = "console logging configures native Windows output handles"
+    )
 )]
 
 use crate::utils::diagnostics;

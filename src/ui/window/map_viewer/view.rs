@@ -407,7 +407,7 @@ fn external_paths_are_importable(paths: &ExternalPaths) -> bool {
         .any(|path| region_package::is_path(path) || mcstructure::is_mcstructure_path(path))
 }
 
-pub(super) fn window_options(cx: &mut App, title: SharedString) -> WindowOptions {
+pub(super) fn window_options(cx: &mut App, #[cfg(windows)] title: SharedString) -> WindowOptions {
     let mut options = WindowOptions::default();
     options.window_bounds = Some(WindowBounds::centered(map_viewer_window_size(cx), cx));
     options.window_min_size = Some(size(

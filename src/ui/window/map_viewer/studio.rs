@@ -74,8 +74,7 @@ pub fn open(init: Option<Init>, launcher: &Window, cx: &mut App) {
     let Some(owner_hwnd) = hwnd(launcher) else {
         return;
     };
-    let title = t!("MapStudio.title");
-    let options = window_options(cx, title);
+    let options = window_options(cx, #[cfg(windows)] t!("MapStudio.title"));
     if let Err(error) = cx.open_window(options, move |window, cx| {
         #[cfg(windows)]
         if !bind_owner(window, owner_hwnd) {

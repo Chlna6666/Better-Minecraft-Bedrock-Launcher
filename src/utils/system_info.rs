@@ -1,6 +1,9 @@
-#![expect(
-    unsafe_code,
-    reason = "system information queries native Windows CPU and memory structures"
+#![cfg_attr(
+    windows,
+    expect(
+        unsafe_code,
+        reason = "system information queries native Windows CPU and memory structures"
+    )
 )]
 
 #[cfg(target_os = "windows")]

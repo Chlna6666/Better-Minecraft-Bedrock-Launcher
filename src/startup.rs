@@ -1,6 +1,9 @@
-#![expect(
-    unsafe_code,
-    reason = "startup singleton and foreground handling use native Windows handles"
+#![cfg_attr(
+    windows,
+    expect(
+        unsafe_code,
+        reason = "startup singleton and foreground handling use native Windows handles"
+    )
 )]
 
 use crate::cli::CliAction;

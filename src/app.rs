@@ -1,6 +1,9 @@
-#![expect(
-    unsafe_code,
-    reason = "Windows shell identity API consumes a process-lifetime UTF-16 pointer"
+#![cfg_attr(
+    windows,
+    expect(
+        unsafe_code,
+        reason = "Windows shell identity API consumes a process-lifetime UTF-16 pointer"
+    )
 )]
 
 #[cfg(target_os = "linux")]
@@ -588,7 +591,7 @@ fn open_main_window(
     #[cfg(windows)]
     let custom_intro = style.show_launch_animation && !crate::core::ui_prefs::reduced_motion();
     let window_title = crate::utils::app_info::runtime_app_name();
-    let window_options = main_window_options(&window_title, cx);
+    let window_options = main_window_options(#[cfg(windows)] &window_title, cx);
     let main_window = cx.open_window(window_options, move |window, cx| {
         window.set_title(&window_title);
         #[cfg(windows)]
@@ -856,7 +859,7 @@ pub(crate) fn open_debug_window(cx: &mut App) {
     }
 
     let window_title = format!("{} Debug", crate::utils::app_info::runtime_app_name());
-    let window_options = debug_window_options(&window_title, cx);
+    let window_options = debug_window_options(#[cfg(windows)] &window_title, cx);
     let debug_window = cx.open_window(window_options, move |window, cx| {
         window.set_title(&window_title);
 
@@ -898,7 +901,7 @@ fn main_window_surface_background() -> WindowBackgroundAppearance {
     }
 }
 
-fn main_window_options(window_title: &str, cx: &mut App) -> WindowOptions {
+fn main_window_options(#[cfg(windows)] window_title: &str, cx: &mut App) -> WindowOptions {
     let mut options = WindowOptions::default();
     let initial_size = crate::ui::main_window::MAIN_WINDOW_INITIAL_SIZE;
     options.window_bounds = Some(WindowBounds::centered(initial_size, cx));
@@ -934,7 +937,7 @@ fn main_window_options(window_title: &str, cx: &mut App) -> WindowOptions {
     options
 }
 
-fn debug_window_options(window_title: &str, cx: &mut App) -> WindowOptions {
+fn debug_window_options(#[cfg(windows)] window_title: &str, cx: &mut App) -> WindowOptions {
     let mut options = WindowOptions::default();
     options.window_bounds = Some(WindowBounds::centered(size(px(1100.), px(720.)), cx));
     options.window_min_size = Some(size(px(760.), px(560.)));

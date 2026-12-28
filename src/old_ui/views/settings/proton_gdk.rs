@@ -1,5 +1,4 @@
 use crate::old_ui::components::toast;
-use crate::old_ui::state::i18n::I18n;
 use crate::old_ui::theme::ThemeColors;
 use crate::old_ui::views::settings::state::{ProtonGdkRunnerEntry, SettingsPageState};
 use gpui::prelude::FluentBuilder as _;
@@ -124,7 +123,6 @@ fn refresh_runner_snapshot(cx: &mut App) {
 
 pub(super) fn render(
     colors: &ThemeColors,
-    i18n: &I18n,
     state: &SettingsPageState,
 ) -> impl IntoElement {
     let runner_root = crate::utils::file_ops::runners_dir();
@@ -139,9 +137,9 @@ pub(super) fn render(
         .flex()
         .flex_col()
         .gap(px(14.))
-        .child(page_heading(colors, i18n))
-        .child(environment_overview(colors, i18n, is_ready))
-        .child(source_selector(colors, i18n, source))
+        .child(page_heading(colors))
+        .child(environment_overview(colors, is_ready))
+        .child(source_selector(colors, source))
         .child(
             div()
                 .flex()
@@ -214,17 +212,17 @@ pub(super) fn render(
                     .children(runners.iter().cloned().map(|runner| {
                         let selected = selected_runner.as_ref()
                             == runner.executable.to_string_lossy().as_ref();
-                        installed_runner_card(colors, i18n, runner, selected)
+                        installed_runner_card(colors, runner, selected)
                     })),
             )
         })
         .when(!has_runners, |this| {
-            this.child(empty_runner_card(colors, i18n))
+            this.child(empty_runner_card(colors))
         })
-        .child(storage_footer(colors, i18n, runner_root))
+        .child(storage_footer(colors, runner_root))
 }
 
-fn page_heading(colors: &ThemeColors, i18n: &I18n) -> Div {
+fn page_heading(colors: &ThemeColors) -> Div {
     div()
         .flex()
         .items_start()
@@ -253,7 +251,6 @@ fn page_heading(colors: &ThemeColors, i18n: &I18n) -> Div {
 
 fn source_selector(
     colors: &ThemeColors,
-    i18n: &I18n,
     selected: crate::core::linux_runtime::ProtonGdkSource,
 ) -> Div {
     div()
@@ -404,7 +401,7 @@ fn source_option(
         })
 }
 
-fn environment_overview(colors: &ThemeColors, i18n: &I18n, is_ready: bool) -> Div {
+fn environment_overview(colors: &ThemeColors, is_ready: bool) -> Div {
     let (status, description, tone) = if is_ready {
         (
             t!("Settings.proton_gdk.ready"),
@@ -583,7 +580,6 @@ fn register_local_runner(window: &Window, cx: &mut App) {
 
 fn installed_runner_card(
     colors: &ThemeColors,
-    i18n: &I18n,
     runner: ProtonGdkRunnerEntry,
     selected: bool,
 ) -> Stateful<Div> {
@@ -769,7 +765,7 @@ fn installed_runner_card(
         })
 }
 
-fn empty_runner_card(colors: &ThemeColors, i18n: &I18n) -> Div {
+fn empty_runner_card(colors: &ThemeColors) -> Div {
     div()
         .w_full()
         .min_h(px(150.))
@@ -895,7 +891,7 @@ fn remove_runner(executable: &std::path::Path, selected: bool, cx: &mut App) {
     .detach();
 }
 
-fn storage_footer(colors: &ThemeColors, i18n: &I18n, runner_root: std::path::PathBuf) -> Div {
+fn storage_footer(colors: &ThemeColors, runner_root: std::path::PathBuf) -> Div {
     div()
         .mt(px(2.))
         .px(px(4.))

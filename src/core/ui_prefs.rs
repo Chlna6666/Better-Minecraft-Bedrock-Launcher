@@ -1,6 +1,9 @@
-#![expect(
-    unsafe_code,
-    reason = "Windows animation preference reads a native system parameter"
+#![cfg_attr(
+    windows,
+    expect(
+        unsafe_code,
+        reason = "Windows animation preference reads a native system parameter"
+    )
 )]
 
 use crate::utils::file_ops;

@@ -1,6 +1,9 @@
-#![expect(
-    unsafe_code,
-    reason = "opening a path delegates to the native Windows shell API"
+#![cfg_attr(
+    windows,
+    expect(
+        unsafe_code,
+        reason = "opening a path delegates to the native Windows shell API"
+    )
 )]
 
 #[cfg(target_os = "windows")]

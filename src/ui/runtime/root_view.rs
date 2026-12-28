@@ -222,6 +222,7 @@ impl Render for RootView {
             let main_window_id = cx
                 .global::<crate::ui::window::debug::DebugState>()
                 .main_window_id;
+            #[cfg(windows)]
             let agreement_visible = cx
                 .global::<crate::ui::state::agreement::AgreementState>()
                 .is_visible();

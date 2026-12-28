@@ -795,7 +795,6 @@ impl MainWindowView {
                 root = root.child(crate::old_ui::overlays::linux_runtime::render(
                     cx.global::<crate::old_ui::state::linux_runtime::LinuxRuntimeState>(),
                     &model.theme_colors,
-                    cx.global::<I18n>(),
                 ));
             }
 

@@ -4,7 +4,6 @@ use crate::old_ui::components::{button, modal};
 use crate::old_ui::hooks::use_linux_runtime::{
     authorize_and_install, can_authorize_install, dismiss, open_proton_gdk_settings, recheck,
 };
-use crate::old_ui::state::i18n::I18n;
 use crate::old_ui::views::tasks::task_stage_text;
 use crate::old_ui::state::linux_runtime::{LinuxRuntimeState, LinuxRuntimeStatus};
 use crate::old_ui::theme::ThemeColors;
@@ -16,7 +15,6 @@ use std::time::Duration;
 pub fn render(
     state: &LinuxRuntimeState,
     colors: &ThemeColors,
-    i18n: &I18n,
 ) -> AnyElement {
     if !state.visible {
         return Empty {}.into_any_element();

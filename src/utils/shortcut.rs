@@ -1,6 +1,9 @@
-#![expect(
-    unsafe_code,
-    reason = "shortcut creation calls native Windows Shell COM interfaces"
+#![cfg_attr(
+    windows,
+    expect(
+        unsafe_code,
+        reason = "shortcut creation calls native Windows Shell COM interfaces"
+    )
 )]
 
 use anyhow::Result;

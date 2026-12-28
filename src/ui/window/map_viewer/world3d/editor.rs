@@ -6171,7 +6171,7 @@ impl Drop for World3dEditorView {
 /// Opens a new independent 3D world editor window.
 pub fn open(init: World3dEditorInit, cx: &mut App) {
     let title = SharedString::from(format!("3D 世界编辑器 · {}", init.world_name));
-    let options = window_options(cx, title.clone());
+    let options = window_options(cx, #[cfg(windows)] title.clone());
     let slot: std::rc::Rc<
         std::cell::RefCell<Option<(World3dWorldKey, u64, WeakEntity<World3dEditorView>)>>,
     > = std::rc::Rc::new(std::cell::RefCell::new(None));
@@ -6222,7 +6222,7 @@ pub fn open(init: World3dEditorInit, cx: &mut App) {
     }
 }
 
-fn window_options(cx: &mut App, title: SharedString) -> WindowOptions {
+fn window_options(cx: &mut App, #[cfg(windows)] title: SharedString) -> WindowOptions {
     let window_size = size(px(1360.0), px(860.0));
     let mut options = WindowOptions::default();
     options.window_bounds = Some(WindowBounds::centered(window_size, cx));
