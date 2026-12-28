@@ -493,12 +493,23 @@ impl Window {
             visibility.is_visible(),
         );
 
+        // Keep explicit application-supplied CSD working; only a requested
+        // rounded transparent client window opts into GPUI's managed chrome.
+        let managed_client_frame = super::client_frame::ManagedClientFrame::new(
+            window_corner_preference,
+            window_decorations,
+            window_background,
+            is_resizable,
+        );
         let client_inset = if matches!(
             platform_window.window_decorations(),
             Decorations::Client { .. }
         ) && is_resizable
         {
-            let inset = platform_window.default_client_inset().unwrap_or(px(8.0));
+            let inset = managed_client_frame
+                .as_ref()
+                .map(|frame| frame.initial_inset())
+                .unwrap_or_else(|| platform_window.default_client_inset().unwrap_or(px(8.0)));
             platform_window.set_client_inset(inset);
             Some(inset)
         } else {
@@ -660,6 +671,7 @@ impl Window {
             pending_input_observers: SingleSubscriberSet::new(),
             prompt: None,
             client_inset,
+            managed_client_frame,
             window_control_drag_gesture: TitlebarGesture::default(),
             transparent_caption_enabled: transparent_caption_height.is_some(),
             transparent_caption_height,

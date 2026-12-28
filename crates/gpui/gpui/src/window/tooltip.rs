@@ -219,6 +219,16 @@ impl Window {
                 hitbox.and_then(|id| self.next_frame.hitboxes.clipped_bounds_for_id(id))
                     .unwrap_or(s.bounds)
             });
+        if let Some(mask) = self.managed_client_mask() {
+            let origin = mask.bounds.origin;
+            // Keep tooltips inside the client surface, not the transparent shadow.
+            return place(
+                source.map(|bounds| Bounds::new(bounds.origin - origin, bounds.size)),
+                pointer - origin,
+                measured,
+                mask.bounds.size,
+            ) + origin;
+        }
         place(source, pointer, measured, self.viewport_size())
     }
 }

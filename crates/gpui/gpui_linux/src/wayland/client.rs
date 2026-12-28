@@ -77,6 +77,10 @@ use wayland_protocols::xdg::decoration::zv1::client::{
 };
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 use wayland_protocols_plasma::blur::client::{org_kde_kwin_blur, org_kde_kwin_blur_manager};
+use wayland_protocols_plasma::shadow::client::{
+    org_kde_kwin_shadow::OrgKdeKwinShadow,
+    org_kde_kwin_shadow_manager::OrgKdeKwinShadowManager,
+};
 use xkbcommon::xkb::ffi::XKB_KEYMAP_FORMAT_TEXT_V1;
 use xkbcommon::xkb::{self, KEYMAP_COMPILE_NO_FLAGS, Keycode};
 
@@ -255,6 +259,7 @@ pub struct Globals {
         Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
     pub decoration_manager: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
     pub(super) background_effects: Rc<RefCell<super::background::BackgroundEffects>>,
+    pub(super) shadow_manager: Rc<RefCell<super::shadow::ShadowManager>>,
     pub text_input_manager: Option<zwp_text_input_manager_v3::ZwpTextInputManagerV3>,
     pub executor: ForegroundExecutor,
 }
@@ -305,6 +310,7 @@ impl Globals {
             fractional_scale_manager: globals.bind(&qh, 1..=1, ()).ok(),
             decoration_manager: globals.bind(&qh, 1..=1, ()).ok(),
             background_effects: super::background::BackgroundEffects::bind(&globals, &qh),
+            shadow_manager: Rc::new(RefCell::new(super::shadow::ShadowManager::bind(&globals, &qh))),
             text_input_manager: globals.bind(&qh, 1..=1, ()).ok(),
             executor,
             qh,
@@ -1077,6 +1083,23 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
         let mut client = this.client();
         let mut state = client.borrow_mut();
 
+        let shadows_changed = match &event {
+            wl_registry::Event::Global { name, interface, version } => state
+                .globals.shadow_manager.borrow_mut()
+                .global_added(registry, *name, interface, *version, qh),
+            wl_registry::Event::GlobalRemove { name } => state
+                .globals.shadow_manager.borrow_mut().global_removed(*name),
+            _ => false,
+        };
+        if shadows_changed {
+            let windows = state.windows.values().cloned().collect::<Vec<_>>();
+            drop(state);
+            for window in windows {
+                window.refresh_shadow_capabilities();
+            }
+            return;
+        }
+
         let backgrounds_changed = match &event {
             wl_registry::Event::Global {
                 name, interface, ..
@@ -1186,6 +1209,8 @@ delegate_noop!(WaylandClientStatePtr: ignore zwp_primary_selection_device_manage
 delegate_noop!(WaylandClientStatePtr: ignore wl_shm::WlShm);
 delegate_noop!(WaylandClientStatePtr: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(WaylandClientStatePtr: ignore wl_buffer::WlBuffer);
+delegate_noop!(WaylandClientStatePtr: ignore OrgKdeKwinShadowManager);
+delegate_noop!(WaylandClientStatePtr: ignore OrgKdeKwinShadow);
 delegate_noop!(WaylandClientStatePtr: ignore wl_region::WlRegion);
 delegate_noop!(WaylandClientStatePtr: ignore wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1);
 delegate_noop!(WaylandClientStatePtr: ignore zxdg_decoration_manager_v1::ZxdgDecorationManagerV1);

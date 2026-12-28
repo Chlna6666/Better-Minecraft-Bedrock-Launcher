@@ -661,6 +661,7 @@ pub struct Window {
     pub(crate) pending_input_observers: SingleSubscriberSet<AnyObserver>,
     pub(super) prompt: Option<RenderablePromptHandle>,
     pub(crate) client_inset: Option<Pixels>,
+    pub(super) managed_client_frame: Option<super::client_frame::ManagedClientFrame>,
     pub(super) window_control_drag_gesture: TitlebarGesture,
     pub(super) transparent_caption_enabled: bool,
     pub(super) transparent_caption_height: Option<Pixels>,

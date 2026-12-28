@@ -202,7 +202,8 @@ impl Window {
         #[cfg(feature = "bench-support")]
         let _retention_miss_scope = crate::diagnostics::retention_miss::FrameScope::begin();
         let frame_started_at = Instant::now();
-        if self.active_column.is_none() && self.try_commit_scroll_placement(cx) {
+        let client_frame_changed = self.sync_managed_client_frame();
+        if !client_frame_changed && self.active_column.is_none() && self.try_commit_scroll_placement(cx) {
             let metrics = FramePhaseMetrics {
                 build: frame_started_at.elapsed(),
                 scene_finish: self.last_generation_stats.scene_finish_elapsed,
@@ -1149,10 +1150,11 @@ impl Window {
         // Render the root view as an ordinary element subtree. Unchanged children reconcile
         // through the regular element retained replay proofs; there is no separate view cache
         // boundary wrapping the whole window.
-        let mut root_element = div()
+        let content_mask = self.managed_client_mask();
+        let content_root = div()
             .size_full()
-            .child(self.root.as_ref().unwrap().clone())
-            .into_any_element();
+            .child(self.root.as_ref().unwrap().clone());
+        let mut root_element = self.managed_client_root(content_root).into_any_element();
         let root_layout_elapsed = self.with_critical_draw(|window| {
             let layout_started_at = Instant::now(); // Profiling; visual sampling keeps the frame clock.
             root_element.layout_as_root(root_size.into(), window, cx);
@@ -1197,17 +1199,26 @@ impl Window {
             self.degrade_current_draw();
         } else if let Some(prompt) = self.prompt.take() {
             let mut element = prompt.view.any_view().into_any_element();
-            element.prepaint_as_root(Point::default(), root_size.into(), self, cx);
+            let content = content_mask.map_or(
+                Bounds::new(Point::default(), root_size), |mask| mask.bounds
+            );
+            self.with_content_mask(content_mask, |window| {
+                element.prepaint_as_root(content.origin, content.size.into(), window, cx)
+            });
             prompt_element = Some(element);
             self.prompt = Some(prompt);
         } else if let Some(active_drag) = cx.active_drag.take() {
             let mut element = active_drag.view.clone().into_any_element();
             let offset = self.mouse_position() - active_drag.cursor_offset;
-            element.prepaint_as_root(offset, AvailableSpace::min_size(), self, cx);
+            self.with_content_mask(content_mask, |window| {
+                element.prepaint_as_root(offset, AvailableSpace::min_size(), window, cx)
+            });
             active_drag_element = Some(element);
             cx.active_drag = Some(active_drag);
         } else {
-            tooltip_element = self.prepaint_tooltip(tooltip_hits, cx);
+            tooltip_element = self.with_content_mask(content_mask, |window| {
+                window.prepaint_tooltip(tooltip_hits, cx)
+            });
         }
 
         let overlay_prepaint_elapsed = overlay_prepaint_started_at.elapsed();
@@ -1271,12 +1282,12 @@ impl Window {
         if has_overlay_element && self.draw_budget_exhausted() {
             self.degrade_current_draw();
         } else if let Some(mut prompt_element) = prompt_element {
-            prompt_element.paint(self, cx);
+            self.with_content_mask(content_mask, |window| prompt_element.paint(window, cx));
         } else if let Some(mut drag_element) = active_drag_element {
-            drag_element.paint(self, cx);
+            self.with_content_mask(content_mask, |window| drag_element.paint(window, cx));
         } else if let Some(mut tooltip_element) = tooltip_element {
             let start = self.next_frame.scene().len();
-            tooltip_element.paint(self, cx);
+            self.with_content_mask(content_mask, |window| tooltip_element.paint(window, cx));
             let scene = self.next_frame.scene();
             let bounds = scene.bounds_for_range(start..scene.len());
             self.next_frame.painted_tooltip = self.tooltip_bounds.as_ref()

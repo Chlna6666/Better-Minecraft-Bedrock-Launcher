@@ -32,6 +32,23 @@ use std::{
 };
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
+/// Parameters for GPUI's exterior client-decoration shadow, in logical pixels.
+/// A native compositor extension may consume these without changing the titlebar.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClientWindowShadow {
+    /// Corner radius of the window silhouette.
+    pub radius: Pixels,
+    /// Transparent resize margin / shadow padding.
+    pub margin: Pixels,
+    /// Gaussian blur radius.
+    pub blur: Pixels,
+    /// Offset of the shadow from the window.
+    pub offset: Point<Pixels>,
+    /// Opacity of the neutral black shadow.
+    pub opacity: f32,
+}
+
 /// Whether the platform is currently presenting a window's frames.
 ///
 /// This is separate from activation/focus: a visible inactive tool window can still need
@@ -456,6 +473,13 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         WindowControls::default()
     }
     fn set_client_inset(&self, _inset: Pixels) {}
+    /// Request composition of GPUI's client shadow by an explicitly supported
+    /// native extension. Returns false if unavailable or if the request failed.
+    /// Passing None removes any installed shadow; no implicit environment guesses.
+    fn set_compositor_client_shadow(&self, _shadow: Option<ClientWindowShadow>) -> bool {
+        false
+    }
+
     fn gpu_specs(&self) -> Option<GpuSpecs>;
 
     fn update_ime_position(&self, _bounds: Bounds<Pixels>);

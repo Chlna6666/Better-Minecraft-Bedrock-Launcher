@@ -44,6 +44,7 @@ use gpui::WindowKind;
 use gpui::{
     AnyWindowHandle,
     Bounds,
+    ClientWindowShadow,
     CursorStyle,
     Decorations,
     DevicePixels,
@@ -164,6 +165,7 @@ pub struct WaylandWindowState {
     appearance: WindowAppearance,
     blur: Option<org_kde_kwin_blur::OrgKdeKwinBlur>,
     background_effect: Option<ExtBackgroundEffectSurfaceV1>,
+    native_shadow: Option<super::shadow::NativeShadow>,
     toplevel: xdg_toplevel::XdgToplevel,
     viewport: Option<wp_viewport::WpViewport>,
     viewport_destination_active: bool,
@@ -310,6 +312,7 @@ impl WaylandWindowState {
             app_id: None,
             blur: None,
             background_effect: None,
+            native_shadow: None,
             toplevel,
             viewport,
             viewport_destination_active: false,
@@ -557,6 +560,7 @@ impl Drop for WaylandWindow {
         state.presentation_clock.close();
         state.renderer.destroy();
         state.client_frame.take();
+        state.native_shadow.take();
         if let Some(decoration) = &state.decoration {
             decoration.destroy();
         }
@@ -680,6 +684,20 @@ impl WaylandWindowStatePtr {
     pub(super) fn refresh_background_effects(&self) {
         update_window(self.state.borrow_mut());
         self.surface().commit();
+    }
+
+    pub(super) fn refresh_shadow_capabilities(&self) {
+        let mut state = self.state.borrow_mut();
+        let available = state.globals.shadow_manager.borrow().current().is_some();
+        if !available {
+            state.native_shadow.take();
+        }
+        drop(state);
+        // The GPUI Window refreshes its decoration policy even when the OS theme
+        // itself did not change.
+        if let Some(callback) = self.callbacks.borrow_mut().appearance_changed.as_mut() {
+            callback();
+        }
     }
 
     pub fn handle(&self) -> AnyWindowHandle {
@@ -958,9 +976,15 @@ impl WaylandWindowStatePtr {
 
                 if let Some(mut configure) = state.in_progress_configure.take() {
                     let got_unmaximized = state.maximized && !configure.maximized;
+                    let decoration_policy_changed = state.fullscreen != configure.fullscreen
+                        || state.maximized != configure.maximized
+                        || state.tiling != configure.tiling;
                     state.fullscreen = configure.fullscreen;
                     state.maximized = configure.maximized;
                     state.tiling = configure.tiling;
+                    if state.fullscreen || state.maximized || state.tiling.is_tiled() {
+                        state.native_shadow.take();
+                    }
                     let visibility_changed = state.visibility != configure.visibility;
                     state.visibility = configure.visibility;
                     state.refresh_client_frame();
@@ -1006,6 +1030,13 @@ impl WaylandWindowStatePtr {
                     if let Some(size) = configure.size {
                         self.resize(size);
                     }
+                    if decoration_policy_changed {
+                        if let Some(callback) =
+                            self.callbacks.borrow_mut().appearance_changed.as_mut()
+                        {
+                            callback();
+                        }
+                    }
                 }
             }
             let mut state = self.state.borrow_mut();
@@ -1042,6 +1073,9 @@ impl WaylandWindowStatePtr {
             if let Some(decorations) = decorations {
                 let mut state = self.state.borrow_mut();
                 state.decorations = decorations;
+                if decorations == WindowDecorations::Server {
+                    state.native_shadow.take();
+                }
                 state.decoration_mode_configured = true;
                 state.refresh_client_frame();
                 state.surface.commit();
@@ -1676,9 +1710,15 @@ impl PlatformWindow for WaylandWindow {
             return;
         }
         state.background_appearance = background_appearance;
+        if background_appearance != WindowBackgroundAppearance::Transparent {
+            state.native_shadow.take();
+        }
         update_window(state);
         self.0.surface().commit();
         self.0.request_frame(PlatformFrameRequest::ui_commit());
+        if let Some(callback) = self.0.callbacks.borrow_mut().appearance_changed.as_mut() {
+            callback();
+        }
     }
 
     fn background_appearance(&self) -> WindowBackgroundAppearance {
@@ -1927,6 +1967,45 @@ impl PlatformWindow for WaylandWindow {
             state.client_inset = Some(inset);
             update_window(state);
             self.0.request_frame(PlatformFrameRequest::ui_commit());
+        }
+    }
+
+    fn set_compositor_client_shadow(&self, shadow: Option<ClientWindowShadow>) -> bool {
+        let mut state = self.borrow_mut();
+        let manager = state.globals.shadow_manager.borrow().current();
+        let Some((spec, manager)) = shadow.zip(manager).filter(|_| {
+            state.decorations == WindowDecorations::Client
+                && !state.maximized
+                && !state.fullscreen
+                && !state.tiling.is_tiled()
+                && state.background_appearance == WindowBackgroundAppearance::Transparent
+        }) else {
+            state.native_shadow.take();
+            return false;
+        };
+        if state
+            .native_shadow
+            .as_ref()
+            .is_some_and(|native| native.matches(&manager, spec))
+        {
+            return true;
+        }
+        state.native_shadow.take();
+        match super::shadow::NativeShadow::new(
+            manager,
+            &state.surface,
+            &state.globals.csd_shm,
+            &state.globals.qh,
+            spec,
+        ) {
+            Ok(native) => {
+                state.native_shadow = Some(native);
+                true
+            }
+            Err(error) => {
+                log::warn!("wayland: compositor shadow unavailable; using GPUI fallback: {error:#}");
+                false
+            }
         }
     }
 

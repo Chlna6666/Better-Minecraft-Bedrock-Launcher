@@ -925,7 +925,8 @@ fn main_window_options(window_title: &str, cx: &mut App) -> WindowOptions {
     #[cfg(target_os = "linux")]
     {
         options.window_decorations = Some(WindowDecorations::Client);
-        // Linux client-side decorations need alpha outside the outer rounded
+        options.window_corner_preference = WindowCornerPreference::Rounded;
+        // GPUI's managed client frame needs alpha outside the outer rounded
         // shape. The 3D sidecar still cannot alter the native alpha mode.
         options.window_background = main_window_surface_background();
     }

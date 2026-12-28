@@ -177,7 +177,8 @@ impl Window {
         let appearance = self.platform_window.appearance();
         let changed = self.appearance != appearance;
         self.appearance = appearance;
-        if changed {
+        if changed || self.managed_client_frame.is_some() {
+            // Native decoration and effect capability changes share this notification.
             self.refresh();
         }
 

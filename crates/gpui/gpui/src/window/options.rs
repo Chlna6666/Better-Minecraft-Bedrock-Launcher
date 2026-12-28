@@ -186,6 +186,12 @@ pub struct WindowOptions {
     pub initial_background: Option<Rgba>,
 
     /// Preferred corner treatment for the window.
+    ///
+    /// On Linux, an explicitly client-decorated, resizable transparent window
+    /// requesting `Rounded` or `RoundedSmall` uses GPUI-owned exterior chrome:
+    /// rounded clipping, outline and resize insets, with compositor shadows
+    /// preferred where explicitly supported and GPU shadows as fallback.
+    /// The compositor retains ownership of server decorations. Windows/macOS keep native policy.
     pub window_corner_preference: WindowCornerPreference,
 
     /// Application identifier of the window. Can by used by desktop environments to group applications together.
@@ -199,7 +205,8 @@ pub struct WindowOptions {
     /// A compositor may reject server-side decorations. In that case GPUI
     /// renders a titlebar outside the application's content coordinate space
     /// when [`Self::titlebar`] is configured. Applications that select
-    /// [`WindowDecorations::Client`] remain responsible for their own chrome.
+    /// [`WindowDecorations::Client`] remain responsible for their titlebar; the
+    /// rounded transparent-window policy above can delegate the exterior frame to GPUI.
     pub window_decorations: Option<WindowDecorations>,
 
     /// Tab group name, allows opening the window as a native tab on macOS 10.12+. Windows with the same tabbing identifier will be grouped together.

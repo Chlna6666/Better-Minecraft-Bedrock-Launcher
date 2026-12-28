@@ -70,6 +70,7 @@ use uuid::Uuid;
 use raw_window_handle::{HandleError, HasDisplayHandle, HasWindowHandle};
 
 mod action_bindings;
+mod client_frame;
 mod composite_layer;
 mod content_mask;
 pub(crate) mod debug_visualization;

@@ -1,4 +1,5 @@
 mod background;
+mod shadow;
 mod client;
 mod clipboard;
 mod cursor;
