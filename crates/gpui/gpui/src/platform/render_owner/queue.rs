@@ -21,6 +21,8 @@ pub(super) enum Command {
     },
     Tick(Instant, Option<ActivePresentationTiming>),
     Continue(Instant),
+    // Linux and FreeBSD attach drawable sizes to Draw rather than sending a separate command.
+    #[cfg(any(test, windows))]
     Resize {
         size: Size<DevicePixels>,
         /// Native client-geometry generation, or `None` for an unversioned resize.
@@ -96,8 +98,9 @@ impl Command {
 
     fn is_barrier(&self) -> bool {
         match self {
-            Self::Resize { .. }
-            | Self::Transparency(_)
+            #[cfg(any(test, windows))]
+            Self::Resize { .. } => true,
+            Self::Transparency(_)
             | Self::Call(_)
             | Self::Shutdown(_)
             | Self::Draw { reply: Some(_), .. }
@@ -277,6 +280,7 @@ impl Queue {
             .rposition(|queued| queued.command.is_barrier())
             .map_or(0, |index| index + 1);
         match &mut command {
+            #[cfg(any(test, windows))]
             Command::Resize { .. } => {
                 // Collapse adjacent unconsumed resizes only. Never cross a Draw,
                 // fence-bearing Call, or resource ownership barrier.
@@ -424,6 +428,7 @@ impl Queue {
         for queued in &self.0.lock().commands {
             match &queued.command {
                 Command::Draw { .. } => return true,
+                #[cfg(any(test, windows))]
                 Command::Resize { .. } => {}
                 command if command.is_barrier() => break,
                 _ => {}

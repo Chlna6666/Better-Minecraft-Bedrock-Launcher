@@ -101,19 +101,6 @@ impl Primitive {
     }
 }
 
-impl PaintOperation {
-    pub(crate) fn as_ref(&self) -> PaintOperationRef<'_> {
-        match self {
-            Self::Primitive(value) => PaintOperationRef::Primitive(value.as_ref()),
-            Self::DeferredScroll(value) => PaintOperationRef::DeferredScroll(value),
-            Self::StartLayer(value) => PaintOperationRef::StartLayer(value),
-            Self::EndLayer => PaintOperationRef::EndLayer,
-            Self::StartBlur(value) => PaintOperationRef::StartBlur(value),
-            Self::EndBlur => PaintOperationRef::EndBlur,
-        }
-    }
-}
-
 impl<'a> From<&'a Primitive> for PrimitiveRef<'a> {
     fn from(value: &'a Primitive) -> Self { value.as_ref() }
 }
@@ -340,18 +327,8 @@ impl<'a> PaintOperationRef<'a> {
 }
 
 impl Primitive {
-    pub(crate) fn visually_eq(&self, other: &Self) -> bool {
-        self.as_ref().visually_eq(other.as_ref())
-    }
-
     pub(crate) fn visual_bounds(&self) -> Bounds<ScaledPixels> {
         self.as_ref().visual_bounds()
-    }
-
-    /// Pixel-producing geometry before the content mask. Translation must
-    /// move this geometry before applying a fixed ancestor clip.
-    pub(crate) fn unclipped_visual_bounds(&self) -> Bounds<ScaledPixels> {
-        self.as_ref().unclipped_visual_bounds()
     }
 
     pub(crate) fn order(&self) -> DrawOrder {
@@ -377,14 +354,11 @@ impl Primitive {
         }
     }
 
-    pub fn content_mask(&self) -> &ContentMask<ScaledPixels> {
-        self.as_ref().content_mask()
-    }
-
     pub(crate) fn animation_id(&self) -> Option<SceneAnimationId> {
         self.as_ref().animation_id()
     }
 
+    #[cfg(test)]
     pub(crate) fn set_animation_id(&mut self, animation_id: SceneAnimationId) {
         match self {
             Primitive::Shadow(shadow) => shadow.animation_id = Some(animation_id),
@@ -398,20 +372,6 @@ impl Primitive {
             Primitive::RendererExtension(extension) => extension.animation_id = Some(animation_id),
             Primitive::Surface(_) => {}
         }
-    }
-}
-
-impl PaintOperation {
-    pub(crate) fn same_paint(&self, other: &Self) -> bool {
-        self.as_ref().same_paint(other.as_ref())
-    }
-
-    pub(crate) fn visually_eq(&self, other: &Self) -> bool {
-        self.as_ref().visually_eq(other.as_ref())
-    }
-
-    pub(crate) fn visual_bounds(&self) -> Option<Bounds<ScaledPixels>> {
-        self.as_ref().visual_bounds()
     }
 }
 

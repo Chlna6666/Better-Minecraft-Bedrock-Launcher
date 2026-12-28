@@ -473,7 +473,7 @@ impl X11WindowStatePtr {
         now: Instant,
         _timing: Option<gpui::platform::frame::ActivePresentationTiming>,
     ) -> anyhow::Result<Option<gpui::platform::frame::ActivePresentationFrame>> {
-        let mut state = self.state.borrow_mut();
+        let state = self.state.borrow_mut();
         if state.hidden {
             return Ok(None);
         }
@@ -1159,7 +1159,7 @@ impl X11WindowStatePtr {
     }
 
     pub fn property_notify(&self, event: xproto::PropertyNotifyEvent) -> anyhow::Result<()> {
-        let mut state = self.state.borrow_mut();
+        let state = self.state.borrow_mut();
         if event.atom == state.atoms._NET_WM_STATE {
             let was_hidden = state.hidden;
             self.set_wm_properties(state)?;
@@ -2089,7 +2089,7 @@ impl PlatformWindow for X11Window {
     }
 
     fn update_ime_position(&self, bounds: Bounds<Pixels>) {
-        let mut state = self.0.state.borrow_mut();
+        let state = self.0.state.borrow_mut();
         let client = state.client.clone();
         drop(state);
         client.update_ime_position(bounds);

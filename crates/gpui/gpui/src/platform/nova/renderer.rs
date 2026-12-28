@@ -432,6 +432,7 @@ impl NovaRenderer {
         self.adaptive_pacing.surface_changed();
     }
 
+    #[cfg(windows)]
     pub(crate) fn set_live_resize_active(&mut self, active: bool) {
         // The pending DrawableSizeRequest is already authoritative, regardless
         // of gesture state. Do not overwrite a newer size/epoch with an old

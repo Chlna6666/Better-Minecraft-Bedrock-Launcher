@@ -253,6 +253,7 @@ impl Entry {
             Command::Draw { .. } => GpuOwnerJobKind::Draw,
             Command::Tick(..) => GpuOwnerJobKind::Tick,
             Command::Continue(..) => GpuOwnerJobKind::Continue,
+            #[cfg(any(test, windows))]
             Command::Resize { .. } => GpuOwnerJobKind::Resize,
             _ => GpuOwnerJobKind::Control,
         };
@@ -480,6 +481,7 @@ impl Entry {
                     self.tick(now, None);
                 }
             }
+            #[cfg(any(test, windows))]
             Command::Resize { size, epoch } => {
                 #[cfg(target_os = "windows")]
                 let target = (size.width.0.max(1) as u32, size.height.0.max(1) as u32);

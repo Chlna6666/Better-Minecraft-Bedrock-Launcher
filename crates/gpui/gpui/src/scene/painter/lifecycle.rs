@@ -32,7 +32,10 @@ impl Painter {
         self.scene.capture_groups.clear();
         self.scene.renderer_extensions.clear();
         self.scene.animation_values.clear();
-        self.next_scene_animation_id = 0;
+        #[cfg(test)]
+        {
+            self.next_scene_animation_id = 0;
+        }
         self.scene.prepared_batches.clear();
         self.scene.replayed_primitives = 0;
         self.retained_prefix_invalid = false;

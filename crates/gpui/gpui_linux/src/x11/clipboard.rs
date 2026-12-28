@@ -51,7 +51,6 @@ use gpui::{
     ClipboardImage,
     ClipboardItem,
     ImageFormat,
-    hash,
 };
 
 type Result<T, E = Error> = std::result::Result<T, E>;

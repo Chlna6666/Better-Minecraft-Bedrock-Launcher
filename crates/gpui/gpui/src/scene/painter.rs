@@ -20,6 +20,7 @@ pub(crate) struct Painter {
     pub(crate) scene: Scene,
     primitive_bounds: BoundsTree<ScaledPixels>,
     layer_stack: Vec<DrawOrder>,
+    #[cfg(test)]
     next_scene_animation_id: u32,
     pub(super) retained_prefix_invalid: bool,
     pub(super) retained_prefix_verified_len: usize,
@@ -73,7 +74,6 @@ impl std::ops::DerefMut for Painter {
 const SCENE_IDLE_TRIM_FRAMES: u16 = 45;
 const SCENE_IDLE_TRIM_WATERMARK_MULTIPLIER: usize = 2;
 const SCENE_MIN_RETAINED_CAPACITY: usize = 24;
-const ENGINE_ANIMATION_ID_START: u32 = 1 << 31;
 
 impl Painter {
     pub(crate) fn for_frame() -> Self {
@@ -463,12 +463,14 @@ impl Painter {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn allocate_animation_id(&mut self) -> SceneAnimationId {
         let animation_id = SceneAnimationId(self.next_scene_animation_id);
         self.next_scene_animation_id = self.next_scene_animation_id.wrapping_add(1);
         animation_id
     }
 
+    #[cfg(test)]
     pub(crate) fn insert_animated_primitive(
         &mut self,
         primitive: impl Into<Primitive>,
@@ -483,6 +485,7 @@ impl Painter {
         self.scene.animation_values.push(value);
     }
 
+    #[cfg(test)]
     pub(crate) fn replace_animation_values(
         &mut self,
         values: impl IntoIterator<Item = SceneAnimationValue>,

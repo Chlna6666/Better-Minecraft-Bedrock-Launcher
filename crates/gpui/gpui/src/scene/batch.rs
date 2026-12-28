@@ -123,6 +123,7 @@ impl<'a> Iterator for BatchIterator<'a> {
                 );
                 self.shadows_iter.advance(count);
                 Some(PrimitiveBatch::Shadows {
+                    #[cfg(any(test, all(target_os = "macos", any(feature = "macos-blade", not(feature = "nova-gfx-metal")))))]
                     shadows: &shadows[..count],
                     range: start..start + count,
                 })
@@ -184,6 +185,7 @@ impl<'a> Iterator for BatchIterator<'a> {
                 Some(PrimitiveBatch::MonochromeSprites {
                     texture_id,
                     sampling,
+                    #[cfg(any(test, all(target_os = "macos", any(feature = "macos-blade", not(feature = "nova-gfx-metal")))))]
                     sprites: &sprites[..count],
                     range: start..start + count,
                 })
@@ -199,7 +201,10 @@ impl<'a> Iterator for BatchIterator<'a> {
                 debug_assert!(count > 0);
                 self.polychrome_sprites_iter.advance(count);
                 Some(PrimitiveBatch::PolychromeSprites {
-                    texture_id, sprites: &sprites[..count], range: start..start + count,
+                    texture_id,
+                    #[cfg(any(test, all(target_os = "macos", any(feature = "macos-blade", not(feature = "nova-gfx-metal")))))]
+                    sprites: &sprites[..count],
+                    range: start..start + count,
                 })
             }
             PrimitiveKind::Surface => {
@@ -278,6 +283,7 @@ impl<'a> Iterator for BatchIterator<'a> {
 )]
 pub(crate) enum PrimitiveBatch<'a> {
     Shadows {
+        #[cfg(any(test, all(target_os = "macos", any(feature = "macos-blade", not(feature = "nova-gfx-metal")))))]
         shadows: &'a [Shadow],
         range: Range<usize>,
     },
@@ -290,11 +296,13 @@ pub(crate) enum PrimitiveBatch<'a> {
     MonochromeSprites {
         texture_id: AtlasTextureId,
         sampling: MonochromeSpriteSampling,
+        #[cfg(any(test, all(target_os = "macos", any(feature = "macos-blade", not(feature = "nova-gfx-metal")))))]
         sprites: &'a [MonochromeSprite],
         range: Range<usize>,
     },
     PolychromeSprites {
         texture_id: AtlasTextureId,
+        #[cfg(any(test, all(target_os = "macos", any(feature = "macos-blade", not(feature = "nova-gfx-metal")))))]
         sprites: &'a [PolychromeSprite],
         range: Range<usize>,
     },

@@ -721,7 +721,7 @@ impl WaylandWindowStatePtr {
         now: Instant,
         _timing: Option<gpui::platform::frame::ActivePresentationTiming>,
     ) -> anyhow::Result<Option<gpui::platform::frame::ActivePresentationFrame>> {
-        let mut state = self.state.borrow_mut();
+        let state = self.state.borrow_mut();
         if state.visibility != WindowVisibility::Visible {
             return Ok(None);
         }
@@ -1747,7 +1747,7 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn toggle_fullscreen(&self) {
-        let mut state = self.borrow_mut();
+        let state = self.borrow_mut();
         if !state.fullscreen {
             state.toplevel.set_fullscreen(None);
         } else {
@@ -2023,7 +2023,7 @@ fn update_window(mut state: RefMut<WaylandWindowState>) {
     let opaque = !state.is_transparent();
 
     state.renderer.update_transparency(!opaque);
-    let mut opaque_area = state.window_bounds.map(|value| f32::from(value) as i32);
+    let opaque_area = state.window_bounds.map(|value| f32::from(value) as i32);
     opaque_area.inset(f32::from(state.inset()) as i32);
 
     let region = state

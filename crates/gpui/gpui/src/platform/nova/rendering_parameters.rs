@@ -1,6 +1,9 @@
-#![expect(
-    unsafe_code,
-    reason = "system text rendering parameters are read through platform FFI"
+#![cfg_attr(
+    windows,
+    expect(
+        unsafe_code,
+        reason = "system text rendering parameters are read through platform FFI"
+    )
 )]
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,6 +94,7 @@ impl RenderingParameters {
         changed
     }
 
+    #[cfg(windows)]
     fn same_visual_parameters(&self, other: &Self) -> bool {
         self.gamma_ratios == other.gamma_ratios
             && self.grayscale_enhanced_contrast == other.grayscale_enhanced_contrast

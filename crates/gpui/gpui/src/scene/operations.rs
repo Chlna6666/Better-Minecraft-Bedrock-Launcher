@@ -37,6 +37,8 @@ impl OperationIdentity {
 /// edges; an operation anchor follows its retained logical occurrence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SceneBoundaryAffinity {
+    // Production checkpoints attach to their predecessor; tests also exercise forward affinity.
+    #[cfg(test)]
     Before,
     After,
 }
@@ -44,7 +46,9 @@ pub(crate) enum SceneBoundaryAffinity {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SceneBoundaryAnchor {
     Start,
+    #[cfg(test)]
     End,
+    #[cfg(test)]
     Before(OperationIdentity),
     After(OperationIdentity),
 }
@@ -450,7 +454,9 @@ impl Operations {
             return Some(RelativeSceneSpan::NonEmpty { first, last, len: range.len() });
         }
         let anchor = match affinity {
+            #[cfg(test)]
             SceneBoundaryAffinity::Before if range.start == self.len => SceneBoundaryAnchor::End,
+            #[cfg(test)]
             SceneBoundaryAffinity::Before => SceneBoundaryAnchor::Before(self.logical_identity(range.start)?),
             SceneBoundaryAffinity::After if range.start == 0 => SceneBoundaryAnchor::Start,
             SceneBoundaryAffinity::After => SceneBoundaryAnchor::After(self.logical_identity(range.start - 1)?),
@@ -472,7 +478,9 @@ impl Operations {
             RelativeSceneSpan::Empty(anchor) => {
                 let position = match anchor {
                     SceneBoundaryAnchor::Start => 0,
+                    #[cfg(test)]
                     SceneBoundaryAnchor::End => self.len,
+                    #[cfg(test)]
                     SceneBoundaryAnchor::Before(id) => self.resolve_identity(id)?,
                     SceneBoundaryAnchor::After(id) => self.resolve_identity(id)?.checked_add(1)?,
                 };

@@ -454,7 +454,7 @@ fn run(
     ready: mpsc::SyncSender<Result<QueueHandle<State>>>,
 ) -> Result<()> {
     let initialized = (|| {
-        let mut event_loop = EventLoop::<State>::try_new()?;
+        let event_loop = EventLoop::<State>::try_new()?;
         let queue = connection.new_event_queue::<State>();
         let qh = queue.handle();
         // InsertError owns a WaylandSource (and raw wl_display pointers), so it is

@@ -13,10 +13,7 @@ use std::{ffi::OsString, fs::File, os::fd::AsFd, time::Duration};
 
 use anyhow::{Context as _, anyhow};
 #[cfg(any(feature = "wayland", feature = "x11"))]
-use ashpd::desktop::{
-    Request,
-    inhibit::{InhibitFlags, InhibitOptions, InhibitProxy},
-};
+use ashpd::desktop::inhibit::{InhibitFlags, InhibitOptions, InhibitProxy};
 use calloop::{LoopHandle, LoopSignal, channel::Channel};
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use enumflags2::BitFlags;

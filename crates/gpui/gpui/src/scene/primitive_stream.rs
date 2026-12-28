@@ -285,6 +285,7 @@ impl<T: Ordered> PrimitiveStream<T> {
             .flat_map(|segment| segment.slice().iter())
             .chain(self.pending.iter())
     }
+    #[cfg(test)]
     pub(crate) fn last(&self) -> Option<&T> {
         self.pending
             .last()

@@ -849,7 +849,7 @@ impl X11Client {
             return;
         }
 
-        let Some((mut ximc, mut xim_handler)) = state.take_xim() else {
+        let Some((mut ximc, xim_handler)) = state.take_xim() else {
             return;
         };
         let mut ic_attributes = ximc
@@ -1031,7 +1031,7 @@ impl X11Client {
             }
             Event::SelectionNotify(event) => {
                 let window = self.window(event.requestor)?;
-                let mut state = self.0.borrow_mut();
+                let state = self.0.borrow_mut();
                 let reply = xcb_reply(
                     || "Failed to get XDND_DATA",
                     state.xcb_connection.get_property(
@@ -1388,7 +1388,7 @@ impl X11Client {
                 }
 
                 state = self.0.borrow_mut();
-                if let Some(mut pointer) = state.pointer_device_states.get_mut(&event.sourceid) {
+                if let Some(pointer) = state.pointer_device_states.get_mut(&event.sourceid) {
                     let scroll_delta = scroll_delta_and_update_state(pointer, &event);
                     drop(state);
                     if let Some(scroll_delta) = scroll_delta {
@@ -1447,7 +1447,7 @@ impl X11Client {
             }
             Event::XinputDeviceChanged(event) => {
                 let mut state = self.0.borrow_mut();
-                if let Some(mut pointer) = state.pointer_device_states.get_mut(&event.sourceid) {
+                if let Some(pointer) = state.pointer_device_states.get_mut(&event.sourceid) {
                     reset_pointer_device_scroll_positions(pointer);
                 }
             }
@@ -1521,7 +1521,7 @@ impl X11Client {
         };
 
         let mut state = self.0.borrow_mut();
-        let (mut ximc, mut xim_handler) = state.take_xim()?;
+        let (mut ximc, xim_handler) = state.take_xim()?;
         state.composing = !text.is_empty();
         drop(state);
         window.handle_ime_preedit(text);
@@ -2182,7 +2182,7 @@ impl X11ClientState {
             return *cursor;
         }
 
-        let mut result;
+        let result;
         match style {
             CursorStyle::None => match create_invisible_cursor(&self.xcb_connection) {
                 Ok(loaded_cursor) => result = Ok(loaded_cursor),
