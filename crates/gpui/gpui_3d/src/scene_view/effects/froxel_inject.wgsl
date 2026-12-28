@@ -88,7 +88,7 @@ fn local_scattering(p:vec3<f32>, screen_uv:vec2<f32>)->vec3<f32> {
             if (i < LIGHT_PREFIX) { light_id = tiles[base+2u+i]; }
             else { light_id = tiles[node]; node = tiles[node+1u]; }
         }
-        let light = lights[light_id];
+        let light = lights[frame.light_meta.x - 1u - light_id];
         if(light.kind != 2u && light.kind != 3u && light.kind != 4u && light.kind != 5u){continue;}
         let delta = light.position - p;
         let distance_squared = dot(delta,delta);

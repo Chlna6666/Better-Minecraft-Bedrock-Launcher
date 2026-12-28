@@ -311,7 +311,10 @@ pub(crate) fn encode_instance_records(
     Ok(())
 }
 
-pub(crate) fn encode_lights_into(lights: &[PreparedLight], bytes: &mut Vec<u8>) {
+pub(crate) fn encode_lights_into<'a>(
+    lights: impl IntoIterator<Item = &'a PreparedLight>,
+    bytes: &mut Vec<u8>,
+) {
     let start_len = bytes.len();
     for light in lights {
         match *light {
@@ -377,8 +380,8 @@ pub(crate) fn encode_lights_into(lights: &[PreparedLight], bytes: &mut Vec<u8>) 
             }
         }
     }
-    if lights.is_empty() && bytes.len() == start_len {
-        bytes.resize(LIGHT_STRIDE as usize, 0);
+    if bytes.len() == start_len {
+        bytes.resize(start_len + LIGHT_STRIDE as usize, 0);
     }
     debug_assert_eq!((bytes.len() - start_len) % LIGHT_STRIDE as usize, 0);
 }

@@ -306,7 +306,7 @@ fn shade_scene(input: VertexOutput, draw_params: DrawParams, base_color: vec4<f3
     var radiance = draw_params.emissive.rgb * draw_params.emissive.a+base_color.rgb*packed_emission;
     var ambient_radiance = vec3<f32>(0.03);
     for (var light_index = 0u; light_index < frame.light_count; light_index += 1u) {
-        let light = lights[light_index];
+        let light = lights[frame.light_count - 1u - light_index];
         if(hdr && (light.kind==LIGHT_KIND_POINT || light.kind==4u || light.kind==5u || light.kind==LIGHT_KIND_SPOT)){continue;}
         if (light.kind == LIGHT_KIND_AMBIENT) {
             ambient_radiance += light.color * light.intensity;

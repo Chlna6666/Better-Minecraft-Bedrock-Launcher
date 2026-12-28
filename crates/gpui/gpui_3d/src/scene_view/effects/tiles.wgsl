@@ -10,7 +10,7 @@
     }
 }
 @compute @workgroup_size(64) fn cs_light_tiles(@builtin(global_invocation_id) id:vec3<u32>){
-    if(id.x>=frame.light_meta.x){return;}let light=lights[id.x];if(light.kind!=2u && light.kind!=3u && light.kind!=4u && light.kind!=5u){return;}
+    if(id.x>=frame.light_meta.x){return;}let light=lights[frame.light_meta.x - 1u - id.x];if(light.kind!=2u && light.kind!=3u && light.kind!=4u && light.kind!=5u){return;}
     let center=frame.view_projection*vec4<f32>(light.position,1.0);
     // Extremal projected sphere coordinates solve
     // (center.x - t*center.w)^2 = r^2 * |row_x - t*row_w|^2.

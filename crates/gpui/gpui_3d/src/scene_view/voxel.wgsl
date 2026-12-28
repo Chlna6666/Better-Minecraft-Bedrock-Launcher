@@ -177,21 +177,25 @@ fn vs_generated_runs(@builtin(vertex_index) index:u32, @builtin(instance_index) 
     var hi = visible_instances[start + 4u] >> 24u;
     // Only populated prefix blocks participate. The final block can be
     // partial, with unused lanes initialized to u32::MAX by the compactor.
+    var first = 0u;
     while (lo < hi) {
         let mid = (lo + hi) / 2u;
-        if (index < visible_instances[start + mid * 8u + 3u]) {
+        let end = visible_instances[start + mid * 8u + 3u];
+        if (index < end) {
             hi = mid;
         } else {
+            first = end;
             lo = mid + 1u;
         }
     }
+    // Reuse the last lower bound and load the three remaining boundaries
+    // together. No dependent read of the preceding block or lane.
     let span = start + lo * 8u;
-    var first = 0u;
-    if (lo != 0u) { first = visible_instances[span - 5u]; }
-    let lane = u32(index >= visible_instances[span])
-             + u32(index >= visible_instances[span + 1u])
-             + u32(index >= visible_instances[span + 2u]);
-    if (lane != 0u) { first = visible_instances[span + lane - 1u]; }
+    let x = visible_instances[span];
+    let y = visible_instances[span + 1u];
+    let z = visible_instances[span + 2u];
+    let lane = u32(index >= x) + u32(index >= y) + u32(index >= z);
+    first = select(select(select(first, x, index >= x), y, index >= y), z, index >= z);
     return generated_vertex(index - first, visible_instances[span + 4u + lane] & 0x00ffffffu);
 }
 
@@ -205,9 +209,12 @@ fn generated_vertex(index:u32, physical_slot:u32)->VoxelOutput {
     let size = generated_templates[template_base+1u].info;
     let base=instance.vertex_base & 0x7fffffffu;
     let descriptor=generated_faces[base+index/6u];
-    let corners=array<u32,6>(0u,1u,2u,0u,2u,3u);
-    let face=generated_templates[template_base+2u+descriptor.model_face];
-    var vertex=face.vertices[corners[index%6u]];
+    // Read only the selected corner on the common non-merged path.
+    // Six two-bit lanes encode the original triangle order 0,1,2,0,2,3.
+    let corner_id=(0xe24u>>((index%6u)*2u))&3u;
+    let template_id=template_base+2u+descriptor.model_face;
+    let unit=generated_templates[template_id].vertices[corner_id];
+    var vertex=unit;
     let rectangle=descriptor.cell!=0xffffffffu && (descriptor.cell&0x80000000u)!=0u;
     let cell=descriptor.cell&0x7fffffffu;
     // Only tagged rectangles interpret the third descriptor word as two
@@ -225,13 +232,13 @@ fn generated_vertex(index:u32, physical_slot:u32)->VoxelOutput {
         // Unit-cube face tangents: X-normal=>Z/Y, Y-normal=>X/Z,
         // Z-normal=>X/Y. Scale both tangents without stretching texture
         // texels; existing face UV rotation or mirroring stays intact.
-        let delta=bitcast<i32>(face.info.y);
+        let delta=bitcast<i32>(generated_templates[template_id].info.y);
         let along_z=abs(delta)==1;
         let normal_y=abs(delta)==i32(size.x);
         var uv_u=vec2<f32>(0.0);
         var uv_v=vec2<f32>(0.0);
         for(var i=0u;i<4u;i++){
-            let corner=face.vertices[i];
+            let corner=generated_templates[template_id].vertices[i];
             let u=select(corner.position_x,corner.position_z,along_z);
             let v=select(corner.position_y,corner.position_z,normal_y);
             uv_u+=corner.uv*select(-0.5,0.5,u>=0.5);
@@ -254,30 +261,32 @@ fn generated_vertex(index:u32, physical_slot:u32)->VoxelOutput {
     shaded.quad_flags=(packed>>16u) | select(0u,16u,merged);
     // Shadow alpha still needs tiled UVs, tint and the material slot.
     if(frame.shadow_settings.w==2.0){return shaded;}
-    let a=template_position(face.vertices[0],model_height);
-    let b=template_position(face.vertices[1],model_height);
-    let c=template_position(face.vertices[2],model_height);
-    if(frame.voxel_settings.y==2.0){shaded.surface_normal=quad_normal(a,b,c,instance.model);}
-    shaded.quad_uv=quad_coordinates(corners[index%6u]);
-    if(rectangle && frame.voxel_settings.x==2.0){
-        let unit=face.vertices[corners[index%6u]];
-        let axis=abs(bitcast<i32>(face.info.y));
-        shaded.quad_uv=vec2<f32>(select(unit.position_x,unit.position_z,axis==1),
-            select(unit.position_y,unit.position_z,axis==i32(size.x)));
+    if(frame.voxel_settings.x==2.0){
+        shaded.quad_uv=quad_coordinates(corner_id);
+        if(rectangle){
+            let axis=abs(bitcast<i32>(generated_templates[template_id].info.y));
+            shaded.quad_uv=vec2<f32>(select(unit.position_x,unit.position_z,axis==1),
+                select(unit.position_y,unit.position_z,axis==i32(size.x)));
+        }
     }
-    let ao=select(255u,(descriptor.padding>>(corners[index%6u]*8u))&255u,descriptor.padding!=0u);
-    if(frame.voxel_settings.y!=1.0 && size.w!=0u){
+    if(frame.voxel_settings.y==1.0){return shaded;}
+    let a=template_position(generated_templates[template_id].vertices[0],model_height);
+    let b=template_position(generated_templates[template_id].vertices[1],model_height);
+    let c=template_position(generated_templates[template_id].vertices[2],model_height);
+    if(frame.voxel_settings.y==2.0){shaded.surface_normal=quad_normal(a,b,c,instance.model);}
+    let ao=select(255u,(descriptor.padding>>(corner_id*8u))&255u,descriptor.padding!=0u);
+    if(size.w!=0u){
         var light=vec2<f32>(0.0);
         if(descriptor.cell==0xffffffffu){
-            let center=(a+b+c+template_position(face.vertices[3],model_height))*0.25;
+            let center=(a+b+c+template_position(generated_templates[template_id].vertices[3],model_height))*0.25;
             let normal=cross(b-a,c-a);let n=normal/max(length(normal),0.00001)*0.001;
             light=max(static_levels(center-n,origin,size),static_levels(center+n,origin,size));
         }else if(merged){
             // The mesher proved every sample on the front plane identical.
-            light=cell_levels(cell+face.info.y,size);
+            light=cell_levels(cell+generated_templates[template_id].info.y,size);
         }else{
-            let delta=bitcast<i32>(face.info.y);
-            let local=template_position(face.vertices[corners[index%6u]],model_height);
+            let delta=bitcast<i32>(generated_templates[template_id].info.y);
+            let local=template_position(unit,model_height);
             light=corner_cell_light(cell,delta,local,size,ao);
         }
         let sky=select(1.0,frame.voxel_settings.z,frame.voxel_settings.w!=0.0);
@@ -285,7 +294,7 @@ fn generated_vertex(index:u32, physical_slot:u32)->VoxelOutput {
         let factor=origin.w+(1.0-origin.w)*brightness*brightness;
         shaded.illumination=factor;
     }
-    if(frame.voxel_settings.y!=1.0 && descriptor.padding!=0u){
+    if(descriptor.padding!=0u){
         shaded.illumination*=f32(ao)/255.0;
     }
     return shaded;

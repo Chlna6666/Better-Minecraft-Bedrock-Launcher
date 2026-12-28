@@ -42,13 +42,19 @@ fn is_occluded(box: Bounds) -> bool {
         let ndc=clip.xyz/clip.w;let uv=clamp(ndc.xy*vec2<f32>(0.5,-0.5)+vec2<f32>(0.5),vec2<f32>(0.0),vec2<f32>(1.0));
         lo=min(lo,uv);hi=max(hi,uv);nearest=min(nearest,ndc.z);
     }
-    var size=128u;var base=0u;
-    for(var level=0u;level<7u;level++){
-        if(all(floor(hi*f32(size))-floor(lo*f32(size))<=vec2<f32>(1.0))){break;}
-        base+=size*size;size/=2u;
-    }
-    let a=min(vec2<u32>(lo*f32(size)),vec2<u32>(size-1u));
-    let b=min(vec2<u32>(hi*f32(size)),vec2<u32>(size-1u));
+    // The first level covering at most two cells per axis is either
+    // floor(log2(max span)) or one level coarser if an edge straddles
+    // a cell boundary. Preserve the old inclusive UV=1 edge until clamping.
+    let low=vec2<u32>(lo*128.0);
+    let high=vec2<u32>(hi*128.0);
+    let span=high-low;
+    var level=firstLeadingBit(max(1u,max(span.x,span.y)));
+    let shift=vec2<u32>(level);
+    if(any((high>>shift)-(low>>shift)>vec2<u32>(1u))){level++;}
+    let size=128u>>level;
+    let base=21845u-(21845u>>(2u*level));
+    let a=min(low>>vec2<u32>(level),vec2<u32>(size-1u));
+    let b=min(high>>vec2<u32>(level),vec2<u32>(size-1u));
     let depth=max(max(hiz[base+a.y*size+a.x],hiz[base+a.y*size+b.x]),
         max(hiz[base+b.y*size+a.x],hiz[base+b.y*size+b.x]));
     return nearest>bitcast<f32>(depth)+0.00001;
@@ -114,7 +120,7 @@ fn cs_cull(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_in
             // physical Draw Slot. The logical first_instance is owned by the
             // culler, not by the generated count's long-lived GPU record.
             if (batch.x != 0u) { source.x = generated[physical].x; }
-            let visible = is_visible(resident);
+            let visible = source.x != 0u && is_visible(resident);
             if (visible && batch.x == 0u) { visible_instances[batch.w] = batch.w; }
             atomicStore(&arguments[index].vertex_count, select(0u, source.x, visible));
             atomicStore(&arguments[index].instance_count, select(0u, source.y, visible));
@@ -189,7 +195,7 @@ fn cs_cull_singletons(
     if (batch.x != 0u) {
         source.x = generated[physical].x;
     }
-    let visible = is_visible(resident);
+    let visible = source.x != 0u && is_visible(resident);
     if (visible && batch.x == 0u) {
         visible_instances[batch.w] = batch.w;
     }

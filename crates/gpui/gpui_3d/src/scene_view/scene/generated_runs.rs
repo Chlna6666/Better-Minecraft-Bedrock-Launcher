@@ -78,9 +78,6 @@ impl SceneResources {
         if self.generated_singleton_command_count().is_none() {
             return Ok(None);
         }
-        if self.generated_runs.indices_buffer.is_none() {
-            self.generated_runs.indices_buffer = Some(create_quad_indices(device, self.backend)?);
-        }
         let arguments = self.culling.as_ref().expect("validated culler").arguments;
         // Camera motion cannot invalidate opaque group membership.
         let key = (self.command_revision, renderer.pipeline_revision, arguments);
@@ -92,7 +89,7 @@ impl SceneResources {
             let blends_only = self.blend_only_command_change
                 && runs.key == Some((key.0.wrapping_sub(1), key.1, key.2));
             runs.key = None;
-            let result = runs.rebuild(self, renderer, arguments, base, blends_only, compact_limit);
+            let result = runs.rebuild(device, self, renderer, arguments, base, blends_only, compact_limit);
             self.generated_runs = runs;
             if !result? {
                 return Ok(None);
@@ -112,7 +109,7 @@ impl SceneResources {
             if let Some(prefix) = upload {
                 culling.upload_runs(device, &runs.rows, prefix)?;
             }
-            culling.pack_runs(device, shader, &runs.rows, None)?;
+            culling.pack_runs(device, shader, runs.rows.len(), runs.rows.len(), None)?;
         }
         let output = (runs.commands.clone(), runs.plan.clone());
         self.generated_runs.key = Some(key);
@@ -224,10 +221,10 @@ impl GeneratedRuns {
         }
     }
 
-    pub(super) fn shadow_rows(&self, revision: u64, arguments: BufferId) -> Option<&[u8]> {
+    pub(super) fn shadow_rows(&self, revision: u64, arguments: BufferId) -> Option<(usize, usize)> {
         let (current, _, buffer) = self.key?;
         (current == revision && buffer == arguments && !self.casters.is_empty())
-            .then_some(&self.rows)
+            .then_some((self.rows.len(), self.opaque_bytes))
     }
 
     pub(super) fn shadow_plan(
@@ -247,6 +244,7 @@ impl GeneratedRuns {
 
     fn rebuild(
         &mut self,
+        device: &mut dyn ExtensionDevice,
         scene: &SceneResources,
         renderer: &RendererResources,
         arguments: BufferId,
@@ -279,6 +277,11 @@ impl GeneratedRuns {
                     .iter()
                     .all(|source| source.max_indices <= INDEX_COUNT)
             };
+        // A non-indexed multi-draw stream never reads the shared quad
+        // buffer. Allocate it only on the first compatible revision.
+        if (!multi || indexed_stream) && self.indices_buffer.is_none() {
+            self.indices_buffer = Some(create_quad_indices(device, scene.backend)?);
+        }
         if blends_only {
             self.rows.truncate(self.opaque_bytes);
             if multi {

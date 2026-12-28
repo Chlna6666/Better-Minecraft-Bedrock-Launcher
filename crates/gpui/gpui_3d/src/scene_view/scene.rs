@@ -241,6 +241,17 @@ mod structural_light_delta_tests {
     }
 
     #[test]
+    fn streamed_light_prepend_only_uploads_the_new_physical_tail() {
+        let light = |intensity| crate::PreparedLight::Ambient { color: [1.; 3], intensity };
+        let old = super::super::gpu::encode_lights(&[light(2.), light(1.)]);
+        let next = super::super::gpu::encode_lights(&[light(3.), light(2.), light(1.)]);
+        let stride = LIGHT_STRIDE as usize;
+        assert_eq!(uploads::changed_ranges(&old, &next, stride, 16, 4), [2 * stride..3 * stride]);
+        assert!(uploads::changed_ranges(&next, &old, stride, 16, 4).is_empty());
+        assert_eq!(&next[..stride], &super::super::gpu::encode_lights(&[light(1.)]));
+    }
+
+    #[test]
     fn light_insertions_and_removals_reuse_resident_capacity() {
         let previous = vec![0u8; LIGHT_STRIDE as usize * 2];
         let mut changed = previous.clone();
@@ -3213,7 +3224,19 @@ impl SceneResources {
         } else {
             &self.prepared.draws
         };
-        for draw in draws {
+        // Assign immutable pages in first-use order for the transparent
+        // tail. Opaque meshes can be regrouped by page later, blends cannot.
+        // Only the initial allocation changes; a camera move never repacks.
+        let order = if !incremental && gpu_meshing && voxel_shader
+            && draws.len() >= 4096 && self.meshes.is_empty()
+            && matches!(backend, BackendKind::Dx11 | BackendKind::Dx12)
+        {
+            self.prepared.blended_order()
+        } else {
+            &[]
+        };
+        let (opaque, blends) = draws.split_at(draws.len() - order.len());
+        for draw in order.iter().map(|&i| &blends[i]).chain(opaque) {
             let id = mesh_key(draw, voxel_shader);
             let generation = draw.mesh.generation();
             if self

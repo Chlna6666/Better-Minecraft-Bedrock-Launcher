@@ -611,12 +611,16 @@ impl CullResources {
     }
 
     pub(super) fn pack_runs(
-        &mut self, device: &mut dyn ExtensionDevice, shader: ShaderModuleId, rows: &[u8],
-        output: Option<&ShadowOutput>,
+        &mut self, device: &mut dyn ExtensionDevice, shader: ShaderModuleId,
+        bytes: usize, active_bytes: usize, output: Option<&ShadowOutput>,
     ) -> gpui::Result<()> {
         let base = self.run_base().context("missing generated run storage")?;
         let ordered = ordered_storage(self.backend, self.batch_capacity);
-        let count = if ordered { self.count } else { rows.len() / 16 - 1 };
+        // A shadow cascade consumes only the opaque prefix. Keep the entire
+        // permutation bound: at most 63 extra lanes in the final group may
+        // gather valid tail records, which have no corresponding shadow draw.
+        debug_assert!(active_bytes <= bytes && active_bytes > 16);
+        let count = if ordered { self.count.min((active_bytes - 16) / 4) } else { active_bytes / 16 - 1 };
         debug_assert!(count > 0 && count <= base);
         // The culler writes the lower argument half first. No indirect data
         // returns to the CPU. Both passes execute on the same ordered queue.
@@ -635,7 +639,7 @@ impl CullResources {
         ];
         if ordered {
             bindings[0].buffer.offset = base as u64 * ARGUMENT_STRIDE;
-            bindings[0].buffer.size = rows.len() as u64;
+            bindings[0].buffer.size = bytes as u64;
         }
         dispatch_profiled(device, &[ComputeDispatch {
             shader,

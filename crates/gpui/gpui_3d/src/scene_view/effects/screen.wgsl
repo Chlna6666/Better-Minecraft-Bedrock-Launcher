@@ -348,7 +348,7 @@ fn local_lighting(uv:vec2<f32>,p:vec3<f32>,n:vec3<f32>,v:vec3<f32>,base:vec3<f32
             if(i<LIGHT_PREFIX){light_id=tiles[at+2u+i];}
             else{light_id=tiles[node];node=tiles[node+1u];}
         }
-        let light=lights[light_id];if(light.kind!=2u && light.kind!=3u && light.kind!=4u && light.kind!=5u){continue;}let delta=light.position-p;let distance=length(delta);if(distance>=light.range || distance<0.001 || dot(n,delta)<=0.0){continue;}
+        let light=lights[frame.light_meta.x - 1u - light_id];if(light.kind!=2u && light.kind!=3u && light.kind!=4u && light.kind!=5u){continue;}let delta=light.position-p;let distance=length(delta);if(distance>=light.range || distance<0.001 || dot(n,delta)<=0.0){continue;}
         let fade=max(1.0-distance/light.range,0.0);
         var attenuation=fade*fade/max(distance*distance,0.04);
         if(light.kind==3u){attenuation*=smoothstep(light.outer_cone_cosine,light.inner_cone_cosine,dot(light.direction,-delta/distance));}

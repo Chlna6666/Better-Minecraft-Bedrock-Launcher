@@ -16,7 +16,7 @@ use gfx_core::{
 use gpui::Bounds;
 // The Sidecar reuses the standalone 3D data encoders without duplicating shader ABI.
 pub(crate) use crate::gpu_encoding::{
-    EncodedMesh, encode_lights_into, encode_mesh,
+    EncodedMesh, encode_mesh,
     write_matrix, write_vec4,
 };
 use crate::gpu_encoding::encode_draw_record_with_textures;
@@ -29,6 +29,14 @@ use crate::{PreparedLight, PreparedScene};
 use gpui::ExtensionDevice;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::convert::TryFrom;
+
+// The walker visits newly appended roots first. Store the light table
+// tail-first so streamed additions append rows without shifting earlier
+// records. Scene-view shaders translate logical IDs back on read.
+pub(super) fn encode_lights_into(lights: &[crate::PreparedLight], bytes: &mut Vec<u8>) {
+    bytes.reserve(lights.len().max(1) * LIGHT_STRIDE as usize);
+    crate::gpu_encoding::encode_lights_into(lights.iter().rev(), bytes);
+}
 
 pub(super) struct MeshResources {
     pub(super) generated: Option<super::generated::GeneratedMesh>,
@@ -2193,7 +2201,10 @@ pub(super) fn destroy_mesh(
 /// one rebind just before the logical batches force another.
 pub(super) fn streaming_draw_headroom(backend: BackendKind, draws: usize) -> usize {
     match (backend, draws) {
-        (BackendKind::Dx11, 16_385..=131_072) => 131_072,
+        // Keep a full growth tier past 32K without reserving the 128K
+        // tables (including every shadow output) for a 32K scene.
+        (BackendKind::Dx11, 16_385..=49_152) => 65_536,
+        (BackendKind::Dx11, 49_153..=131_072) => 131_072,
         (BackendKind::Dx12, 16_385..=65_536) => draws + draws / 8,
         _ => draws,
     }
@@ -2759,7 +2770,7 @@ mod tests {
     }
 
     #[test]
-    fn dx11_streaming_buffers_avoid_rebinding_again_at_32k_and_64k() {
+    fn dx11_streaming_buffers_keep_slack_near_32k_and_64k() {
         assert_eq!(
             super::streaming_draw_headroom(gfx_core::BackendKind::Dx11, 8192),
             8192
@@ -2770,6 +2781,14 @@ mod tests {
         );
         assert_eq!(
             super::streaming_draw_headroom(gfx_core::BackendKind::Dx11, 16385),
+            65536
+        );
+        assert_eq!(
+            super::streaming_draw_headroom(gfx_core::BackendKind::Dx11, 32769),
+            65536
+        );
+        assert_eq!(
+            super::streaming_draw_headroom(gfx_core::BackendKind::Dx11, 65535),
             131072
         );
         assert_eq!(
