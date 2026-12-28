@@ -53,10 +53,10 @@ fn build_dx11_copy_shader(manifest_dir: &std::path::Path, out_dir: &std::path::P
 
     let shader_path = manifest_dir.join("src/renderer/dx11_copy.hlsl");
     println!("cargo:rerun-if-changed={}", shader_path.display());
-    let source = fs::read(&shader_path).expect("read DX11 copy shader");
 
     #[cfg(windows)]
     {
+        let source = fs::read(&shader_path).expect("read DX11 copy shader");
         let bytecode = compile_dx11_copy_shader(&source).unwrap_or_else(|error| {
             panic!("build-time DX11 copy shader compilation failed: {error}")
         });
@@ -66,7 +66,7 @@ fn build_dx11_copy_shader(manifest_dir: &std::path::Path, out_dir: &std::path::P
 
     #[cfg(not(windows))]
     {
-        let _ = source;
+        let _ = out_dir; // Only the Windows host compiler writes the DXBC output.
         panic!(
             "bedrock-map-render gpu-dx11 requires build-time DXBC; build the Windows target on a Windows host instead of falling back to runtime FXC"
         );
