@@ -120,6 +120,68 @@ pub fn page_panel(colors: &ThemeColors) -> Div {
         .overflow_hidden()
 }
 
+/// Standard compact detail heading, used in Settings and independent detail windows.
+pub(crate) fn detail_title(title: SharedString) -> Div {
+    div()
+        .min_w(px(0.))
+        .text_size(px(17.))
+        .line_height(px(23.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .truncate()
+        .child(title)
+}
+
+/// The same grouped preference layout used by the new Settings detail pages.
+pub(crate) fn preference_group_stack() -> Div {
+    gpui::v_stack().w_full().min_w(px(0.)).gap(px(25.))
+}
+
+pub(crate) fn preference_group(title: SharedString, content: impl IntoElement) -> Div {
+    gpui::v_stack()
+        .w_full()
+        .min_w(px(0.))
+        .gap(px(11.))
+        .child(
+            div()
+                .text_size(px(17.))
+                .line_height(px(25.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(title),
+        )
+        .child(content)
+}
+
+pub(crate) fn preference_surface(c: &ThemeColors) -> Div {
+    gpui::v_stack()
+        .w_full()
+        .min_w(px(0.))
+        .rounded(px(radius::LG))
+        .border_1()
+        .border_color(c.border)
+        .bg(c.paper)
+        .overflow_hidden()
+}
+
+/// Standard row geometry; dense read-only tables may override the minimum height.
+pub(crate) fn preference_row(c: &ThemeColors, divided: bool) -> Div {
+    use gpui::prelude::FluentBuilder as _;
+    h_stack()
+        .w_full()
+        .min_w(px(0.))
+        .flex_none()
+        .min_h(px(61.))
+        .px(px(19.))
+        .py(px(13.))
+        .gap(px(12.))
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .text_color(c.text_primary)
+        .text_size(px(14.))
+        .font_weight(FontWeight::NORMAL)
+        .when(divided, |row| row.border_t_1().border_color(c.border))
+}
+
 pub fn split_content_panel(colors: &ThemeColors) -> Div {
     page_panel(colors)
         .flex_1()
@@ -141,6 +203,21 @@ pub fn inner_well(colors: &ThemeColors) -> Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_preference_geometry_preserves_settings_rows_and_semantic_surface() {
+        for c in [ThemeColors::new(0., None), ThemeColors::new(1., None)] {
+            let mut first = preference_row(&c, false);
+            let mut next = preference_row(&c, true);
+            // Keep the Settings geometry while allowing diagnostic rows to be denser.
+            assert_eq!(first.style().min_size.height, Some(px(61.).into()));
+            assert_eq!(first.style().padding.left, Some(px(19.).into()));
+            assert!(first.style().border_widths.top.is_none());
+            assert_eq!(next.style().border_widths.top, Some(px(1.).into()));
+            let mut surface = preference_surface(&c);
+            assert_eq!(surface.style().background, Some(c.paper.into()));
+        }
+    }
 
     #[test]
     fn content_clears_the_top_navigation() {

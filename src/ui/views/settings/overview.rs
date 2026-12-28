@@ -8,35 +8,9 @@ use gpui::*;
 use super::state::{SettingsPageState, SettingsTab};
 use super::{game, tabs};
 
-pub(super) fn surface(c: &ThemeColors) -> Div {
-    v_stack()
-        .w_full()
-        .min_w(px(0.))
-        .rounded(px(16.))
-        .border_1()
-        .border_color(c.border)
-        .bg(c.paper)
-        .overflow_hidden()
-}
-
-pub(super) fn group_stack() -> Div {
-    v_stack().w_full().min_w(px(0.)).gap(px(25.))
-}
-
-pub(super) fn group(title: SharedString, content: impl IntoElement) -> Div {
-    v_stack()
-        .w_full()
-        .min_w(px(0.))
-        .gap(px(11.))
-        .child(
-            div()
-                .text_size(px(17.))
-                .line_height(px(25.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(title),
-        )
-        .child(content)
-}
+pub(super) use crate::ui::components::page_shell::{
+    preference_group as group, preference_group_stack as group_stack, preference_surface as surface,
+};
 
 fn icon(c: &ThemeColors, glyph: &'static str) -> AnyElement {
     themed_icon(glyph, 21., c.text_primary).into_any_element()

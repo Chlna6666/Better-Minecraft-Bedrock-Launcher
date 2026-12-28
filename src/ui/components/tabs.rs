@@ -78,6 +78,15 @@ pub(crate) fn section_content_inset(viewport: Pixels) -> Pixels {
     (reference_left + reference_gutter - reference_left.max(PAGE_INSET_X)).max(px(0.))
 }
 
+/// Neutral segmented selection used by the new library detail and statistics controls.
+pub(crate) fn segmented_colors(c: &ThemeColors) -> ThemeColors {
+    ThemeColors {
+        paper: c.surface,
+        accent_wash: c.paper,
+        ..*c
+    }
+}
+
 #[derive(IntoElement)]
 pub struct Tabs {
     id: SharedString,

@@ -200,14 +200,7 @@ pub(super) fn render_tab_bar(
         .interruptible_indicator()
 }
 
-pub(super) fn library_segmented_colors(c: &ThemeColors) -> ThemeColors {
-    // These filters are one grouped control, not independent accent buttons.
-    ThemeColors {
-        paper: c.surface,
-        accent_wash: c.paper,
-        ..*c
-    }
-}
+pub(super) use crate::ui::components::tabs::segmented_colors as library_segmented_colors;
 
 pub(super) fn render_pack_subtype_switch(
     colors: &ThemeColors,

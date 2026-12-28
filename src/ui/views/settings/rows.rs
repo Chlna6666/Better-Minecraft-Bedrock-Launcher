@@ -39,29 +39,7 @@ pub(super) fn section_placeholder(
         )
 }
 
-const FORM_ROW_MIN: f32 = 61.;
-const FORM_ROW_PAD_X: f32 = 19.;
-const FORM_ROW_PAD_Y: f32 = 13.;
-
-/// Standard settings row. Separators follow the reference's adjacent-row rule:
-/// the first setting never adds an inner line to its surrounding surface.
-pub(super) fn form_row_with_divider(c: &ThemeColors, divided: bool) -> Div {
-    h_stack()
-        .w_full()
-        .min_w(px(0.))
-        .flex_none()
-        .min_h(px(FORM_ROW_MIN))
-        .px(px(FORM_ROW_PAD_X))
-        .py(px(FORM_ROW_PAD_Y))
-        .gap(px(12.))
-        .flex_wrap()
-        .items_center()
-        .justify_between()
-        .text_color(c.text_primary)
-        .text_size(px(14.))
-        .font_weight(FontWeight::NORMAL)
-        .when(divided, |row| row.border_t_1().border_color(c.border))
-}
+pub(super) use crate::ui::components::page_shell::preference_row as form_row_with_divider;
 
 pub(super) fn form_row(c: &ThemeColors) -> Div {
     form_row_with_divider(c, true)

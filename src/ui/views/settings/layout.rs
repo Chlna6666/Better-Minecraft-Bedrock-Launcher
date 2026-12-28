@@ -40,15 +40,7 @@ pub(super) fn page(c: &ThemeColors, back_target: RouteTarget, title: SharedStrin
                             }
                         }),
                     )
-                    .child(
-                        div()
-                            .min_w(px(0.))
-                            .text_size(px(17.))
-                            .line_height(px(23.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .truncate()
-                            .child(title),
-                    ),
+                    .child(crate::ui::components::page_shell::detail_title(title)),
             )
             .child(
                 v_stack()
