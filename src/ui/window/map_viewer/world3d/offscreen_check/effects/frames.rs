@@ -62,6 +62,17 @@ pub(super) fn frame<D: Device + TextureTransferDevice>(
         context.color_format(),
         context.viewport(),
     );
+    frame_at(device, renderer, view, context, color, depth)
+}
+
+pub(super) fn frame_at<D: Device + TextureTransferDevice>(
+    device: &mut D,
+    renderer: &mut dyn RendererExtensionRenderer,
+    view: &SceneView,
+    context: RendererExtensionContext,
+    color: &Attachment,
+    depth: &Attachment,
+) -> (f64, f64, f64, usize, usize) {
     let start = Instant::now();
     let mut commands = Vec::new();
     renderer
@@ -119,40 +130,41 @@ pub(super) fn frame<D: Device + TextureTransferDevice>(
     }
     // Separate stress probe: a fresh, independent array can be uploaded
     // behind the submitted world draw. Never inject it into the A/B runs.
-    let overlap = (profile && std::env::var("BMCBL_WORLD3D_TEST_COPY_OVERLAP").as_deref() == Ok("1"))
-        .then(|| {
-            let extent = Extent2d::new(512, 512).unwrap();
-            let texture = ResourceDevice::create_texture(device, &TextureDescriptor {
-                label: None,
-                size: extent,
-                mip_level_count: 1,
-                format: Format::Rgba8Unorm,
-                usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
-                memory_location: MemoryLocation::GpuOnly,
-                dimension: TextureDimension::D2Array { layers: 2 },
-                sample_count: 1,
-            }).unwrap();
-            let writes = [0, 1].map(|layer| TextureArrayLayerWriteDescriptor {
-                texture,
-                upload: TextureArrayLayerUpload {
-                    layer, mip_level: 0, origin: Origin2d { x: 0, y: 0 }, extent,
-                    layout: TextureDataLayout::new(0, 2048, 512).unwrap(),
-                },
-            });
-            (texture, writes, vec![0x7fu8; 512 * 512 * 4])
-        });
+    let upload = (profile && std::env::var("BMCBL_WORLD3D_TEST_COPY_OVERLAP").as_deref() == Ok("1"))
+        .then(|| vec![0x7fu8; 512 * 512 * 4]);
     let submitted = Instant::now();
     let native = submit_native(renderer, device);
     let submission = RendererExtensionPass::submit_batch(device, &owned, &passes[owned.len()..]).unwrap();
     let record = submitted.elapsed().as_secs_f64() * 1000.;
-    if let Some((_, writes, bytes)) = &overlap {
+    // Create the resource after the draw submission. Allocating it before
+    // submit would advance its creation fence and select the resident patch path.
+    let overlap = upload.map(|bytes| {
+        let extent = Extent2d::new(512, 512).unwrap();
+        let texture = ResourceDevice::create_texture(device, &TextureDescriptor {
+            label: None,
+            size: extent,
+            mip_level_count: 1,
+            format: Format::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            memory_location: MemoryLocation::GpuOnly,
+            dimension: TextureDimension::D2Array { layers: 2 },
+            sample_count: 1,
+        }).unwrap();
+        let writes = [0, 1].map(|layer| TextureArrayLayerWriteDescriptor {
+            texture,
+            upload: TextureArrayLayerUpload {
+                layer, mip_level: 0, origin: Origin2d { x: 0, y: 0 }, extent,
+                layout: TextureDataLayout::new(0, 2048, 512).unwrap(),
+            },
+        });
         ResourceDevice::write_texture_array_batch(device, &[
-            (writes[0], bytes), (writes[1], bytes),
+            (writes[0], &bytes), (writes[1], &bytes),
         ]).unwrap();
-    }
+        texture
+    });
     let waiting = Instant::now();
     complete_frame(renderer, device, submission, native);
-    if let Some((texture, _, _)) = overlap {
+    if let Some(texture) = overlap {
         // The texture upload has its own join, later than the draw fence.
         SubmissionDevice::wait_queue_idle(device).unwrap();
         ResourceDevice::destroy_texture(device, texture).unwrap();

@@ -137,7 +137,7 @@ fn capture<D: Device + TextureTransferDevice>(
     let output = env_path("BMCBL_WORLD3D_TEST_SNAPSHOT")
         .unwrap_or_else(|| PathBuf::from("target/world3d-effects.png"));
     save_rgba(&output, &rgba, size);
-    compare_hiz(&mut device, renderer.as_mut(), &view, context(), (&color, &depth), &rgba);
+    compare_hiz(&mut device, renderer.as_mut(), &view, context(), (&color, &depth));
     let save_keyframes = std::env::var("BMCBL_WORLD3D_TEST_KEYFRAMES").as_deref() == Ok("1");
     eprintln!(
         "world3d effects adapter={} size={}x{} scale={} face_capacity={} source_count={} occluder_proxies={}",
@@ -868,7 +868,7 @@ fn streaming_move<D: Device + TextureTransferDevice>(
     if let Some(path) = env_path("BMCBL_WORLD3D_TEST_SNAPSHOT") {
         save_rgba(&path, &rgba, size);
     }
-    compare_hiz(&mut device, renderer.as_mut(), &view, context, (&color, &depth), &rgba);
+    compare_hiz(&mut device, renderer.as_mut(), &view, context, (&color, &depth));
     renderer.destroy(&mut device).unwrap();
     color.destroy(&mut device);
     depth.destroy(&mut device);
@@ -921,13 +921,19 @@ fn compare_hiz<D: Device + TextureTransferDevice>(
     view: &SceneView,
     context: RendererExtensionContext,
     (color, depth): (&Attachment, &Attachment),
-    rgba: &[u8],
 ) {
     if std::env::var("BMCBL_WORLD3D_TEST_COMPARE_CULLING").as_deref() != Ok("1") {
         return;
     }
     let size = context.viewport();
-    frame(device, renderer, &view.with_culling_disabled(), context, color, depth);
+    // Both samples must see the same cloud and water animation time.
+    // Normal profiling advances the owner clock on every call to frame().
+    let sample = RendererExtensionContext::for_target(
+        context.backend_kind(), context.render_pass(), context.color_format(), size,
+    );
+    frames::frame_at(device, renderer, view, sample.clone(), color, depth);
+    let rgba = packed_rgba(&device.read_texture(color.texture).unwrap(), size);
+    frames::frame_at(device, renderer, &view.with_culling_disabled(), sample, color, depth);
     let control = packed_rgba(&device.read_texture(color.texture).unwrap(), size);
     let changed = rgba.chunks_exact(4).zip(control.chunks_exact(4))
         .filter(|(on, off)| on != off).count();
@@ -935,6 +941,7 @@ fn compare_hiz<D: Device + TextureTransferDevice>(
         .map(|(on, off)| on.abs_diff(*off)).max().unwrap_or(0);
     eprintln!("world3d culling comparison changed_pixels={changed} max_channel_error={max_error}");
     if let Some(path) = env_path("BMCBL_WORLD3D_TEST_SNAPSHOT") {
+        save_rgba(&path.with_extension("hiz.png"), &rgba, size);
         save_rgba(&path.with_extension("no-hiz.png"), &control, size);
     }
     assert_eq!(changed, 0, "Hi-Z culling changed visible world pixels");
