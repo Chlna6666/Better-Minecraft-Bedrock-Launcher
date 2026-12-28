@@ -1,3 +1,5 @@
+mod presentation;
+
 use crate::ui::components::toast;
 use crate::ui::state::i18n::I18n;
 use crate::ui::theme::ThemeColors;
@@ -122,263 +124,200 @@ fn refresh_runner_snapshot(cx: &mut App) {
     start_runner_snapshot(SnapshotRequest::Refresh, cx);
 }
 
-pub(super) fn render(
-    colors: &ThemeColors,
-    i18n: &I18n,
-    state: &SettingsPageState,
-) -> impl IntoElement {
-    let runner_root = crate::utils::file_ops::runners_dir();
-    let runners = state.proton_gdk_runners.clone();
-    let selected_runner = state.proton_gdk_selected_runner.clone();
+pub(super) fn render(c: &ThemeColors, _i18n: &I18n, state: &SettingsPageState) -> Div {
+    use super::common::card_text;
+    use super::overview::{group, group_stack, surface};
+    use super::rows::form_row_with_divider;
+    use crate::ui::components::{button::command, tooltip::Tooltip};
+
     let source =
         crate::core::linux_runtime::ProtonGdkSource::from_config(state.proton_gdk_source.as_ref());
-    let is_ready = state.proton_gdk_is_ready;
-    let has_runners = !runners.is_empty();
+    let busy = state.proton_gdk_runners_loading && !state.proton_gdk_runners_loaded;
 
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(14.))
-        .child(page_heading(colors, i18n))
-        .child(environment_overview(colors, i18n, is_ready))
-        .child(source_selector(colors, i18n, source))
+    // Match the launcher settings page: sections own the same form and list
+    // surface, rather than embedding independent banners or command headers.
+    let state_title = if busy {
+        t!("Settings.proton_gdk.loading")
+    } else if state.proton_gdk_is_ready {
+        t!("Settings.proton_gdk.ready")
+    } else {
+        t!("Settings.proton_gdk.not_ready")
+    };
+    let state_hint = if busy {
+        state_title.clone()
+    } else if state.proton_gdk_is_ready {
+        t!("Settings.proton_gdk.ready_description")
+    } else {
+        t!("Settings.proton_gdk.not_ready_description")
+    };
+
+    let versions = &state.proton_gdk_runners;
+    let selected = &state.proton_gdk_selected_runner;
+    let versions_surface = surface(c)
         .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(16.))
-                .mt(px(4.))
+            form_row_with_divider(c, false)
+                .child(card_text(
+                    c,
+                    t!("Settings.proton_gdk.version_management"),
+                    t!("Settings.proton_gdk.use_selected_description"),
+                ))
                 .child(
-                    div()
-                        .flex_1()
+                    h_stack()
                         .min_w(px(0.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(3.))
-                        .child(
-                            div()
-                                .text_size(px(15.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(colors.text_primary)
-                                .child(t!("Settings.proton_gdk.installed_title")),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(colors.text_muted)
-                                .child(t!("Settings.proton_gdk.use_selected_description")),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
+                        .flex_wrap()
+                        .justify_end()
                         .items_center()
                         .gap(px(8.))
                         .child(
-                            action_button(
-                                colors,
-                                t!("Settings.proton_gdk.register_local"),
-                                lucide_gpui::icon!(folder_open),
-                                false,
-                            )
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                |_event, window, cx| {
-                                    register_local_runner(window, cx);
-                                },
-                            ),
+                            command(c, "runtime-register", false)
+                                .child(t!("Settings.proton_gdk.register_local"))
+                                .on_click(|ev, win, cx| {
+                                    if ev.standard_click() {
+                                        register_local_runner(win, cx);
+                                    }
+                                }),
                         )
                         .child(
-                            action_button(
-                                colors,
-                                t!("Settings.proton_gdk.install_latest"),
-                                lucide_gpui::icon!(download),
-                                true,
-                            )
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                |_event, _window, cx| {
-                                    start_latest_install(cx);
-                                },
-                            ),
+                            command(c, "runtime-install", false)
+                                .child(t!("Settings.proton_gdk.install_latest"))
+                                .on_click(|ev, _, cx| {
+                                    if ev.standard_click() {
+                                        start_latest_install(cx);
+                                    }
+                                }),
                         ),
                 ),
         )
-        .when(has_runners, |this| {
-            this.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .children(runners.iter().cloned().map(|runner| {
-                        let selected = selected_runner.as_ref()
-                            == runner.executable.to_string_lossy().as_ref();
-                        installed_runner_card(colors, i18n, runner, selected)
-                    })),
+        .when(busy || versions.is_empty(), |s| {
+            s.child(
+                form_row_with_divider(c, true)
+                    .justify_center()
+                    .text_size(px(13.))
+                    .text_color(c.text_secondary)
+                    .child(if busy {
+                        t!("Settings.proton_gdk.loading")
+                    } else {
+                        t!("Settings.proton_gdk.empty_title")
+                    }),
             )
         })
-        .when(!has_runners, |this| {
-            this.child(empty_runner_card(colors, i18n))
-        })
-        .child(storage_footer(colors, i18n, runner_root))
-}
+        .when(!busy, |s| {
+            s.children(versions.iter().cloned().map(|runner| {
+                let active = selected.as_ref() == runner.executable.to_string_lossy().as_ref();
+                installed_runner(c, runner, active, true)
+            }))
+        });
 
-fn page_heading(colors: &ThemeColors, i18n: &I18n) -> Div {
-    div()
-        .flex()
-        .items_start()
-        .justify_between()
-        .gap(px(20.))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(5.))
+    let path = SharedString::from(
+        crate::utils::file_ops::runners_dir()
+            .to_string_lossy()
+            .into_owned(),
+    );
+    group_stack()
+        .child(group(
+            t!("SettingsOverview.general"),
+            surface(c)
                 .child(
-                    div()
-                        .text_size(px(20.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(colors.text_primary)
-                        .child("Proton-GDK"),
+                    form_row_with_divider(c, false)
+                        .child(card_text(c, t!("Settings.proton_gdk.status"), state_hint))
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(13.))
+                                .text_color(c.text_secondary)
+                                .child(state_title),
+                        ),
                 )
-                .child(
-                    div()
-                        .text_size(px(12.5))
-                        .text_color(colors.text_secondary)
-                        .child(t!("Settings.proton_gdk.description")),
-                ),
-        )
+                .child(source_selector(c, source)),
+        ))
+        .child(group(
+            t!("Settings.proton_gdk.installed_title"),
+            versions_surface,
+        ))
+        .child(group(
+            t!("Storage.locations"),
+            surface(c).child(
+                form_row_with_divider(c, false)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(t!("Settings.proton_gdk.directory")),
+                    )
+                    .child(
+                        Tooltip::new(path.clone()).attach(
+                            div()
+                                .id("settings-runtime-directory")
+                                .min_w(px(0.))
+                                .max_w(relative(0.58))
+                                .truncate()
+                                .text_color(c.text_secondary)
+                                .text_size(px(13.))
+                                .child(path),
+                        ),
+                    ),
+            ),
+        ))
 }
 
 fn source_selector(
-    colors: &ThemeColors,
-    i18n: &I18n,
-    selected: crate::core::linux_runtime::ProtonGdkSource,
-) -> Div {
-    div()
-        .w_full()
-        .p(px(14.))
-        .rounded(px(crate::ui::theme::tokens::radius::MD))
-        .border_1()
-        .border_color(Hsla {
-            a: 0.18,
-            ..colors.border
-        })
-        .bg(Hsla {
-            a: 0.52,
-            ..colors.surface
-        })
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(16.))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(3.))
-                .child(
-                    div()
-                        .text_size(px(13.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(colors.text_primary)
-                        .child(t!("Settings.proton_gdk.source")),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(colors.text_muted)
-                        .child(t!("Settings.proton_gdk.source_description")),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(8.))
-                .child(source_option(
-                    colors,
-                    t!("Settings.proton_gdk.source_roundmcdev"),
-                    crate::core::linux_runtime::ProtonGdkSource::RoundMcDev,
-                    selected,
-                ))
-                .child(source_option(
-                    colors,
-                    t!("Settings.proton_gdk.source_lukaspah"),
-                    crate::core::linux_runtime::ProtonGdkSource::LukasPah,
-                    selected,
-                ))
-                .child(source_option(
-                    colors,
-                    t!("Settings.proton_gdk.source_weather_os"),
-                    crate::core::linux_runtime::ProtonGdkSource::WeatherOs,
-                    selected,
-                )),
-        )
-}
-
-fn source_option(
-    colors: &ThemeColors,
-    label: SharedString,
-    source: crate::core::linux_runtime::ProtonGdkSource,
+    c: &ThemeColors,
     selected: crate::core::linux_runtime::ProtonGdkSource,
 ) -> Stateful<Div> {
-    let active = source == selected;
-    let label_for_id = label.clone();
-    let label_for_toast = label.clone();
-    div()
-        .id(SharedString::from(format!(
-            "proton-gdk-source-{label_for_id}"
-        )))
-        .h(px(34.))
-        .px(px(11.))
-        .rounded(px(crate::ui::theme::tokens::radius::SM))
-        .border_1()
-        .border_color(if active {
-            Hsla {
-                a: 0.34,
-                ..colors.accent
-            }
-        } else {
-            Hsla {
-                a: 0.18,
-                ..colors.border
-            }
+    use crate::core::linux_runtime::ProtonGdkSource::{LukasPah, RoundMcDev, WeatherOs};
+    use crate::ui::components::dropdown::DropdownOption;
+    let items = [
+        (
+            RoundMcDev,
+            SharedString::from("RoundMCDev"),
+            t!("Settings.proton_gdk.source_roundmcdev"),
+        ),
+        (
+            LukasPah,
+            SharedString::from("LukasPAH"),
+            t!("Settings.proton_gdk.source_lukaspah"),
+        ),
+        (
+            WeatherOs,
+            SharedString::from("Weather-OS"),
+            t!("Settings.proton_gdk.source_weather_os"),
+        ),
+    ];
+    let index = items
+        .iter()
+        .position(|(source, _, _)| *source == selected)
+        .unwrap_or(0);
+    let label = items[index].1.clone();
+    let description = SharedString::from(format!(
+        "{}\n{}",
+        t!("Settings.proton_gdk.source_description"),
+        items[index].2
+    ));
+    // Keep the form control compact, just like the launcher download settings.
+    // Its existing detailed dropdown option retains the complete localized description.
+    let options = items
+        .iter()
+        .map(|(_, label, detail)| DropdownOption {
+            label: label.clone(),
+            detail: Some(detail.clone()),
         })
-        .bg(if active {
-            Hsla {
-                a: 0.16,
-                ..colors.accent
-            }
-        } else {
-            colors.surface
-        })
-        .text_color(if active {
-            colors.accent
-        } else {
-            colors.text_secondary
-        })
-        .text_size(px(11.5))
-        .font_weight(FontWeight::MEDIUM)
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap(px(6.))
-        .cursor_pointer()
-        .when(active, |this| {
-            this.child(
-                svg()
-                    .path(lucide_gpui::icon!(check))
-                    .w(px(13.))
-                    .h(px(13.))
-                    .text_color(colors.accent),
-            )
-        })
-        .child(label)
-        .on_mouse_down(MouseButton::Left, move |_event, _window, cx| {
-            if active {
+        .collect();
+    super::rows::setting_dropdown_row(
+        c,
+        t!("SettingsOverview.general"),
+        t!("Settings.proton_gdk.source"),
+        description,
+        "runtime-source",
+        px(180.),
+        label,
+        options,
+        index,
+        true,
+        move |i, _, cx| {
+            let Some((source, _, label_for_toast)) = items.get(i) else {
+                return;
+            };
+            if *source == selected {
                 return;
             }
             match crate::config::settings::update(|config| {
@@ -400,105 +339,9 @@ fn source_option(
                         t!("Settings.proton_gdk.source_save_failed", error = error),
                     );
                 }
-            };
-        })
-}
-
-fn environment_overview(colors: &ThemeColors, i18n: &I18n, is_ready: bool) -> Div {
-    let (status, description, tone) = if is_ready {
-        (
-            t!("Settings.proton_gdk.ready"),
-            t!("Settings.proton_gdk.ready_description"),
-            colors.accent,
-        )
-    } else {
-        (
-            t!("Settings.proton_gdk.not_ready"),
-            t!("Settings.proton_gdk.not_ready_description"),
-            colors.danger,
-        )
-    };
-
-    div()
-        .w_full()
-        .p(px(18.))
-        .rounded(px(crate::ui::theme::tokens::radius::MD))
-        .border_1()
-        .border_color(Hsla { a: 0.22, ..tone })
-        .bg(Hsla { a: 0.08, ..tone })
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(12.))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(13.))
-                .child(
-                    div()
-                        .size(px(42.))
-                        .rounded(px(crate::ui::theme::tokens::radius::SM))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(Hsla { a: 0.16, ..tone })
-                        .text_color(tone)
-                        .child(
-                            svg()
-                                .path(if is_ready {
-                                    lucide_gpui::icon!(shield_check)
-                                } else {
-                                    lucide_gpui::icon!(package_open)
-                                })
-                                .w(px(21.))
-                                .h(px(21.))
-                                .text_color(tone),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.))
-                        .child(
-                            div()
-                                .text_size(px(15.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(colors.text_primary)
-                                .child(status),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(colors.text_secondary)
-                                .child(description),
-                        ),
-                ),
-        )
-        .child(
-            div()
-                .id("proton-gdk-status-action")
-                .px(px(10.))
-                .py(px(5.))
-                .rounded(px(crate::ui::theme::tokens::radius::FULL))
-                .bg(Hsla { a: 0.14, ..tone })
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(tone)
-                .cursor_pointer()
-                .child(if is_ready {
-                    t!("Settings.proton_gdk.available")
-                } else {
-                    t!("Settings.proton_gdk.install_action")
-                })
-                .hover(move |this| this.bg(Hsla { a: 0.22, ..tone }))
-                .on_mouse_down(MouseButton::Left, move |_event, _window, cx| {
-                    if !is_ready {
-                        start_latest_install(cx);
-                    }
-                }),
-        )
+            }
+        },
+    )
 }
 
 fn start_latest_install(cx: &mut App) {
@@ -581,246 +424,100 @@ fn register_local_runner(window: &Window, cx: &mut App) {
     .detach_logged(cx);
 }
 
-fn installed_runner_card(
-    colors: &ThemeColors,
-    i18n: &I18n,
+fn installed_runner(
+    c: &ThemeColors,
     runner: ProtonGdkRunnerEntry,
     selected: bool,
-) -> Stateful<Div> {
+    divided: bool,
+) -> Div {
+    use crate::ui::components::{
+        button::icon_action_with_hover, icon::themed_icon, tooltip::Tooltip,
+    };
     let executable = runner.executable;
-    let executable_for_action = executable.clone();
-    let executable_for_delete = executable.clone();
-    let display_name = runner.display_name;
-    let source_summary = runner.source_summary;
-    let release_tag = runner.release_tag;
-    let asset_count = runner.asset_count;
-    div()
-        .id(SharedString::from(format!(
-            "proton-gdk-runner-{}",
-            executable.display()
-        )))
-        .w_full()
-        .p(px(16.))
-        .rounded(px(crate::ui::theme::tokens::radius::MD))
-        .border_1()
-        .border_color(if selected {
-            Hsla {
-                a: 0.38,
-                ..colors.accent
-            }
-        } else {
-            Hsla {
-                a: 0.20,
-                ..colors.border
-            }
-        })
-        .bg(Hsla {
-            a: 0.72,
-            ..colors.surface
-        })
-        .flex()
+    let choose = executable.clone();
+    let delete = executable.clone();
+    let source = if let Some(tag) = runner.release_tag {
+        SharedString::from(format!("{} · {}", runner.source_summary, tag))
+    } else {
+        runner.source_summary
+    };
+    let note = (runner.asset_count > 0).then(|| {
+        t!(
+            "Settings.proton_gdk.assets_integrated",
+            count = &runner.asset_count
+        )
+    });
+    let controls = h_stack()
+        .flex_none()
         .items_center()
-        .justify_between()
-        .gap(px(18.))
-        .cursor_pointer()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(12.))
-                .min_w(px(0.))
-                .flex_1()
-                .child(
-                    div()
-                        .size(px(38.))
-                        .rounded(px(crate::ui::theme::tokens::radius::SM))
-                        .bg(Hsla {
-                            a: 0.12,
-                            ..colors.accent
-                        })
-                        .text_color(colors.accent)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            svg()
-                                .path(lucide_gpui::icon!(box))
-                                .w(px(19.))
-                                .h(px(19.))
-                                .text_color(colors.accent),
-                        ),
+        .gap(px(6.))
+        .when(selected, |r| {
+            r.child(
+                h_stack()
+                    .items_center()
+                    .gap(px(4.))
+                    .text_size(px(13.))
+                    .text_color(c.text_secondary)
+                    .child(themed_icon(lucide_gpui::icon!(check), 14., c.text_primary))
+                    .child(t!("Settings.proton_gdk.current")),
+            )
+        })
+        .when(!selected, |r| {
+            r.child(
+                crate::ui::components::button::command(
+                    c,
+                    SharedString::from(format!("runtime-select-{}", executable.display())),
+                    false,
                 )
-                .child(
-                    div()
-                        .min_w(px(0.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(3.))
-                        .child(
-                            div()
-                                .text_size(px(14.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(colors.text_primary)
-                                .child(display_name),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.))
-                                .text_size(px(11.5))
-                                .text_color(colors.text_secondary)
-                                .child(source_summary)
-                                .when_some(release_tag, |this, release_tag| {
-                                    this.child("·").child(release_tag)
-                                }),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(10.5))
-                                .text_color(colors.text_muted)
-                                .overflow_hidden()
-                                .child(executable.to_string_lossy().into_owned()),
-                        )
-                        .when(asset_count > 0, |this| {
-                            this.child(div().text_size(px(10.5)).text_color(colors.accent).child(
-                                t!(
-                                    "Settings.proton_gdk.assets_integrated",
-                                    count = &asset_count
-                                ),
-                            ))
-                        }),
-                ),
-        )
+                .child(t!("Settings.proton_gdk.set_default"))
+                .on_click(move |ev, _, cx| {
+                    if !ev.standard_click() {
+                        return;
+                    }
+                    let path = choose.to_string_lossy().into_owned();
+                    match crate::config::settings::update(|config| {
+                        config.launcher.proton_gdk_runner = path.clone();
+                    }) {
+                        Ok(()) => {
+                            refresh_runner_snapshot(cx);
+                            toast::success(cx, t!("Settings.proton_gdk.default_set"));
+                        }
+                        Err(error) => {
+                            toast::error(
+                                cx,
+                                t!("Settings.proton_gdk.default_save_failed", error = error),
+                            );
+                        }
+                    }
+                }),
+            )
+        })
         .child(
-            div()
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(px(7.))
-                .child(
-                    div()
-                        .px(px(10.))
-                        .py(px(5.))
-                        .rounded(px(crate::ui::theme::tokens::radius::FULL))
-                        .bg(Hsla {
-                            a: 0.14,
-                            ..colors.accent
-                        })
-                        .text_size(px(11.))
-                        .text_color(colors.accent)
-                        .child(if selected {
-                            t!("Settings.proton_gdk.current")
-                        } else {
-                            t!("Settings.proton_gdk.set_default")
-                        }),
+            Tooltip::new(t!("common.delete")).attach(
+                icon_action_with_hover(
+                    c,
+                    SharedString::from(format!("runtime-remove-{}", executable.display())),
+                    lucide_gpui::icon!(trash_2),
+                    None,
                 )
-                .child(
-                    div()
-                        .id(SharedString::from(format!(
-                            "proton-gdk-delete-{}",
-                            executable.display()
-                        )))
-                        .size(px(30.))
-                        .rounded(px(crate::ui::theme::tokens::radius::MD))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .child(
-                            svg()
-                                .path(lucide_gpui::icon!(trash_2))
-                                .w(px(14.))
-                                .h(px(14.))
-                                .text_color(colors.danger),
-                        )
-                        .hover(|this| {
-                            this.bg(Hsla {
-                                a: 0.10,
-                                ..colors.danger
-                            })
-                        })
-                        .on_mouse_down(MouseButton::Left, move |_event, _window, cx| {
-                            cx.stop_propagation();
-                            remove_runner(&executable_for_delete, selected, cx);
-                        }),
-                ),
-        )
-        .hover(|this| this.bg(colors.surface_hover))
-        .on_mouse_down(MouseButton::Left, move |_event, _window, cx| {
-            if selected {
-                return;
-            }
-            let path = executable_for_action.to_string_lossy().into_owned();
-            match crate::config::settings::update(|config| {
-                config.launcher.proton_gdk_runner = path.clone();
-            }) {
-                Ok(()) => {
-                    refresh_runner_snapshot(cx);
-                    toast::success(cx, t!("Settings.proton_gdk.default_set"));
-                }
-                Err(error) => {
-                    toast::error(
-                        cx,
-                        t!("Settings.proton_gdk.default_save_failed", error = error),
-                    );
-                }
-            };
-        })
-}
-
-fn empty_runner_card(colors: &ThemeColors, i18n: &I18n) -> Div {
-    div()
-        .w_full()
-        .min_h(px(150.))
-        .rounded(px(crate::ui::theme::tokens::radius::MD))
-        .border_1()
-        .border_color(Hsla {
-            a: 0.20,
-            ..colors.border
-        })
-        .bg(Hsla {
-            a: 0.44,
-            ..colors.surface
-        })
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap(px(8.))
-        .child(
-            div()
-                .size(px(42.))
-                .rounded(px(crate::ui::theme::tokens::radius::SM))
-                .bg(Hsla {
-                    a: 0.10,
-                    ..colors.text_muted
-                })
-                .text_color(colors.text_muted)
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    svg()
-                        .path(lucide_gpui::icon!(package_open))
-                        .w(px(20.))
-                        .h(px(20.))
-                        .text_color(colors.text_muted),
-                ),
-        )
-        .child(
-            div()
-                .text_size(px(14.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(colors.text_primary)
-                .child(t!("Settings.proton_gdk.empty_title")),
-        )
-        .child(
-            div()
-                .text_size(px(11.5))
-                .text_color(colors.text_muted)
-                .child(t!("Settings.proton_gdk.empty_description")),
-        )
+                .on_click(move |ev, _, cx| {
+                    if ev.standard_click() {
+                        remove_runner(&delete, selected, cx);
+                    }
+                }),
+            ),
+        );
+    super::rows::form_row_with_divider(c, divided)
+        .min_h(px(77.))
+        .child(presentation::runner_label(
+            c,
+            SharedString::from(format!("runtime-label-{}", executable.display())).into(),
+            runner.display_name,
+            source,
+            SharedString::from(executable.to_string_lossy().into_owned()),
+            note,
+        ))
+        .child(controls)
 }
 
 fn remove_runner(executable: &std::path::Path, selected: bool, cx: &mut App) {
@@ -893,109 +590,4 @@ fn remove_runner(executable: &std::path::Path, selected: bool, cx: &mut App) {
         anyhow::Ok(())
     })
     .detach();
-}
-
-fn storage_footer(colors: &ThemeColors, i18n: &I18n, runner_root: std::path::PathBuf) -> Div {
-    div()
-        .mt(px(2.))
-        .px(px(4.))
-        .flex()
-        .flex_col()
-        .items_start()
-        .gap(px(16.))
-        .child(
-            div()
-                .min_w(px(0.))
-                .flex_1()
-                .flex()
-                .items_center()
-                .gap(px(7.))
-                .text_size(px(11.5))
-                .text_color(colors.text_muted)
-                .child(
-                    svg()
-                        .path(lucide_gpui::icon!(folder))
-                        .w(px(14.))
-                        .h(px(14.))
-                        .text_color(colors.text_muted),
-                )
-                .child(t!(
-                    "Settings.proton_gdk.storage_path",
-                    path = runner_root.display()
-                )),
-        )
-        .child(
-            action_button(
-                colors,
-                t!("Settings.proton_gdk.cleanup"),
-                lucide_gpui::icon!(trash_2),
-                false,
-            )
-            .on_mouse_down(MouseButton::Left, move |_event, _window, cx| {
-                toast::error(cx, t!("Settings.proton_gdk.select_to_remove"));
-            }),
-        )
-}
-
-fn action_button(
-    colors: &ThemeColors,
-    label: SharedString,
-    icon: &'static str,
-    primary: bool,
-) -> Stateful<Div> {
-    let background = if primary {
-        colors.accent
-    } else {
-        Hsla {
-            a: 0.58,
-            ..colors.surface
-        }
-    };
-    let foreground = if primary {
-        colors.btn_primary_text
-    } else {
-        colors.text_secondary
-    };
-
-    div()
-        .id(SharedString::from(format!("proton-gdk-action-{label}")))
-        .h(px(36.))
-        .px(px(12.))
-        .rounded(px(crate::ui::theme::tokens::radius::SM))
-        .border_1()
-        .border_color(if primary {
-            Hsla {
-                a: 0.28,
-                ..colors.accent
-            }
-        } else {
-            Hsla {
-                a: 0.18,
-                ..colors.border
-            }
-        })
-        .bg(background)
-        .text_color(foreground)
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap(px(7.))
-        .text_size(px(12.))
-        .font_weight(FontWeight::MEDIUM)
-        .cursor_pointer()
-        .child(
-            svg()
-                .path(icon)
-                .w(px(15.))
-                .h(px(15.))
-                .text_color(foreground),
-        )
-        .child(label)
-        .hover(move |this| {
-            this.bg(if primary {
-                colors.accent_hover
-            } else {
-                colors.surface_hover
-            })
-        })
 }
