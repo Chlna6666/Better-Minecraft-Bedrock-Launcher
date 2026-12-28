@@ -20,7 +20,8 @@ pub struct PerformanceMetricsSnapshot {
     pub atlas_textures: usize,
     /// Last reported platform draw time, when a backend reports it.
     pub last_draw_time: Option<Duration>,
-    /// Exponentially-smoothed rate of platform presents reported by active renderers.
+    /// Process-wide exponentially-smoothed platform-present cadence. Do not use it as the FPS of
+    /// a specific window: use the window-scoped recent present rate instead.
     pub present_fps: f32,
     /// Mean time from first dirty invalidation to submitted presentation.
     pub dirty_to_present_average: Option<Duration>,

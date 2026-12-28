@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::store::shared_metrics;
+use super::store::{WindowMetrics, shared_metrics};
 
 mod backend_ready;
 mod native_vsync;
@@ -14,12 +14,10 @@ pub use backend_ready::BackendReadyMetricsSnapshot;
 #[doc(hidden)]
 pub use backend_ready::record_backend_ready_wake;
 pub use native_vsync::VSyncMetricsSnapshot;
+pub(crate) use native_vsync::record_present_preflight_deferred;
 #[cfg(all(feature = "wayland", any(target_os = "linux", target_os = "freebsd")))]
 #[doc(hidden)]
 pub use native_vsync::record_wayland_presentation_feedback;
-pub(crate) use native_vsync::{
-    record_present_preflight_deferred,
-};
 pub use path_mask::PathMaskMetricsSnapshot;
 pub(crate) use path_mask::record_path_mask;
 
@@ -51,7 +49,8 @@ pub struct ExtensionPresentMetricsSnapshot {
 pub struct MetricsSnapshot {
     /// Platform window identifier.
     pub window_id: u64,
-    /// Per-window present rate in milli-FPS. This is never shared across windows.
+    /// Successful presentations in the trailing one-second window, in milli-FPS.
+    /// Idle time is included; this is never shared across windows.
     pub present_fps_milli: usize,
     /// Mean time from the first dirty edge to a submitted presentation, in microseconds.
     pub dirty_to_present_average_micros: usize,
@@ -95,8 +94,11 @@ pub struct MetricsSnapshot {
     pub request_redraw_count: usize,
     /// Drawn frames.
     pub draw_count: usize,
-    /// Presented frames.
+    /// Successful presentation submissions, including renderer-only animation frames.
     pub present_count: usize,
+    /// UI frame decisions that submitted or queued a packet. A queued packet may not be presented.
+    #[serde(default)]
+    pub accepted_present_count: usize,
     /// Successful presentations that carried an active animation sample.
     pub animation_sampled_present_count: usize,
     /// Active-animation presentations whose combined animation sample changed from the previous one.
@@ -209,10 +211,7 @@ pub struct AnimationSamples {
 /// # Returns
 ///
 /// Returns `None` when the window has no metrics entry or the metrics lock is poisoned.
-pub fn animation_samples_since(
-    window_id: u64,
-    after_sequence: u64,
-) -> Option<AnimationSamples> {
+pub fn animation_samples_since(window_id: u64, after_sequence: u64) -> Option<AnimationSamples> {
     let shared_metrics = shared_metrics();
     let window_metrics = shared_metrics.window_metrics.lock().ok()?;
     let metrics = window_metrics.get(&window_id)?;
@@ -244,138 +243,157 @@ pub fn animation_samples_since(
     })
 }
 
-/// Returns a lightweight point-in-time snapshot of all window-local metrics.
-///
-/// Unlike `snapshot`, this only locks the per-window metrics table. It is
-/// intended for high-frequency diagnostics that must not scan allocator/image/renderer state.
+/// Returns the number of successful presentations for this window in the trailing second.
+/// This is a passive read: no timer, renderer work, or App-global dependency is installed.
+/// Returns None if the window has no metrics entry.
+pub fn recent_present_fps(window_id: crate::WindowId) -> Option<usize> {
+    let windows = shared_metrics().window_metrics.lock().ok()?;
+    Some(
+        windows
+            .get(&window_id.as_u64())?
+            .recent_present_count(Instant::now()),
+    )
+}
+
+/// Returns the metrics of one open GPUI window, addressed by its WindowId.
+/// A WindowHandle's window_id() can be used directly. Reading never schedules a
+/// frame, visits application views, or installs a global dependency.
+pub fn snapshot_for_window(window_id: crate::WindowId) -> Option<MetricsSnapshot> {
+    let windows = shared_metrics().window_metrics.lock().ok()?;
+    let metrics = windows.get(&window_id.as_u64())?;
+    Some(snapshot_window(window_id.as_u64(), metrics, Instant::now()))
+}
+
+/// Returns a point-in-time snapshot of all open windows, including hidden/minimized ones.
+/// Window roles and parent/child relationships are independent of metrics identity.
+/// This does not scan allocator/image/renderer state.
 pub fn snapshot() -> Vec<MetricsSnapshot> {
-    let now = Instant::now();
     shared_metrics()
         .window_metrics
         .lock()
-        .map(|window_metrics| {
-            window_metrics
+        .map(|windows| {
+            let now = Instant::now();
+            windows
                 .iter()
-                .map(|(&window_id, metrics)| {
-                    let present_fps_milli =
-                        if metrics.last_present_at.is_some_and(|last_present_at| {
-                            now.saturating_duration_since(last_present_at) <= Duration::from_secs(1)
-                        }) {
-                            metrics.present_fps_milli as usize
-                        } else {
-                            0
-                        };
-
-                    let dirty_to_present_average_micros = if metrics.dirty_to_present_count == 0 {
-                        0
-                    } else {
-                        metrics.dirty_to_present_total_micros / metrics.dirty_to_present_count
-                    };
-                    let frame_duration = metrics.frame_duration_samples.percentiles();
-                    let present_interval = metrics.present_interval_samples.percentiles();
-                    let animation_sample_interval =
-                        metrics.animation_sample_interval_samples.percentiles();
-                    let extension_total = metrics.extension_present_total_samples.percentiles();
-                    let extension_present = ExtensionPresentMetricsSnapshot {
-                        sample_count: extension_total.count,
-                        total_p95_micros: extension_total.p95_micros as usize,
-                        scene_prepare_p95_micros: metrics
-                            .extension_scene_prepare_samples
-                            .percentiles()
-                            .p95_micros as usize,
-                        extension_prepare_p95_micros: metrics
-                            .extension_prepare_samples
-                            .percentiles()
-                            .p95_micros
-                            as usize,
-                        submission_prepare_p95_micros: metrics
-                            .extension_submission_prepare_samples
-                            .percentiles()
-                            .p95_micros
-                            as usize,
-                        retained_prepare_p95_micros: metrics
-                            .extension_retained_prepare_samples
-                            .percentiles()
-                            .p95_micros
-                            as usize,
-                        frame_upload_p95_micros: metrics
-                            .extension_frame_upload_samples
-                            .percentiles()
-                            .p95_micros as usize,
-                        backend_present_p95_micros: metrics
-                            .extension_backend_present_samples
-                            .percentiles()
-                            .p95_micros
-                            as usize,
-                        other_p95_micros: metrics.extension_other_samples.percentiles().p95_micros
-                            as usize,
-                    };
-                    MetricsSnapshot {
-                        window_id,
-                        present_fps_milli,
-                        dirty_to_present_average_micros: dirty_to_present_average_micros as usize,
-                        dirty_to_present_max_micros: metrics.dirty_to_present_max_micros as usize,
-                        dirty_to_present_count: metrics.dirty_to_present_count as usize,
-                        frame_duration_p50_micros: frame_duration.p50_micros as usize,
-                        frame_duration_p95_micros: frame_duration.p95_micros as usize,
-                        frame_duration_p99_micros: frame_duration.p99_micros as usize,
-                        frame_duration_sample_count: frame_duration.count,
-                        present_interval_p50_micros: present_interval.p50_micros as usize,
-                        present_interval_p95_micros: present_interval.p95_micros as usize,
-                        present_interval_p99_micros: present_interval.p99_micros as usize,
-                        present_interval_sample_count: present_interval.count,
-                        animation_sampled_present_count: metrics.animation_sampled_present_count
-                            as usize,
-                        animation_sample_changed_present_count: metrics
-                            .animation_sample_changed_present_count
-                            as usize,
-                        animation_sample_unchanged_present_count: metrics
-                            .animation_sample_unchanged_present_count
-                            as usize,
-                        animation_sample_interval_p50_micros: animation_sample_interval.p50_micros
-                            as usize,
-                        animation_sample_interval_p95_micros: animation_sample_interval.p95_micros
-                            as usize,
-                        animation_sample_interval_p99_micros: animation_sample_interval.p99_micros
-                            as usize,
-                        animation_sample_interval_max_micros: metrics
-                            .animation_sample_interval_samples
-                            .max_micros()
-                            as usize,
-                        animation_sample_interval_sample_count: animation_sample_interval.count,
-                        extension_present,
-                        native_vsync: native_vsync::snapshot(metrics),
-                        backend_ready: backend_ready::snapshot(metrics),
-                        path_mask: metrics.path_mask.snapshot(),
-                        logical_width_milli: metrics.logical_width_milli as usize,
-                        logical_height_milli: metrics.logical_height_milli as usize,
-                        physical_width_px: metrics.physical_width_px as usize,
-                        physical_height_px: metrics.physical_height_px as usize,
-                        scale_factor_milli: metrics.scale_factor_milli as usize,
-                        active: metrics.active,
-                        minimized: metrics.minimized,
-                        visible: metrics.visible,
-                        request_redraw_count: metrics.request_redraw_count as usize,
-                        draw_count: metrics.draw_count as usize,
-                        present_count: metrics.present_count as usize,
-                        skip_count: metrics.skip_count as usize,
-                        skipped_frame_count: metrics.skipped_frame_count as usize,
-                        gpu_surface_reconfigure_count: metrics.gpu_surface_reconfigure_count
-                            as usize,
-                        gpu_surface_error_count: metrics.gpu_surface_error_count as usize,
-                        layout_recompute_count: metrics.layout_recompute_count as usize,
-                        upload_bytes: metrics.upload_bytes as usize,
-                    }
-                })
+                .map(|(&id, metrics)| snapshot_window(id, metrics, now))
                 .collect()
         })
         .unwrap_or_default()
 }
 
-pub(crate) fn record_extension_present(
+fn snapshot_window(window_id: u64, metrics: &WindowMetrics, now: Instant) -> MetricsSnapshot {
+    let present_fps_milli = metrics.recent_present_count(now).saturating_mul(1000);
+    let dirty_to_present_average_micros = if metrics.dirty_to_present_count == 0 {
+        0
+    } else {
+        metrics.dirty_to_present_total_micros / metrics.dirty_to_present_count
+    };
+    let frame_duration = metrics.frame_duration_samples.percentiles();
+    let present_interval = metrics.present_interval_samples.percentiles();
+    let animation_sample_interval = metrics.animation_sample_interval_samples.percentiles();
+    let extension_total = metrics.extension_present_total_samples.percentiles();
+    let extension_present = ExtensionPresentMetricsSnapshot {
+        sample_count: extension_total.count,
+        total_p95_micros: extension_total.p95_micros as usize,
+        scene_prepare_p95_micros: metrics
+            .extension_scene_prepare_samples
+            .percentiles()
+            .p95_micros as usize,
+        extension_prepare_p95_micros: metrics.extension_prepare_samples.percentiles().p95_micros
+            as usize,
+        submission_prepare_p95_micros: metrics
+            .extension_submission_prepare_samples
+            .percentiles()
+            .p95_micros as usize,
+        retained_prepare_p95_micros: metrics
+            .extension_retained_prepare_samples
+            .percentiles()
+            .p95_micros as usize,
+        frame_upload_p95_micros: metrics
+            .extension_frame_upload_samples
+            .percentiles()
+            .p95_micros as usize,
+        backend_present_p95_micros: metrics
+            .extension_backend_present_samples
+            .percentiles()
+            .p95_micros as usize,
+        other_p95_micros: metrics.extension_other_samples.percentiles().p95_micros as usize,
+    };
+    MetricsSnapshot {
+        window_id,
+        present_fps_milli,
+        dirty_to_present_average_micros: dirty_to_present_average_micros as usize,
+        dirty_to_present_max_micros: metrics.dirty_to_present_max_micros as usize,
+        dirty_to_present_count: metrics.dirty_to_present_count as usize,
+        frame_duration_p50_micros: frame_duration.p50_micros as usize,
+        frame_duration_p95_micros: frame_duration.p95_micros as usize,
+        frame_duration_p99_micros: frame_duration.p99_micros as usize,
+        frame_duration_sample_count: frame_duration.count,
+        present_interval_p50_micros: present_interval.p50_micros as usize,
+        present_interval_p95_micros: present_interval.p95_micros as usize,
+        present_interval_p99_micros: present_interval.p99_micros as usize,
+        present_interval_sample_count: present_interval.count,
+        animation_sampled_present_count: metrics.animation_sampled_present_count as usize,
+        animation_sample_changed_present_count: metrics.animation_sample_changed_present_count
+            as usize,
+        animation_sample_unchanged_present_count: metrics.animation_sample_unchanged_present_count
+            as usize,
+        animation_sample_interval_p50_micros: animation_sample_interval.p50_micros as usize,
+        animation_sample_interval_p95_micros: animation_sample_interval.p95_micros as usize,
+        animation_sample_interval_p99_micros: animation_sample_interval.p99_micros as usize,
+        animation_sample_interval_max_micros: metrics.animation_sample_interval_samples.max_micros()
+            as usize,
+        animation_sample_interval_sample_count: animation_sample_interval.count,
+        extension_present,
+        native_vsync: native_vsync::snapshot(metrics),
+        backend_ready: backend_ready::snapshot(metrics),
+        path_mask: metrics.path_mask.snapshot(),
+        logical_width_milli: metrics.logical_width_milli as usize,
+        logical_height_milli: metrics.logical_height_milli as usize,
+        physical_width_px: metrics.physical_width_px as usize,
+        physical_height_px: metrics.physical_height_px as usize,
+        scale_factor_milli: metrics.scale_factor_milli as usize,
+        active: metrics.active,
+        minimized: metrics.minimized,
+        visible: metrics.visible,
+        request_redraw_count: metrics.request_redraw_count as usize,
+        draw_count: metrics.draw_count as usize,
+        present_count: metrics.present_count as usize,
+        accepted_present_count: metrics.accepted_present_count as usize,
+        skip_count: metrics.skip_count as usize,
+        skipped_frame_count: metrics.skipped_frame_count as usize,
+        gpu_surface_reconfigure_count: metrics.gpu_surface_reconfigure_count as usize,
+        gpu_surface_error_count: metrics.gpu_surface_error_count as usize,
+        layout_recompute_count: metrics.layout_recompute_count as usize,
+        upload_bytes: metrics.upload_bytes as usize,
+    }
+}
+
+/// A registration is owned by one Window, including while native construction is in flight.
+/// On destruction, all window-local samples are dropped and late backend callbacks can no
+/// longer recreate the retired entry. Application roles are not encoded in the table.
+pub(crate) struct WindowMetricsRegistration {
     window_id: u64,
-    timing: crate::ActivePresentationTiming,
-) {
+}
+
+impl WindowMetricsRegistration {
+    pub(crate) fn new(window_id: u64) -> Self {
+        if let Ok(mut windows) = shared_metrics().window_metrics.lock() {
+            windows.insert(window_id, WindowMetrics::default());
+        }
+        Self { window_id }
+    }
+}
+
+impl Drop for WindowMetricsRegistration {
+    fn drop(&mut self) {
+        if let Ok(mut windows) = shared_metrics().window_metrics.lock() {
+            windows.remove(&self.window_id);
+        }
+    }
+}
+
+pub(crate) fn record_extension_present(window_id: u64, timing: crate::ActivePresentationTiming) {
     let total = timing.frame_started_at.elapsed();
     let measured = timing.renderer_scene_prepare
         + timing.submission_prepare
@@ -383,7 +401,9 @@ pub(crate) fn record_extension_present(
         + timing.frame_prepare_upload
         + timing.backend_present;
     if let Ok(mut window_metrics) = shared_metrics().window_metrics.lock() {
-        let metrics = window_metrics.entry(window_id).or_default();
+        let Some(metrics) = window_metrics.get_mut(&window_id) else {
+            return;
+        };
         metrics.extension_present_total_samples.record(total);
         metrics
             .extension_scene_prepare_samples
@@ -416,7 +436,8 @@ pub struct FrameDisposition {
     pub drew_frame: bool,
     /// End-to-end duration of this platform frame callback when it drew fresh scene content.
     pub frame_duration: Option<Duration>,
-    /// Whether the frame submitted visible content for presentation.
+    /// Whether the UI frame decision submitted or queued visible content for presentation.
+    /// This is not a confirmed native submission; renderer-owned counting is separate.
     pub presented_frame: bool,
     /// Whether the frame decision skipped visible work entirely.
     pub skipped_frame: bool,
@@ -425,7 +446,9 @@ pub struct FrameDisposition {
 /// Records that a specific window requested a redraw.
 pub fn record_redraw_request(window_id: u64) {
     if let Ok(mut window_metrics) = shared_metrics().window_metrics.lock() {
-        let metrics = window_metrics.entry(window_id).or_default();
+        let Some(metrics) = window_metrics.get_mut(&window_id) else {
+            return;
+        };
         metrics.request_redraw_count = metrics.request_redraw_count.saturating_add(1);
     }
 }
@@ -433,7 +456,9 @@ pub fn record_redraw_request(window_id: u64) {
 /// Records the disposition of a specific window frame.
 pub fn record_frame_disposition(window_id: u64, disposition: FrameDisposition) {
     if let Ok(mut window_metrics) = shared_metrics().window_metrics.lock() {
-        let metrics = window_metrics.entry(window_id).or_default();
+        let Some(metrics) = window_metrics.get_mut(&window_id) else {
+            return;
+        };
         if disposition.drew_frame {
             metrics.draw_count = metrics.draw_count.saturating_add(1);
             if let Some(frame_duration) = disposition.frame_duration {
@@ -441,34 +466,35 @@ pub fn record_frame_disposition(window_id: u64, disposition: FrameDisposition) {
             }
         }
         if disposition.presented_frame {
-            metrics.present_count = metrics.present_count.saturating_add(1);
-
-            if !metrics.visible {
-                metrics.last_present_at = None;
-                metrics.present_fps_milli = 0;
-            } else {
-                let now = Instant::now();
-                if let Some(previous_present_at) = metrics.last_present_at.replace(now) {
-                    let delta = now.saturating_duration_since(previous_present_at);
-                    if delta >= Duration::from_micros(250) && delta <= Duration::from_secs(1) {
-                        metrics.present_interval_samples.record(delta);
-                        let instant_fps_milli =
-                            (1000.0 / delta.as_secs_f32()).round().max(0.0) as u64;
-                        metrics.present_fps_milli = if metrics.present_fps_milli == 0 {
-                            instant_fps_milli
-                        } else {
-                            ((metrics.present_fps_milli as f32 * 0.85)
-                                + (instant_fps_milli as f32 * 0.15))
-                                .round() as u64
-                        };
-                    }
-                }
-            }
+            metrics.accepted_present_count = metrics.accepted_present_count.saturating_add(1);
         }
         if disposition.skipped_frame {
             metrics.skip_count = metrics.skip_count.saturating_add(1);
             metrics.skipped_frame_count = metrics.skipped_frame_count.saturating_add(1);
         }
+    }
+}
+
+/// Reports a successful Nova submission at the renderer boundary, including native
+/// compositor-only frames and direct scroll presentations. Never called for a queued packet.
+pub(crate) fn record_native_present(window_id: u64) {
+    if let Ok(mut windows) = shared_metrics().window_metrics.lock()
+        && let Some(metrics) = windows.get_mut(&window_id)
+    {
+        metrics.native_present_source = true;
+        metrics.record_successful_present(Instant::now());
+    }
+}
+
+/// Synchronous platform renderers that do not publish native submission reports can
+/// count a Submitted result here. Nova reports before returning Submitted, or later
+/// after Queued, so this fallback must never count the same native frame a second time.
+pub(crate) fn record_synchronous_present(window_id: u64) {
+    if let Ok(mut windows) = shared_metrics().window_metrics.lock()
+        && let Some(metrics) = windows.get_mut(&window_id)
+        && !metrics.native_present_source
+    {
+        metrics.record_successful_present(Instant::now());
     }
 }
 
@@ -513,7 +539,9 @@ pub(crate) fn record_animation_sample(
             }
         });
     if let Ok(mut window_metrics) = shared_metrics().window_metrics.lock() {
-        let metrics = window_metrics.entry(window_id).or_default();
+        let Some(metrics) = window_metrics.get_mut(&window_id) else {
+            return;
+        };
         let sequence = metrics.animation_sampled_present_count.saturating_add(1);
         let changed_from_previous = metrics
             .last_animation_sample_hash
@@ -564,7 +592,9 @@ pub fn record_dirty_to_present(window_id: u64, duration: Duration) {
         .fetch_max(micros, Ordering::Relaxed);
 
     if let Ok(mut window_metrics) = shared.window_metrics.lock() {
-        let metrics = window_metrics.entry(window_id).or_default();
+        let Some(metrics) = window_metrics.get_mut(&window_id) else {
+            return;
+        };
         metrics.dirty_to_present_total_micros =
             metrics.dirty_to_present_total_micros.saturating_add(micros);
         metrics.dirty_to_present_count = metrics.dirty_to_present_count.saturating_add(1);
@@ -583,7 +613,9 @@ pub fn record_runtime_state(
     visible: bool,
 ) {
     if let Ok(mut window_metrics) = shared_metrics().window_metrics.lock() {
-        let metrics = window_metrics.entry(window_id).or_default();
+        let Some(metrics) = window_metrics.get_mut(&window_id) else {
+            return;
+        };
         if metrics.visible != visible || metrics.minimized != minimized || metrics.active != active
         {
             metrics.last_animation_sample_at = None;
@@ -603,11 +635,10 @@ pub fn record_runtime_state(
         metrics.physical_height_px = (logical_height * scale_factor).round() as u64;
         metrics.scale_factor_milli = (scale_factor * 1000.0).round() as u64;
         metrics.active = active;
-        metrics.minimized = minimized;
-        if metrics.visible && !visible {
-            metrics.last_present_at = None;
-            metrics.present_fps_milli = 0;
+        if metrics.visible != visible || metrics.minimized != minimized {
+            metrics.reset_present_timing();
         }
+        metrics.minimized = minimized;
         metrics.visible = visible;
     }
 }
@@ -618,11 +649,12 @@ pub fn record_runtime_state(
 /// a fresh baseline instead of being compared with the last pre-hide presentation.
 pub fn record_visibility(window_id: u64, visible: bool) {
     if let Ok(mut window_metrics) = shared_metrics().window_metrics.lock() {
-        let metrics = window_metrics.entry(window_id).or_default();
+        let Some(metrics) = window_metrics.get_mut(&window_id) else {
+            return;
+        };
         if metrics.visible != visible {
             metrics.visible = visible;
-            metrics.last_present_at = None;
-            metrics.present_fps_milli = 0;
+            metrics.reset_present_timing();
             metrics.last_animation_sample_at = None;
             metrics.last_animation_sample_hash = None;
         }
@@ -636,7 +668,9 @@ pub fn record_gpu_surface_metrics(
     surface_error_count: usize,
 ) {
     if let Ok(mut window_metrics) = shared_metrics().window_metrics.lock() {
-        let metrics = window_metrics.entry(window_id).or_default();
+        let Some(metrics) = window_metrics.get_mut(&window_id) else {
+            return;
+        };
         metrics.gpu_surface_reconfigure_count = surface_reconfigure_count as u64;
         metrics.gpu_surface_error_count = surface_error_count as u64;
     }
@@ -645,7 +679,9 @@ pub fn record_gpu_surface_metrics(
 /// Records a layout recompute for a specific window.
 pub fn record_layout_recompute(window_id: u64) {
     if let Ok(mut window_metrics) = shared_metrics().window_metrics.lock() {
-        let metrics = window_metrics.entry(window_id).or_default();
+        let Some(metrics) = window_metrics.get_mut(&window_id) else {
+            return;
+        };
         metrics.layout_recompute_count = metrics.layout_recompute_count.saturating_add(1);
     }
 }
@@ -653,10 +689,14 @@ pub fn record_layout_recompute(window_id: u64) {
 /// Records bytes uploaded for a specific window during the latest renderer submission.
 pub fn record_upload_bytes(window_id: u64, bytes: usize) {
     if let Ok(mut window_metrics) = shared_metrics().window_metrics.lock() {
-        let metrics = window_metrics.entry(window_id).or_default();
+        let Some(metrics) = window_metrics.get_mut(&window_id) else {
+            return;
+        };
         metrics.upload_bytes = bytes as u64;
     }
 }
 
 #[doc(hidden)]
-pub use native_vsync::{record_present_attempt, record_active_presentation_retry, record_native_vsync_wake};
+pub use native_vsync::{
+    record_active_presentation_retry, record_native_vsync_wake, record_present_attempt,
+};

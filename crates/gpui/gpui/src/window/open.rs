@@ -62,6 +62,9 @@ impl Window {
         options: WindowOptions,
         cx: &mut App,
     ) -> Result<Self> {
+        let metrics_registration = crate::diagnostics::performance_metrics::window::WindowMetricsRegistration::new(
+            handle.window_id().as_u64(),
+        );
         let WindowOptions {
             window_bounds,
             titlebar,
@@ -524,6 +527,7 @@ impl Window {
         Ok(Window {
             handle,
             invalidator,
+            debug_visualization_runtime: Default::default(),
             removed: false,
             platform_window,
             display_id,
@@ -682,6 +686,7 @@ impl Window {
             image_paint_live_tiles_scratch: FxHashSet::default(),
             #[cfg(any(feature = "inspector", debug_assertions))]
             inspector: None,
+            _metrics_registration: metrics_registration,
         })
     }
 }

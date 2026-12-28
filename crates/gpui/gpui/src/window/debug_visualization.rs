@@ -126,60 +126,96 @@ struct ViewCacheDebugMarker {
     status: ViewCacheDebugStatus,
 }
 
-#[derive(Clone, Debug, Default)]
-struct WindowDebugVisualizationRuntime {
+/// This is window-owned scratch state, not an observable App global. Paint and timing
+/// bookkeeping must never invalidate an application view (including other windows).
+#[derive(Default)]
+pub(super) struct WindowDebugVisualizationRuntime {
     options: WindowDebugVisualization,
     frame_time: DebugFrameTimeOverlay,
     surface_flash_generation: u64,
     element_update_generation: u64,
-    overlay_generation: u64,
     flash_this_frame: bool,
     element_update_painted_this_frame: bool,
+    cleanup_deadline: Option<Instant>,
+    cleanup_armed: bool,
     cleanup_pending: bool,
     cleanup_this_frame: bool,
     element_paint_markers: Vec<Bounds<Pixels>>,
     view_cache_markers: Vec<ViewCacheDebugMarker>,
 }
 
-#[derive(Default)]
-struct WindowDebugVisualizationRegistry {
-    windows: FxHashMap<u64, WindowDebugVisualizationRuntime>,
-}
+impl WindowDebugVisualizationRuntime {
+    fn set_options(&mut self, options: WindowDebugVisualization) -> bool {
+        if self.options == options {
+            return false;
+        }
+        // A live cleanup task may still be waiting. Keep its armed bit even when
+        // disabling diagnostics, so toggling options rapidly cannot spawn extra timers.
+        let cleanup_armed = self.cleanup_armed;
+        let frame_time = if options.frame_time_overlay == DebugFrameOverlayMode::Hidden {
+            DebugFrameTimeOverlay::default()
+        } else {
+            std::mem::take(&mut self.frame_time)
+        };
+        *self = Self {
+            options,
+            cleanup_armed,
+            frame_time,
+            ..Self::default()
+        };
+        true
+    }
 
-impl Global for WindowDebugVisualizationRegistry {}
+    fn begin_frame(&mut self) -> bool {
+        self.cleanup_this_frame = std::mem::take(&mut self.cleanup_pending);
+        self.element_update_painted_this_frame = false;
+        self.element_paint_markers.clear();
+        self.view_cache_markers.clear();
+        self.flash_this_frame = self.options.flash_surface_updates && !self.cleanup_this_frame;
+        if self.flash_this_frame {
+            self.surface_flash_generation = self.surface_flash_generation.wrapping_add(1);
+        }
+        if self.options.show_element_updates && !self.cleanup_this_frame {
+            self.element_update_generation = self.element_update_generation.wrapping_add(1);
+        }
+        self.options.show_layout_bounds || self.flash_this_frame || self.cleanup_this_frame
+    }
+
+    fn marks_elements(&self) -> bool {
+        self.options.show_element_updates && !self.cleanup_this_frame
+    }
+
+    fn arm_cleanup(&mut self, now: Instant) -> Option<Duration> {
+        if !self.flash_this_frame && !self.element_update_painted_this_frame {
+            return None;
+        }
+        let hold = if self.flash_this_frame && self.element_update_painted_this_frame {
+            SURFACE_FLASH_HOLD.max(ELEMENT_UPDATE_HOLD)
+        } else if self.flash_this_frame {
+            SURFACE_FLASH_HOLD
+        } else {
+            ELEMENT_UPDATE_HOLD
+        };
+        self.cleanup_deadline = Some(now + hold);
+        if self.cleanup_armed {
+            return None;
+        }
+        self.cleanup_armed = true;
+        Some(hold)
+    }
+}
 
 impl Window {
     /// Enables or disables visual diagnostics for this window.
     ///
-    /// Passing [`WindowDebugVisualization::default`] removes all diagnostic state for the window.
-    pub fn set_debug_visualization(&mut self, options: WindowDebugVisualization, cx: &mut App) {
-        cx.default_global::<WindowDebugVisualizationRegistry>();
-        let window_id = self.handle.window_id().as_u64();
-        cx.update_global(|registry: &mut WindowDebugVisualizationRegistry, _cx| {
-            if options == WindowDebugVisualization::default() {
-                registry.windows.remove(&window_id);
-                return;
-            }
-
-            let runtime = registry.windows.entry(window_id).or_default();
-            if runtime.options != options {
-                runtime.options = options;
-                runtime.surface_flash_generation = runtime.surface_flash_generation.wrapping_add(1);
-                runtime.element_update_generation =
-                    runtime.element_update_generation.wrapping_add(1);
-                runtime.overlay_generation = runtime.overlay_generation.wrapping_add(1);
-                runtime.flash_this_frame = false;
-                runtime.element_update_painted_this_frame = false;
-                runtime.cleanup_pending = false;
-                runtime.cleanup_this_frame = false;
-                runtime.element_paint_markers.clear();
-                runtime.view_cache_markers.clear();
-            }
-        });
-
-        // Turning an overlay on or off must also clear pixels produced by the previous state.
-        self.force_full_redraw.set(true);
-        self.refresh();
+    /// Passing [\`WindowDebugVisualization::default\`] clears diagnostic state for the window.
+    /// Unchanged options do not request another frame.
+    pub fn set_debug_visualization(&mut self, options: WindowDebugVisualization, _cx: &mut App) {
+        if self.debug_visualization_runtime.set_options(options) {
+            // Turning an overlay on or off must also clear pixels from the prior state.
+            self.force_full_redraw.set(true);
+            self.refresh();
+        }
     }
 
     /// Sets the direct Scene frame-time overlay mode.
@@ -198,101 +234,67 @@ impl Window {
     }
 
     /// Clears the bounded frame-time sample window while keeping the overlay enabled.
-    pub fn reset_debug_frame_overlay_stats(&mut self, cx: &mut App) {
-        let window_id = self.handle.window_id().as_u64();
-        if !cx.has_global::<WindowDebugVisualizationRegistry>() {
+    pub fn reset_debug_frame_overlay_stats(&mut self, _cx: &mut App) {
+        let runtime = &mut self.debug_visualization_runtime;
+        if runtime.options.frame_time_overlay == DebugFrameOverlayMode::Hidden
+            || runtime.frame_time.samples.is_empty()
+        {
             return;
         }
-        cx.update_global(|registry: &mut WindowDebugVisualizationRegistry, _cx| {
-            if let Some(runtime) = registry.windows.get_mut(&window_id) {
-                runtime.frame_time.reset();
-            }
-        });
+        runtime.frame_time.reset();
         self.force_full_redraw.set(true);
         self.refresh();
     }
 
     /// Returns the visual diagnostics currently configured for this window.
-    pub fn debug_visualization(&self, cx: &App) -> WindowDebugVisualization {
-        let window_id = self.handle.window_id().as_u64();
-        if !cx.has_global::<WindowDebugVisualizationRegistry>() {
-            return WindowDebugVisualization::default();
-        }
-        cx.global::<WindowDebugVisualizationRegistry>()
-            .windows
-            .get(&window_id)
-            .map(|runtime| runtime.options)
-            .unwrap_or_default()
+    pub fn debug_visualization(&self, _cx: &App) -> WindowDebugVisualization {
+        self.debug_visualization_runtime.options
     }
 
     /// Record one element whose paint lifecycle actually executes this frame. Called from the
     /// type-erased Drawable lifecycle so custom Elements and canvas-like primitives are covered in
     /// addition to styled divs.
-    pub(crate) fn record_debug_element_paint(&mut self, bounds: Bounds<Pixels>, cx: &mut App) {
-        if bounds.is_empty() || !cx.has_global::<WindowDebugVisualizationRegistry>() {
+    pub(crate) fn record_debug_element_paint(&mut self, bounds: Bounds<Pixels>, _cx: &mut App) {
+        let runtime = &mut self.debug_visualization_runtime;
+        if bounds.is_empty()
+            || !runtime.marks_elements()
+            || runtime.element_paint_markers.len() >= MAX_ELEMENT_PAINT_MARKERS
+        {
             return;
         }
-        let window_id = self.handle.window_id().as_u64();
-        cx.update_global(|registry: &mut WindowDebugVisualizationRegistry, _cx| {
-            let Some(runtime) = registry.windows.get_mut(&window_id) else {
-                return;
-            };
-            if !runtime.options.show_element_updates || runtime.cleanup_this_frame {
-                return;
-            }
-            if runtime.element_paint_markers.len() >= MAX_ELEMENT_PAINT_MARKERS {
-                return;
-            }
-            if !runtime.element_update_painted_this_frame {
-                runtime.element_update_painted_this_frame = true;
-                runtime.overlay_generation = runtime.overlay_generation.wrapping_add(1);
-            }
-            runtime.element_paint_markers.push(bounds);
-        });
+        runtime.element_update_painted_this_frame = true;
+        runtime.element_paint_markers.push(bounds);
     }
 
     fn reclassify_debug_element_paint(
         &mut self,
         bounds: Bounds<Pixels>,
         status: ViewCacheDebugStatus,
-        cx: &mut App,
     ) {
-        if bounds.is_empty() || !cx.has_global::<WindowDebugVisualizationRegistry>() {
+        let runtime = &mut self.debug_visualization_runtime;
+        if bounds.is_empty() || !runtime.marks_elements() {
             return;
         }
-        let window_id = self.handle.window_id().as_u64();
-        cx.update_global(|registry: &mut WindowDebugVisualizationRegistry, _cx| {
-            let Some(runtime) = registry.windows.get_mut(&window_id) else {
-                return;
-            };
-            if !runtime.options.show_element_updates || runtime.cleanup_this_frame {
-                return;
-            }
-
-            if runtime
-                .element_paint_markers
-                .last()
-                .is_some_and(|last| *last == bounds)
-            {
-                runtime.element_paint_markers.pop();
-            }
-            if runtime.view_cache_markers.len() >= MAX_VIEW_CACHE_MARKERS {
-                return;
-            }
-            if !runtime.element_update_painted_this_frame {
-                runtime.element_update_painted_this_frame = true;
-                runtime.overlay_generation = runtime.overlay_generation.wrapping_add(1);
-            }
-            runtime
-                .view_cache_markers
-                .push(ViewCacheDebugMarker { bounds, status });
-        });
+        if runtime
+            .element_paint_markers
+            .last()
+            .is_some_and(|last| *last == bounds)
+        {
+            runtime.element_paint_markers.pop();
+        }
+        if runtime.view_cache_markers.len() >= MAX_VIEW_CACHE_MARKERS {
+            return;
+        }
+        runtime.element_update_painted_this_frame = true;
+        runtime
+            .view_cache_markers
+            .push(ViewCacheDebugMarker { bounds, status });
     }
 
     /// Reclassify the current element as structural traversal with no own scene primitive work.
     /// This must be called before painting children while the provisional marker is still last.
-    pub(crate) fn record_element_traversal_only(&mut self, bounds: Bounds<Pixels>, cx: &mut App) {
-        self.reclassify_debug_element_paint(bounds, ViewCacheDebugStatus::TraversalOnly, cx);
+    pub(crate) fn record_element_traversal_only(&mut self, bounds: Bounds<Pixels>, _cx: &mut App) {
+        self.reclassify_debug_element_paint(bounds, ViewCacheDebugStatus::TraversalOnly);
     }
 
     /// Record the result of one retained-view/boundary lookup. This is intentionally a no-op unless
@@ -301,107 +303,44 @@ impl Window {
         &mut self,
         bounds: Bounds<Pixels>,
         status: ViewCacheDebugStatus,
-        cx: &mut App,
+        _cx: &mut App,
     ) {
-        if bounds.is_empty() || !cx.has_global::<WindowDebugVisualizationRegistry>() {
+        let runtime = &mut self.debug_visualization_runtime;
+        if bounds.is_empty()
+            || !runtime.marks_elements()
+            || runtime.view_cache_markers.len() >= MAX_VIEW_CACHE_MARKERS
+        {
             return;
         }
-        let window_id = self.handle.window_id().as_u64();
-        cx.update_global(|registry: &mut WindowDebugVisualizationRegistry, _cx| {
-            let Some(runtime) = registry.windows.get_mut(&window_id) else {
-                return;
-            };
-            if !runtime.options.show_element_updates || runtime.cleanup_this_frame {
-                return;
-            }
-            if runtime.view_cache_markers.len() >= MAX_VIEW_CACHE_MARKERS {
-                return;
-            }
-            if !runtime.element_update_painted_this_frame {
-                runtime.element_update_painted_this_frame = true;
-                runtime.overlay_generation = runtime.overlay_generation.wrapping_add(1);
-            }
-            runtime
-                .view_cache_markers
-                .push(ViewCacheDebugMarker { bounds, status });
-        });
+        runtime.element_update_painted_this_frame = true;
+        runtime
+            .view_cache_markers
+            .push(ViewCacheDebugMarker { bounds, status });
     }
 
     /// Prepares per-frame visual diagnostics and reports whether this frame must present the full
-    /// window. Layout outlines and surface flashing intentionally require full presentation. The
-    /// element-update overlay does not: it follows the real dirty frame so it does not turn a local
-    /// update into a full-window redraw while it is being measured.
-    pub(super) fn begin_debug_visualization_frame(&mut self, cx: &mut App) -> bool {
-        let window_id = self.handle.window_id().as_u64();
-        if !cx.has_global::<WindowDebugVisualizationRegistry>() {
-            return false;
-        }
-
-        let mut requires_full_redraw = false;
-        cx.update_global(|registry: &mut WindowDebugVisualizationRegistry, _cx| {
-            let Some(runtime) = registry.windows.get_mut(&window_id) else {
-                return;
-            };
-
-            runtime.cleanup_this_frame = runtime.cleanup_pending;
-            runtime.cleanup_pending = false;
-            runtime.element_update_painted_this_frame = false;
-            runtime.element_paint_markers.clear();
-            runtime.view_cache_markers.clear();
-            runtime.flash_this_frame =
-                runtime.options.flash_surface_updates && !runtime.cleanup_this_frame;
-
-            if runtime.flash_this_frame {
-                runtime.surface_flash_generation = runtime.surface_flash_generation.wrapping_add(1);
-                runtime.overlay_generation = runtime.overlay_generation.wrapping_add(1);
-            }
-            if runtime.options.show_element_updates && !runtime.cleanup_this_frame {
-                runtime.element_update_generation =
-                    runtime.element_update_generation.wrapping_add(1);
-            }
-
-            requires_full_redraw = runtime.options.show_layout_bounds
-                || runtime.flash_this_frame
-                || runtime.cleanup_this_frame;
-        });
-        requires_full_redraw
+    /// window. This only observes a frame already requested by real window work.
+    pub(super) fn begin_debug_visualization_frame(&mut self, _cx: &mut App) -> bool {
+        self.debug_visualization_runtime.begin_frame()
     }
 
     /// Records one completed CPU frame build for the direct Scene overlay.
-    pub(super) fn record_debug_frame_time(&mut self, duration: Duration, cx: &mut App) {
-        let window_id = self.handle.window_id().as_u64();
-        if !cx.has_global::<WindowDebugVisualizationRegistry>() {
-            return;
+    pub(super) fn record_debug_frame_time(&mut self, duration: Duration, _cx: &mut App) {
+        let runtime = &mut self.debug_visualization_runtime;
+        if runtime.options.frame_time_overlay != DebugFrameOverlayMode::Hidden {
+            runtime.frame_time.record(duration);
         }
-        cx.update_global(|registry: &mut WindowDebugVisualizationRegistry, _cx| {
-            let Some(runtime) = registry.windows.get_mut(&window_id) else {
-                return;
-            };
-            if runtime.options.frame_time_overlay != DebugFrameOverlayMode::Hidden {
-                runtime.frame_time.record(duration);
-            }
-        });
     }
 
     /// Paints timing text directly into the Scene. This deliberately bypasses GPUI text/layout and
     /// does not request another frame, so the diagnostic cannot perturb invalidation cadence.
-    pub(super) fn paint_debug_frame_time_overlay(&mut self, cx: &App) {
-        let window_id = self.handle.window_id().as_u64();
-        if !cx.has_global::<WindowDebugVisualizationRegistry>() {
+    pub(super) fn paint_debug_frame_time_overlay(&mut self, _cx: &App) {
+        let runtime = &self.debug_visualization_runtime;
+        let mode = runtime.options.frame_time_overlay;
+        if mode == DebugFrameOverlayMode::Hidden {
             return;
         }
-
-        let (mode, lines) = {
-            let registry = cx.global::<WindowDebugVisualizationRegistry>();
-            let Some(runtime) = registry.windows.get(&window_id) else {
-                return;
-            };
-            let mode = runtime.options.frame_time_overlay;
-            if mode == DebugFrameOverlayMode::Hidden {
-                return;
-            }
-            (mode, runtime.frame_time.lines(mode))
-        };
+        let lines = runtime.frame_time.lines(mode);
         debug_frame_overlay_paint(
             &mut self.next_frame.painter,
             self.viewport_size,
@@ -413,24 +352,15 @@ impl Window {
 
     /// Paints window-level debug overlays above the completed tree. Cache markers are painted last
     /// so cached/traversal outlines remain visible over red child repaint outlines.
-    pub(super) fn paint_debug_surface_update_flash(&mut self, cx: &App) {
-        let window_id = self.handle.window_id().as_u64();
-        if !cx.has_global::<WindowDebugVisualizationRegistry>() {
-            return;
-        }
-        let (flash_this_frame, surface_flash_generation, element_generation, elements, caches) = {
-            let registry = cx.global::<WindowDebugVisualizationRegistry>();
-            let Some(runtime) = registry.windows.get(&window_id) else {
-                return;
-            };
-            (
-                runtime.flash_this_frame,
-                runtime.surface_flash_generation,
-                runtime.element_update_generation,
-                runtime.element_paint_markers.clone(),
-                runtime.view_cache_markers.clone(),
-            )
-        };
+    pub(super) fn paint_debug_surface_update_flash(&mut self, _cx: &App) {
+        let runtime = &self.debug_visualization_runtime;
+        let (flash_this_frame, surface_flash_generation, element_generation, elements, caches) = (
+            runtime.flash_this_frame,
+            runtime.surface_flash_generation,
+            runtime.element_update_generation,
+            runtime.element_paint_markers.clone(),
+            runtime.view_cache_markers.clone(),
+        );
 
         if flash_this_frame {
             // Alternate the tint so continuously updating surfaces still visibly pulse instead of
@@ -469,78 +399,58 @@ impl Window {
         }
     }
 
-    /// Removes diagnostic pixels after the final stable debug frame without turning every animation
-    /// sample into a second lifecycle frame.
-    ///
-    /// A generation check coalesces continuous animation/hover activity: only the last marker frame
-    /// survives long enough to arm cleanup. Deferred overlays are deliberately not replayed solely
-    /// for diagnostics; if one is visible, cleanup remains pending and the next real application
-    /// frame erases the markers. Outside diagnostic mode this path is completely inactive.
+    /// Removes temporary diagnostic pixels after the final stable debug frame. One task owns
+    /// the cleanup deadline per window, even during continuous animation. Neither recording
+    /// nor rescheduling that deadline marks any application entity dirty.
     pub(super) fn finish_debug_visualization_frame(&mut self, cx: &mut App) {
-        let window_id = self.handle.window_id().as_u64();
-        if !cx.has_global::<WindowDebugVisualizationRegistry>() {
+        let Some(hold) = self.debug_visualization_runtime.arm_cleanup(Instant::now()) else {
             return;
-        }
-        let (flash_this_frame, element_updates_this_frame, generation) = {
-            let registry = cx.global::<WindowDebugVisualizationRegistry>();
-            let Some(runtime) = registry.windows.get(&window_id) else {
-                return;
-            };
-            (
-                runtime.flash_this_frame,
-                runtime.element_update_painted_this_frame,
-                runtime.overlay_generation,
-            )
-        };
-        if !flash_this_frame && !element_updates_this_frame {
-            return;
-        }
-
-        let hold = if flash_this_frame {
-            SURFACE_FLASH_HOLD.max(ELEMENT_UPDATE_HOLD)
-        } else {
-            ELEMENT_UPDATE_HOLD
         };
         let handle = self.handle;
         cx.spawn(async move |cx| {
-            Timer::after(hold).await;
-            let _ = cx.update(|cx| {
-                if !cx.has_global::<WindowDebugVisualizationRegistry>() {
-                    return;
-                }
+            let mut delay = hold;
+            loop {
+                Timer::after(delay).await;
+                let next_delay = cx
+                    .update(|cx| {
+                        ignore_window_not_found(handle.update(cx, |_root, window, _cx| {
+                            let runtime = &mut window.debug_visualization_runtime;
+                            if let Some(deadline) = runtime.cleanup_deadline {
+                                let remaining = deadline.saturating_duration_since(Instant::now());
+                                if !remaining.is_zero() {
+                                    return Some(remaining);
+                                }
+                                runtime.cleanup_deadline = None;
+                            } else {
+                                // Options were changed/disabled while the timer was pending.
+                                runtime.cleanup_armed = false;
+                                return None;
+                            }
 
-                let mut should_cleanup = false;
-                cx.update_global(|registry: &mut WindowDebugVisualizationRegistry, _cx| {
-                    let Some(runtime) = registry.windows.get_mut(&window_id) else {
-                        return;
-                    };
-                    let cleanup_still_enabled = runtime.options.flash_surface_updates
-                        || runtime.options.show_element_updates;
-                    if runtime.overlay_generation == generation && cleanup_still_enabled {
-                        runtime.cleanup_pending = true;
-                        should_cleanup = true;
-                    }
-                });
-
-                if should_cleanup {
-                    let _ = ignore_window_not_found(handle.update(cx, |_root, window, _cx| {
-                        // Never manufacture a diagnostic lifecycle frame while deferred overlays
-                        // are alive; their draw descriptors are frame-local. The pending flag will
-                        // be consumed by the next genuine application frame instead.
-                        if !window.rendered_frame.deferred_draws.is_empty() {
-                            return;
-                        }
-                        // If application work is already queued, let that real frame perform the
-                        // cleanup. Otherwise request one replay-only frame: unchanged retained
-                        // subtrees are copied and no application entity is notified.
-                        if window.invalidator.is_dirty() || window.refreshing {
-                            return;
-                        }
-                        window.invalidator.set_replay_only_dirty();
-                        window.schedule_dirty_frame();
-                    }));
-                }
-            });
+                            runtime.cleanup_armed = false;
+                            // Real application work already queued should retain its own diagnostics.
+                            if window.invalidator.is_dirty() || window.refreshing || window.removed
+                            {
+                                return None;
+                            }
+                            runtime.cleanup_pending = true;
+                            // Deferred draw descriptors are frame-local; do not manufacture a
+                            // lifecycle frame for cleanup while a deferred overlay is visible.
+                            if window.rendered_frame.deferred_draws.is_empty() {
+                                window.invalidator.set_replay_only_dirty();
+                                window.schedule_dirty_frame();
+                            }
+                            None
+                        }))
+                        .flatten()
+                    })
+                    .ok()
+                    .flatten();
+                let Some(next_delay) = next_delay else {
+                    break;
+                };
+                delay = next_delay;
+            }
         })
         .detach();
     }
@@ -656,6 +566,53 @@ fn paint_outline(window: &mut Window, bounds: Bounds<Pixels>, hex: u32, alpha: f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_options_are_local_and_idempotent() {
+        let mut first = WindowDebugVisualizationRuntime::default();
+        let second = WindowDebugVisualizationRuntime::default();
+        let options = WindowDebugVisualization {
+            flash_surface_updates: true,
+            ..Default::default()
+        };
+        assert!(!first.set_options(Default::default()));
+        assert!(first.set_options(options));
+        assert!(!first.set_options(options));
+        assert_eq!(second.options, Default::default());
+        assert!(first.begin_frame());
+        let now = Instant::now();
+        assert_eq!(first.arm_cleanup(now), Some(SURFACE_FLASH_HOLD));
+        assert!(first.begin_frame());
+        assert_eq!(first.arm_cleanup(now + Duration::from_millis(30)), None);
+        assert_eq!(
+            first.cleanup_deadline,
+            Some(now + Duration::from_millis(120))
+        );
+        assert!(first.set_options(Default::default()));
+        assert!(first.cleanup_deadline.is_none());
+        assert!(!first.begin_frame());
+        assert!(first.arm_cleanup(now).is_none());
+        assert!(first.cleanup_armed);
+    }
+
+    #[test]
+    fn cleanup_frame_does_not_generate_another_cleanup() {
+        let mut runtime = WindowDebugVisualizationRuntime::default();
+        runtime.set_options(WindowDebugVisualization {
+            flash_surface_updates: true,
+            show_element_updates: true,
+            ..Default::default()
+        });
+        assert!(runtime.begin_frame());
+        runtime.element_update_painted_this_frame = true;
+        let now = Instant::now();
+        assert_eq!(runtime.arm_cleanup(now), Some(ELEMENT_UPDATE_HOLD));
+        runtime.cleanup_pending = true;
+        assert!(runtime.begin_frame());
+        assert!(!runtime.flash_this_frame);
+        assert!(!runtime.marks_elements());
+        assert!(runtime.arm_cleanup(now).is_none());
+    }
 
     #[test]
     fn box_model_inset_and_expand_are_inverse_for_positive_edges() {

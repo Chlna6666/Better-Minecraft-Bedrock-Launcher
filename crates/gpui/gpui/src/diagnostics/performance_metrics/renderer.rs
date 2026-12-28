@@ -15,6 +15,14 @@ pub fn record_renderer_backend(backend: RendererBackend) {
     }
 }
 
+/// Reads only the configured renderer backend, without collecting resource diagnostics.
+pub fn renderer_backend() -> RendererBackend {
+    shared_metrics()
+        .renderer_backend
+        .lock()
+        .map_or(RendererBackend::Auto, |backend| *backend)
+}
+
 /// Records the resolved GPU adapter diagnostics for the active renderer.
 pub fn record_gpu_adapter_diagnostics(name: &str, adapter_type: &str) {
     if let Ok(mut current_name) = shared_metrics().gpu_adapter_name.lock() {

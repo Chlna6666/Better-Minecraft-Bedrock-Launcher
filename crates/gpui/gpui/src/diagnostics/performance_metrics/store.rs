@@ -1,7 +1,7 @@
 use crate::RendererBackend;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock, atomic::AtomicU64};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::ImageRenderRecord;
 
@@ -272,7 +272,8 @@ impl WindowTimingSamples {
 pub(super) struct WindowMetrics {
     pub(super) path_mask: super::window::path_mask::Metrics,
     pub(super) last_present_at: Option<Instant>,
-    pub(super) present_fps_milli: u64,
+    pub(super) recent_presents: VecDeque<Instant>,
+    pub(super) native_present_source: bool,
     pub(super) dirty_to_present_total_micros: u64,
     pub(super) dirty_to_present_max_micros: u64,
     pub(super) dirty_to_present_count: u64,
@@ -326,12 +327,52 @@ pub(super) struct WindowMetrics {
     pub(super) request_redraw_count: u64,
     pub(super) draw_count: u64,
     pub(super) present_count: u64,
+    pub(super) accepted_present_count: u64,
     pub(super) skip_count: u64,
     pub(super) skipped_frame_count: u64,
     pub(super) gpu_surface_reconfigure_count: u64,
     pub(super) gpu_surface_error_count: u64,
     pub(super) layout_recompute_count: u64,
     pub(super) upload_bytes: u64,
+}
+
+impl WindowMetrics {
+    /// Count successful presentations in (now - 1 second, now], not the inverse of
+    /// the most recent inter-frame interval. Idle time is part of the sampling window.
+    pub(super) fn recent_present_count(&self, now: Instant) -> usize {
+        if !self.visible || self.minimized {
+            return 0;
+        }
+        self.recent_presents.len()
+            - self.recent_presents.partition_point(|at| {
+                now.saturating_duration_since(*at) >= Duration::from_secs(1)
+            })
+    }
+
+    pub(super) fn reset_present_timing(&mut self) {
+        self.last_present_at = None;
+        self.recent_presents.clear();
+    }
+
+    pub(super) fn record_successful_present(&mut self, now: Instant) {
+        self.present_count = self.present_count.saturating_add(1);
+        if !self.visible || self.minimized {
+            self.reset_present_timing();
+            return;
+        }
+        if let Some(previous) = self.last_present_at.replace(now) {
+            let delta = now.saturating_duration_since(previous);
+            if delta >= Duration::from_micros(250) && delta <= Duration::from_secs(1) {
+                self.present_interval_samples.record(delta);
+            }
+        }
+        while self.recent_presents.front().is_some_and(|at| {
+            now.saturating_duration_since(*at) >= Duration::from_secs(1)
+        }) {
+            self.recent_presents.pop_front();
+        }
+        self.recent_presents.push_back(now);
+    }
 }
 
 static SHARED_METRICS: OnceLock<Arc<SharedMetrics>> = OnceLock::new();
@@ -350,6 +391,36 @@ pub(super) fn shared_metrics() -> &'static Arc<SharedMetrics> {
 mod tests {
     use super::{WINDOW_TIMING_SAMPLE_CAPACITY, WindowTimingSamples};
     use std::time::Duration;
+
+    #[test]
+    fn window_present_rate_counts_only_recent_successful_submissions() {
+        use super::WindowMetrics;
+        use std::time::Instant;
+
+        let start = Instant::now();
+        let mut first = WindowMetrics { visible: true, ..Default::default() };
+        let mut second = WindowMetrics { visible: true, ..Default::default() };
+        for index in 0..100 {
+            first.record_successful_present(start + Duration::from_millis(index * 10));
+            if index % 5 == 0 {
+                second.record_successful_present(start + Duration::from_millis(index * 10));
+            }
+        }
+        let sample = start + Duration::from_millis(990);
+        assert_eq!(first.recent_present_count(sample), 100);
+        assert_eq!(second.recent_present_count(sample), 20);
+        assert_eq!(first.recent_present_count(start + Duration::from_millis(1490)), 50);
+        assert_eq!(second.recent_present_count(start + Duration::from_millis(1490)), 10);
+        assert_eq!(first.recent_present_count(start + Duration::from_millis(1990)), 0);
+        assert_eq!(second.recent_present_count(start + Duration::from_millis(1990)), 0);
+        first.record_successful_present(start + Duration::from_secs(3));
+        assert_eq!(first.recent_present_count(start + Duration::from_secs(3)), 1);
+        assert_eq!(first.recent_presents.len(), 1);
+        first.reset_present_timing();
+        assert_eq!(first.recent_present_count(start + Duration::from_secs(3)), 0);
+        second.minimized = true;
+        assert_eq!(second.recent_present_count(sample), 0);
+    }
 
     #[test]
     fn window_timing_samples_report_nearest_rank_percentiles() {

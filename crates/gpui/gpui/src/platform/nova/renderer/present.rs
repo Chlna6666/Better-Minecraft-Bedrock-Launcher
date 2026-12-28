@@ -2012,6 +2012,7 @@ impl NovaRenderer {
             blur_level_pixels,
         );
         crate::diagnostics::performance_metrics::record_present();
+        crate::diagnostics::performance_metrics::window::record_native_present(packet.window_id);
         if self.diagnostics.should_log_frame_details() {
             let offscreen_render_passes =
                 blur_group_pass_count.saturating_add(element_blur_pass_count);

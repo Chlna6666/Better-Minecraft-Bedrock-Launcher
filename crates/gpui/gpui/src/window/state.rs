@@ -459,6 +459,8 @@ impl PresentationState {
 pub struct Window {
     pub(crate) handle: AnyWindowHandle,
     pub(crate) invalidator: WindowInvalidator,
+    pub(super) debug_visualization_runtime:
+        super::debug_visualization::WindowDebugVisualizationRuntime,
     pub(crate) removed: bool,
     pub(crate) platform_window: Box<dyn PlatformWindow>,
     pub(crate) display_id: Option<DisplayId>,
@@ -668,6 +670,8 @@ pub struct Window {
     pub(super) observed_caption_height: Option<Pixels>,
     #[cfg(any(feature = "inspector", debug_assertions))]
     pub(super) inspector: Option<Entity<Inspector>>,
+    pub(super) _metrics_registration:
+        crate::diagnostics::performance_metrics::window::WindowMetricsRegistration,
 }
 
 impl Window {
@@ -722,6 +726,7 @@ impl Window {
             return;
         }
         self.removed = true;
+        record_visibility(self.handle.window_id().as_u64(), false);
         // The custom titlebar closes windows through Window::remove_window,
         // bypassing winit CloseRequested. Hide the native HWND immediately,
         // before GPU owner teardown or application quit observers run.

@@ -1278,6 +1278,7 @@ impl NovaRenderer {
                 self.swapchain_warmup_frames = self.swapchain_warmup_frames.saturating_sub(1);
                 self.submission_retry_pending = false;
                 crate::diagnostics::performance_metrics::record_present();
+                crate::diagnostics::performance_metrics::window::record_native_present(packet.window_id);
                 crate::diagnostics::performance_metrics::record_direct_present();
                 packet.consume_submitted_damage();
             } else {

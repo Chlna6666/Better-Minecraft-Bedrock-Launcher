@@ -111,7 +111,7 @@ pub fn record_native_vsync_wake(
     event_received_at: Instant,
 ) {
     if let Ok(mut window_metrics) = shared_metrics().window_metrics.lock() {
-        let metrics = window_metrics.entry(window_id).or_default();
+        let Some(metrics) = window_metrics.get_mut(&window_id) else { return; };
         metrics.native_vsync_wake_count = metrics.native_vsync_wake_count.saturating_add(1);
         if let Some(previous_wake_at) = metrics.last_native_vsync_wake_at.replace(event_received_at)
         {
@@ -142,7 +142,7 @@ pub fn record_wayland_presentation_feedback(
     sequence: Option<u64>,
 ) {
     if let Ok(mut window_metrics) = shared_metrics().window_metrics.lock() {
-        let metrics = window_metrics.entry(window_id).or_default();
+        let Some(metrics) = window_metrics.get_mut(&window_id) else { return; };
         if presented {
             metrics.wayland_presented_count = metrics.wayland_presented_count.saturating_add(1);
             metrics.wayland_clock_id = clock_id;
@@ -158,7 +158,7 @@ pub fn record_wayland_presentation_feedback(
 #[doc(hidden)]
 pub fn record_present_attempt(window_id: u64) {
     if let Ok(mut window_metrics) = shared_metrics().window_metrics.lock() {
-        let metrics = window_metrics.entry(window_id).or_default();
+        let Some(metrics) = window_metrics.get_mut(&window_id) else { return; };
         metrics.active_presentation_attempt_count =
             metrics.active_presentation_attempt_count.saturating_add(1);
     }
@@ -167,7 +167,7 @@ pub fn record_present_attempt(window_id: u64) {
 /// Records an active frame rejected by `check_present_readiness`, not every deferred draw cause.
 pub(crate) fn record_present_preflight_deferred(window_id: u64) {
     if let Ok(mut window_metrics) = shared_metrics().window_metrics.lock() {
-        let metrics = window_metrics.entry(window_id).or_default();
+        let Some(metrics) = window_metrics.get_mut(&window_id) else { return; };
         metrics.active_presentation_preflight_not_ready_count = metrics
             .active_presentation_preflight_not_ready_count
             .saturating_add(1);
@@ -177,7 +177,7 @@ pub(crate) fn record_present_preflight_deferred(window_id: u64) {
 #[doc(hidden)]
 pub fn record_active_presentation_retry(window_id: u64) {
     if let Ok(mut window_metrics) = shared_metrics().window_metrics.lock() {
-        let metrics = window_metrics.entry(window_id).or_default();
+        let Some(metrics) = window_metrics.get_mut(&window_id) else { return; };
         metrics.active_presentation_retry_count =
             metrics.active_presentation_retry_count.saturating_add(1);
     }
@@ -197,6 +197,7 @@ mod tests {
     #[test]
     fn records_native_vsync_periods_and_active_presentation_outcomes() {
         let window_id = NEXT_WINDOW_ID.fetch_sub(1, Ordering::Relaxed);
+        let _registration = super::super::WindowMetricsRegistration::new(window_id);
         let first_wake_at = Instant::now();
         record_native_vsync_wake(
             window_id,

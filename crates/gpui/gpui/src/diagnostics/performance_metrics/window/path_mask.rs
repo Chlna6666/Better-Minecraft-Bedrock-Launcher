@@ -65,11 +65,9 @@ impl Metrics {
 
 pub(crate) fn record_path_mask(window_id: u64, rendered: bool, elapsed: Duration) {
     if let Ok(mut windows) = shared_metrics().window_metrics.lock() {
-        windows
-            .entry(window_id)
-            .or_default()
-            .path_mask
-            .record(rendered, elapsed);
+        if let Some(metrics) = windows.get_mut(&window_id) {
+            metrics.path_mask.record(rendered, elapsed);
+        }
     }
 }
 

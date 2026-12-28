@@ -421,8 +421,66 @@ fn records_scene_and_refresh_metrics() {
 }
 
 #[test]
+fn window_metrics_follow_open_window_identity() {
+    let _lock = lock_performance_metrics();
+    let first = crate::WindowId::from(0x0000_0001_0000_7f01);
+    let second = crate::WindowId::from(0x0000_0001_0000_7f02);
+    let first_raw = first.as_u64();
+    let second_raw = second.as_u64();
+    let first_registration = window::WindowMetricsRegistration::new(first_raw);
+    let second_registration = window::WindowMetricsRegistration::new(second_raw);
+
+    let present = FrameDisposition {
+        drew_frame: false,
+        frame_duration: None,
+        presented_frame: true,
+        skipped_frame: false,
+    };
+    record_visibility(first_raw, true);
+    record_visibility(second_raw, true);
+    for _ in 0..4 {
+        record_frame_disposition(first_raw, present);
+        window::record_native_present(first_raw);
+        window::record_synchronous_present(first_raw);
+    }
+    record_frame_disposition(second_raw, present);
+    window::record_synchronous_present(second_raw);
+    assert_eq!(window::recent_present_fps(first), Some(4));
+    assert_eq!(window::recent_present_fps(second), Some(1));
+    let first_snapshot = window::snapshot_for_window(first).unwrap();
+    assert_eq!(first_snapshot.present_fps_milli, 4000);
+    assert_eq!(first_snapshot.present_count, 4);
+    assert_eq!(first_snapshot.accepted_present_count, 4);
+    // A queued UI frame is not an actual presentation and cannot influence FPS.
+    record_frame_disposition(first_raw, present);
+    assert_eq!(window::recent_present_fps(first), Some(4));
+    assert_eq!(window::snapshot_for_window(first).unwrap().accepted_present_count, 5);
+    assert_eq!(window::snapshot_for_window(second).unwrap().present_count, 1);
+
+    record_visibility(first_raw, false);
+    assert_eq!(window::recent_present_fps(first), Some(0));
+    record_visibility(first_raw, true);
+    assert_eq!(window::recent_present_fps(first), Some(0));
+    window::record_native_present(first_raw);
+    assert_eq!(window::recent_present_fps(first), Some(1));
+    drop(first_registration);
+    // A native notification/presentation completed after retirement cannot revive metrics.
+    record_redraw_request(first_raw);
+    record_visibility(first_raw, true);
+    record_frame_disposition(first_raw, present);
+    window::record_native_present(first_raw);
+    assert!(window::snapshot_for_window(first).is_none());
+    assert!(window::recent_present_fps(first).is_none());
+    assert!(!window::snapshot().iter().any(|m| m.window_id == first_raw));
+    assert_eq!(window::snapshot_for_window(second).unwrap().present_count, 1);
+    drop(second_registration);
+    assert!(window::snapshot_for_window(second).is_none());
+}
+
+#[test]
 fn records_window_scoped_metrics() {
     let _lock = lock_performance_metrics();
+    let _registration = window::WindowMetricsRegistration::new(10);
     record_redraw_request(10);
     record_frame_disposition(
         10,
@@ -443,6 +501,7 @@ fn records_window_scoped_metrics() {
         },
     );
     record_runtime_state(10, 972.0, 600.0, 1.25, true, false, true);
+    window::record_synchronous_present(10);
     window::record_gpu_surface_metrics(10, 4, 1);
     record_layout_recompute(10);
     window::record_upload_bytes(10, 2048);
@@ -529,6 +588,7 @@ fn records_per_present_animation_sample_continuity() {
     let _lock = lock_performance_metrics();
     use crate::{SceneAnimationId, SceneAnimationValue, TransitionProperty};
 
+    let _registration = window::WindowMetricsRegistration::new(12);
     let before = window::snapshot()
         .into_iter()
         .find(|window| window.window_id == 12)
@@ -597,6 +657,7 @@ fn retains_ordered_active_animation_samples_after_a_cursor() {
     let window_id = 91_743;
     let initial = window::animation_samples_since(window_id, 0);
     assert!(initial.is_none());
+    let _registration = window::WindowMetricsRegistration::new(window_id);
 
     let make_sample = |progress| {
         [SceneAnimationValue {
@@ -654,6 +715,7 @@ fn records_windows_vsync_stages_with_the_successful_animation_sample() {
     use crate::{SceneAnimationId, SceneAnimationValue, TransitionProperty};
 
     let window_id = 91_745;
+    let _registration = window::WindowMetricsRegistration::new(window_id);
     let frame_started_at = Instant::now() - Duration::from_millis(8);
     let sample = [SceneAnimationValue {
         animation_id: SceneAnimationId(1),
@@ -739,6 +801,7 @@ fn records_windows_vsync_stages_with_the_successful_animation_sample() {
 fn records_extension_only_presentation_stages_without_animation_samples() {
     let _lock = lock_performance_metrics();
     let window_id = 91_745;
+    let _registration = window::WindowMetricsRegistration::new(window_id);
     for extension_us in [250, 750] {
         super::window::record_extension_present(
             window_id,
@@ -784,6 +847,7 @@ fn reports_active_animation_sample_history_overflow() {
     use crate::{SceneAnimationId, SceneAnimationValue, TransitionProperty};
 
     let window_id = 91_744;
+    let _registration = window::WindowMetricsRegistration::new(window_id);
     let sample_capacity = super::store::WINDOW_ANIMATION_SAMPLE_HISTORY_CAPACITY;
     for index in 0..=sample_capacity {
         let value = [SceneAnimationValue {

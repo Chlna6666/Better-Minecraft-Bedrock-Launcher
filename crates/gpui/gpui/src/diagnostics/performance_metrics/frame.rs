@@ -143,8 +143,7 @@ pub(crate) fn reset_present_timing() {
     metrics.present_fps_milli.store(0, Ordering::Relaxed);
     if let Ok(mut windows) = metrics.window_metrics.lock() {
         for window in windows.values_mut() {
-            window.last_present_at = None;
-            window.present_fps_milli = 0;
+            window.reset_present_timing();
         }
     }
 }

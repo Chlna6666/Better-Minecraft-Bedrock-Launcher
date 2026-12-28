@@ -1099,6 +1099,11 @@ impl Window {
         );
         self.presentation_state.activate_pending();
         let result = self.platform_window.draw(self.presentation_packet());
+        if result == PlatformFrameResult::Submitted {
+            crate::diagnostics::performance_metrics::window::record_synchronous_present(
+                self.handle.window_id().as_u64(),
+            );
+        }
         if result.is_accepted() {
             self.needs_present.set(false);
             self.scene_animation_needs_commit.set(false);
@@ -1116,6 +1121,11 @@ impl Window {
         let result = self
             .platform_window
             .present_framebuffer_only(self.presentation_packet());
+        if result == PlatformFrameResult::Submitted {
+            crate::diagnostics::performance_metrics::window::record_synchronous_present(
+                self.handle.window_id().as_u64(),
+            );
+        }
         if result.is_accepted() {
             self.needs_present.set(false);
             self.scene_animation_needs_commit.set(false);

@@ -36,7 +36,7 @@ pub fn record_backend_ready_wake(
     event_received_at: Instant,
 ) {
     if let Ok(mut window_metrics) = shared_metrics().window_metrics.lock() {
-        let metrics = window_metrics.entry(window_id).or_default();
+        let Some(metrics) = window_metrics.get_mut(&window_id) else { return; };
         metrics.backend_ready_wake_count = metrics.backend_ready_wake_count.saturating_add(1);
         metrics
             .backend_ready_queue_delay_samples
@@ -55,6 +55,7 @@ mod tests {
     #[test]
     fn records_backend_ready_wakes_separately_from_dwm_wakes() {
         let window_id = NEXT_WINDOW_ID.fetch_sub(1, Ordering::Relaxed);
+        let _registration = super::super::WindowMetricsRegistration::new(window_id);
         let enqueued_at = Instant::now();
         record_backend_ready_wake(
             window_id,

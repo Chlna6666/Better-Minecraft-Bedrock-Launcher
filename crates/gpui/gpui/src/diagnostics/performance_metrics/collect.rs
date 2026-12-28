@@ -1,4 +1,3 @@
-use crate::RendererBackend;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -25,10 +24,7 @@ pub fn snapshot() -> PerformanceMetricsSnapshot {
             .atlas_retained_bytes
             .load(Ordering::Relaxed)
     };
-    let renderer_backend = shared_metrics()
-        .renderer_backend
-        .lock()
-        .map_or(RendererBackend::Auto, |backend| *backend);
+    let renderer_backend = super::renderer_backend();
     let gpu_adapter_name = shared_metrics()
         .gpu_adapter_name
         .lock()
