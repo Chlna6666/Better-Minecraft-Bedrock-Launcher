@@ -8,14 +8,24 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use sysinfo::{MemoryRefreshKind, ProcessRefreshKind, ProcessesToUpdate, System, get_current_pid};
 
+/// Logical geometry reported by GPUI for an inspected Div. Child content can exceed the bounds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InspectorGeometry {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub content_width: f32,
+    pub content_height: f32,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DebugInspectorSnapshot {
     pub enabled: bool,
     pub picking: bool,
     pub selected_label: SharedString,
     pub source_location: SharedString,
-    pub bounds_label: SharedString,
-    pub content_size_label: SharedString,
+    pub geometry: Option<InspectorGeometry>,
     pub background_hex: SharedString,
     pub border_hex: SharedString,
     pub opacity: Option<f32>,
@@ -778,7 +788,8 @@ impl DebugState {
         if self.inspector == inspector {
             return false;
         }
-        let should_record = !inspector.selected_label.is_empty()
+        let should_record = !inspector.picking
+            && !inspector.selected_label.is_empty()
             && self
                 .inspector_history
                 .front()
@@ -793,7 +804,50 @@ impl DebugState {
                 let _ = self.inspector_history.pop_back();
             }
         }
+        if !inspector.picking
+            && !inspector.selected_label.is_empty()
+            && let Some(entry) = self.inspector_history.front_mut()
+            && entry.selected_label == inspector.selected_label
+            && entry.source_location == inspector.source_location
+        {
+            *entry = inspector.clone();
+        }
         self.inspector = inspector;
         true
+    }
+}
+
+#[cfg(test)]
+mod inspector_history_tests {
+    use super::{DebugInspectorSnapshot, DebugState, InspectorGeometry};
+    fn sample(picking: bool, opacity: f32) -> DebugInspectorSnapshot {
+        DebugInspectorSnapshot {
+            enabled: true,
+            picking,
+            selected_label: "fixture-panel".into(),
+            source_location: "fixture.rs:9".into(),
+            geometry: Some(InspectorGeometry {
+                x: 0.,
+                y: 0.,
+                width: 320.,
+                height: 170.,
+                content_width: 282.,
+                content_height: 26.,
+            }),
+            opacity: Some(opacity),
+            ..Default::default()
+        }
+    }
+    #[test]
+    fn hover_does_not_pollute_history_and_live_edits_update_the_selected_snapshot() {
+        let mut state = DebugState::default();
+        assert!(state.sync_inspector(sample(true, 1.)));
+        assert!(state.inspector_history.is_empty());
+        assert!(state.sync_inspector(sample(false, 1.)));
+        assert_eq!(state.inspector_history.len(), 1);
+        assert!(state.sync_inspector(sample(false, 0.65)));
+        assert_eq!(state.inspector_history.len(), 1);
+        assert_eq!(state.inspector_history.front().unwrap().opacity, Some(0.65));
+        assert!(!state.sync_inspector(sample(false, 0.65)));
     }
 }

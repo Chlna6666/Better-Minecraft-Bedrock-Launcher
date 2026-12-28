@@ -1,7 +1,14 @@
+use super::layout::{line, section as panel_card};
+use super::readout::{
+    LogLevelTone, bytes_to_human, detect_log_tone, history_ratio, measured_frame_ms,
+    window_geometry,
+};
+use super::visual::VisualTools;
 use crate::i18n::Locale;
 use crate::plugins::runtime::{PluginMemoryReport, PluginMemorySnapshot};
-use crate::ui::components::button::Button;
+use crate::ui::components::button;
 use crate::ui::components::scroll::ScrollableElement as _;
+use crate::ui::components::tabs::{TabItem, Tabs, segmented_colors};
 use crate::ui::components::toast;
 use crate::ui::state::i18n::I18n;
 use crate::ui::state::theme::ThemeState;
@@ -48,14 +55,16 @@ enum ConsoleSource {
 }
 
 pub struct DebugView {
+    pub(super) visual: VisualTools,
+    pub(super) history_snapshot: Option<super::state::DebugInspectorSnapshot>,
     _realtime_refresh_task: Option<Task<()>>,
     _slow_refresh_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
     log_tail: SharedString,
-    log_tail_last_updated: Option<Instant>,
+    log_tail_last_updated: Option<std::time::SystemTime>,
     log_tail_error: Option<SharedString>,
     stall_log_tail: SharedString,
-    stall_log_last_updated: Option<Instant>,
+    stall_log_last_updated: Option<std::time::SystemTime>,
     stall_log_error: Option<SharedString>,
     runtime: DebugRuntimeSnapshot,
     tab: DebugTab,
@@ -70,8 +79,17 @@ impl DebugView {
         record_debug_window_metrics(window);
         window.set_inactive_dirty_frame_retry_interval(Some(DEBUG_REALTIME_REFRESH_INTERVAL));
         window.set_inactive_dirty_redraw_enabled(true);
+        let mut visual = VisualTools::default();
+        visual.target = devtools::find_window_by_id(cx.global::<DebugState>().main_window_id, cx);
+        cx.on_release(|this, cx| this.visual.release(cx)).detach();
         let subscriptions = vec![
+            cx.observe_global::<ThemeState>(|_, cx| cx.notify()),
             cx.observe_global::<I18n>(|_this, cx| cx.notify()),
+            cx.observe_global::<DebugState>(|this, cx| {
+                if matches!(this.tab, DebugTab::Overview | DebugTab::Elements) {
+                    cx.notify();
+                }
+            }),
             cx.observe_window_bounds(window, |_, window, _cx| {
                 record_debug_window_metrics(window);
             }),
@@ -100,7 +118,14 @@ impl DebugView {
                     // a self-sustaining foreground render loop while the observed main window is idle.
                     if main_changed {
                         let frame_time_ms = this.runtime.main_frame_time_ms;
-                        if frame_time_ms > 0.0 && frame_time_ms.is_finite() {
+                        let fresh_draw = current_main.as_ref().is_some_and(|current| {
+                            current.frame_duration_sample_count != 0
+                                && previous_main.as_ref().is_none_or(|previous| {
+                                    previous.window_id != current.window_id
+                                        || current.draw_count != previous.draw_count
+                                })
+                        });
+                        if fresh_draw {
                             this.runtime.frame_time_history_ms.push_back(frame_time_ms);
                             while this.runtime.frame_time_history_ms.len() > 180 {
                                 let _ = this.runtime.frame_time_history_ms.pop_front();
@@ -216,7 +241,6 @@ impl DebugView {
                         &mut this.log_tail_last_updated,
                         &mut this.log_tail_error,
                         latest_log,
-                        now,
                         "read latest.log failed",
                     );
                     let stall_log_changed = apply_log_tail_refresh(
@@ -224,12 +248,11 @@ impl DebugView {
                         &mut this.stall_log_last_updated,
                         &mut this.stall_log_error,
                         stall_log,
-                        now,
                         "read ui_foreground_stall.log failed",
                     );
 
-                    if latest_log_changed
-                        || stall_log_changed
+                    if (this.tab == DebugTab::Console && (latest_log_changed || stall_log_changed))
+                        || (this.tab == DebugTab::Performance && stall_log_changed)
                         || (runtime_changed && this.tab != DebugTab::Console)
                     {
                         cx.notify();
@@ -239,6 +262,8 @@ impl DebugView {
         });
 
         Self {
+            visual,
+            history_snapshot: None,
             _realtime_refresh_task: Some(realtime_refresh_task),
             _slow_refresh_task: Some(slow_refresh_task),
             _subscriptions: subscriptions,
@@ -371,7 +396,11 @@ fn bind_window_roles(runtime: &mut DebugRuntimeSnapshot, debug: &DebugState) {
 
             if is_main {
                 runtime.main_fps = fps;
-                runtime.main_frame_time_ms = if fps > 0.0 { 1000.0 / fps } else { 0.0 };
+                runtime.main_frame_time_ms = measured_frame_ms(
+                    window.frame_duration_sample_count,
+                    window.frame_duration_p50_micros,
+                )
+                .unwrap_or_default();
                 runtime.gpui_present_fps = fps;
                 if logical_width > 0.0 && logical_height > 0.0 {
                     runtime.main_window_width_px = logical_width;
@@ -403,38 +432,47 @@ fn window_size_summary(
     physical_height: f32,
     scale_factor: f32,
 ) -> SharedString {
-    SharedString::from(format!(
-        "{logical_width:.0} x {logical_height:.0} logical · {physical_width:.0} x {physical_height:.0} physical px · {scale_factor:.2}x"
+    SharedString::from(window_geometry(
+        logical_width,
+        logical_height,
+        physical_width,
+        physical_height,
+        scale_factor,
     ))
 }
 
 fn window_runtime_state_summary(
     runtime: &DebugRuntimeSnapshot,
     window_id: Option<u64>,
+    zh: bool,
 ) -> SharedString {
     let Some(window_id) = window_id else {
-        return SharedString::from("unavailable");
+        return SharedString::from("—");
     };
     let Some(window) = runtime
         .gpui_window_metrics
         .iter()
         .find(|window| window.window_id == window_id)
     else {
-        return SharedString::from("unavailable");
+        return SharedString::from("—");
     };
 
-    SharedString::from(format!(
-        "active={} · minimized={} · id={}",
-        window.active, window.minimized, window.window_id
-    ))
+    let status = match (window.minimized, window.active, zh) {
+        (true, _, true) => "已最小化",
+        (true, _, false) => "Minimized",
+        (_, true, true) => "前台",
+        (_, true, false) => "Active",
+        (_, false, true) => "后台",
+        (_, false, false) => "Inactive",
+    };
+    format!("{status} · ID {}", window.window_id).into()
 }
 
 fn apply_log_tail_refresh(
     text: &mut SharedString,
-    last_updated: &mut Option<Instant>,
+    last_updated: &mut Option<std::time::SystemTime>,
     error: &mut Option<SharedString>,
     result: std::io::Result<String>,
-    now: Instant,
     error_context: &'static str,
 ) -> bool {
     let mut changed = false;
@@ -442,7 +480,7 @@ fn apply_log_tail_refresh(
         Ok(tail) => {
             if text.as_ref() != tail {
                 *text = SharedString::from(tail);
-                *last_updated = Some(now);
+                *last_updated = Some(std::time::SystemTime::now());
                 changed = true;
             }
             if error.is_some() {
@@ -501,7 +539,8 @@ fn open_path_in_background(
                 let _ = toast::async_app::push(cx, toast::ToastKind::Success, success_message);
             }
             Err(error) => {
-                let _ = toast::async_app::push(cx, toast::ToastKind::Error, SharedString::from(error));
+                let _ =
+                    toast::async_app::push(cx, toast::ToastKind::Error, SharedString::from(error));
             }
         }
         Ok::<(), anyhow::Error>(())
@@ -512,9 +551,7 @@ fn open_path_in_background(
 fn run_aggressive_memory_cleanup(cx: &mut Context<DebugView>) {
     cx.spawn(async move |_this, cx| {
         let cleanup =
-            cx.background_spawn(
-                async move { crate::utils::memory::force_aggressive_cleanup() },
-            );
+            cx.background_spawn(async move { crate::utils::memory::force_aggressive_cleanup() });
         let stats = cleanup.await;
         let message = SharedString::from(format!(
             "强清理完成：Working Set {} / Private {}",
@@ -525,21 +562,6 @@ fn run_aggressive_memory_cleanup(cx: &mut Context<DebugView>) {
         Ok::<(), anyhow::Error>(())
     })
     .detach();
-}
-
-fn bytes_to_human(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
-    let mut unit = 0usize;
-    let mut value = bytes as f64;
-    while value >= 1024.0 && unit + 1 < UNITS.len() {
-        value /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{bytes} {}", UNITS[unit])
-    } else {
-        format!("{value:.2} {}", UNITS[unit])
-    }
 }
 
 fn window_metrics_summary(runtime: &DebugRuntimeSnapshot) -> String {
@@ -679,76 +701,24 @@ fn memory_attribution_summary(runtime: &DebugRuntimeSnapshot) -> String {
         .join("\n")
 }
 
-fn panel_card(
-    card: Hsla,
-    border: Hsla,
-    title: impl Into<SharedString>,
-    body: impl IntoElement,
-) -> Div {
-    let title = title.into();
-    div()
-        .rounded(px(crate::ui::theme::tokens::radius::SM))
-        .bg(card)
-        .border_1()
-        .border_color(border)
-        .p(px(10.))
-        .flex()
-        .flex_col()
-        .gap(px(6.))
-        .child(
-            div()
-                .text_size(px(11.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(title),
-        )
-        .child(body)
-}
-
-fn line(label: impl Into<SharedString>, value: impl Into<SharedString>, muted: Hsla) -> Div {
-    let label = label.into();
-    let value = value.into();
-    div()
-        .flex()
-        .justify_between()
-        .items_start()
-        .gap(px(8.))
-        .child(
-            div()
-                .min_w(px(92.))
-                .text_size(px(10.))
-                .text_color(muted)
-                .child(label),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .text_size(px(10.))
-                .line_height(px(14.))
-                .whitespace_normal()
-                .child(value),
-        )
-}
-
 fn metrics_list(
     entries: impl IntoIterator<Item = (SharedString, SharedString)>,
-    muted: Hsla,
+    c: &ThemeColors,
 ) -> Div {
-    div().flex().flex_col().gap(px(4.)).children(
+    v_stack().w_full().children(
         entries
             .into_iter()
-            .map(|(label, value)| line(label, value, muted).into_any_element()),
+            .enumerate()
+            .map(|(i, (label, value))| super::layout::metric_row(i != 0, label, value, c)),
     )
 }
 
 fn metrics_panel(
-    card: Hsla,
-    border: Hsla,
+    c: &ThemeColors,
     title: impl Into<SharedString>,
     entries: Vec<(SharedString, SharedString)>,
-    muted: Hsla,
 ) -> Div {
-    panel_card(card, border, title, metrics_list(entries, muted))
+    panel_card(c, title, metrics_list(entries, c))
 }
 
 fn optional_text(value: &SharedString, fallback: &'static str) -> SharedString {
@@ -759,65 +729,54 @@ fn optional_text(value: &SharedString, fallback: &'static str) -> SharedString {
     }
 }
 
-fn sparkline(history: &std::collections::VecDeque<f32>, accent: Hsla) -> Div {
-    let max_value = history.iter().copied().fold(1.0_f32, f32::max).max(1.0);
+fn sparkline(
+    history: &std::collections::VecDeque<f32>,
+    accent: Hsla,
+    c: &ThemeColors,
+    empty: &'static str,
+) -> Div {
+    if history.is_empty() {
+        return div()
+            .w_full()
+            .min_h(px(38.))
+            .text_size(px(12.))
+            .text_color(c.text_secondary)
+            .child(empty);
+    }
+    let max = history
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .fold(1.0_f32, f32::max);
     div()
-        .h(px(64.))
+        .w_full()
+        .min_w(px(0.))
         .flex()
         .items_end()
+        .h(px(56.))
         .gap(px(1.))
+        .overflow_hidden()
         .children(history.iter().map(|value| {
-            let ratio = (*value / max_value).clamp(0.06, 1.0);
             div()
-                .w(px(3.))
-                .h(px(56.0 * ratio))
-                .rounded(px(crate::ui::theme::tokens::radius::FULL))
-                .bg(Hsla { a: 0.88, ..accent })
-                .into_any_element()
+                .flex_1()
+                .min_w(px(0.))
+                .max_w(px(5.))
+                .h(px(48. * history_ratio(*value, max)))
+                .rounded(px(2.))
+                .bg(accent)
         }))
 }
 
-fn inspector_value(value: &SharedString, empty: &'static str) -> SharedString {
-    if value.is_empty() {
-        SharedString::from(empty)
-    } else {
-        value.clone()
-    }
-}
-
-fn selected_element_summary(debug: &DebugState, empty: &'static str) -> String {
-    let selected_label = inspector_value(&debug.inspector.selected_label, empty);
-    let source_location = inspector_value(&debug.inspector.source_location, empty);
-    let bounds_label = inspector_value(&debug.inspector.bounds_label, empty);
-    let content_size_label = inspector_value(&debug.inspector.content_size_label, empty);
-    let background_hex = inspector_value(&debug.inspector.background_hex, empty);
-    let border_hex = inspector_value(&debug.inspector.border_hex, empty);
-    let opacity = debug
-        .inspector
-        .opacity
-        .map(|value| format!("{value:.2}"))
-        .unwrap_or_else(|| "1.00".to_string());
-    format!(
-        "selected={selected_label}\nsource={source_location}\nbounds={bounds_label}\ncontent={content_size_label}\nbackground={background_hex}\nborder={border_hex}\nopacity={opacity}"
-    )
-}
-
-fn render_window_metrics_panel(
-    card: Hsla,
-    border: Hsla,
-    muted: Hsla,
-    runtime: &DebugRuntimeSnapshot,
-) -> Div {
+fn render_window_metrics_panel(c: &ThemeColors, runtime: &DebugRuntimeSnapshot) -> Div {
     panel_card(
-        card,
-        border,
+        c,
         "Per-window Metrics",
         div().flex().flex_col().gap(px(8.)).child(
             div()
                 .text_size(px(11.))
                 .line_height(px(17.))
                 .whitespace_normal()
-                .text_color(muted)
+                .text_color(c.text_secondary)
                 .child(SharedString::from(window_metrics_summary(runtime))),
         ),
     )
@@ -826,21 +785,15 @@ fn render_window_metrics_panel(
 #[derive(Clone, Copy)]
 struct DebugCopy {
     devtools: &'static str,
-    subtitle: &'static str,
+
     overview: &'static str,
     elements: &'static str,
     performance: &'static str,
     logs: &'static str,
-    navigator: &'static str,
-    explorer: &'static str,
-    selected_node: &'static str,
-    recent_nodes: &'static str,
-    recent_nodes_hint: &'static str,
-    no_history: &'static str,
+
     actions: &'static str,
     paths: &'static str,
-    styles: &'static str,
-    metrics: &'static str,
+
     log_source: &'static str,
     latest_log: &'static str,
     stall_log: &'static str,
@@ -863,33 +816,14 @@ struct DebugCopy {
     executable: &'static str,
     exe_size: &'static str,
     updates: &'static str,
-    element_viewer: &'static str,
-    no_selection: &'static str,
-    pick_hint: &'static str,
-    layout: &'static str,
-    appearance: &'static str,
-    bounds: &'static str,
-    content: &'static str,
-    background: &'static str,
-    border: &'static str,
-    opacity: &'static str,
-    tools: &'static str,
-    toggle_inspector: &'static str,
-    pick_element: &'static str,
-    opacity_down: &'static str,
-    opacity_up: &'static str,
-    copy_selection: &'static str,
-    copy_source: &'static str,
-    reset_styles: &'static str,
+
     open_logs: &'static str,
     refresh_windows: &'static str,
     clear_history: &'static str,
     copy_path: &'static str,
     open_current_log: &'static str,
     copy_console: &'static str,
-    live_style: &'static str,
-    clear_background: &'static str,
-    inspector_state: &'static str,
+
     selection: &'static str,
     selection_locked: &'static str,
     selection_empty: &'static str,
@@ -904,12 +838,12 @@ struct DebugCopy {
     console_empty: &'static str,
     stall_monitor: &'static str,
     no_stall_events: &'static str,
-    source_unavailable: &'static str,
+
     copied: &'static str,
     opened: &'static str,
     refreshed: &'static str,
     history_cleared: &'static str,
-    styles_reset: &'static str,
+
     unknown: &'static str,
     none: &'static str,
 }
@@ -919,21 +853,15 @@ impl DebugCopy {
         match locale {
             Locale::ZhCn | Locale::ZhTw => Self {
                 devtools: "开发工具",
-                subtitle: "元素查看、实时样式、性能分析与日志控制台",
+
                 overview: "概览",
                 elements: "元素",
                 performance: "性能",
                 logs: "控制台",
-                navigator: "导航",
-                explorer: "元素树",
-                selected_node: "当前节点",
-                recent_nodes: "最近选中",
-                recent_nodes_hint: "点击历史项可重新同步当前检查目标。",
-                no_history: "暂无历史记录",
+
                 actions: "操作",
                 paths: "路径",
-                styles: "样式",
-                metrics: "盒模型",
+
                 log_source: "日志源",
                 latest_log: "latest.log",
                 stall_log: "ui_foreground_stall.log",
@@ -956,73 +884,48 @@ impl DebugCopy {
                 executable: "程序路径",
                 exe_size: "程序大小",
                 updates: "更新状态",
-                element_viewer: "元素查看器",
-                no_selection: "未选中元素",
-                pick_hint: "点击“拾取元素”后，到主窗口选择一个组件。",
-                layout: "布局",
-                appearance: "外观",
-                bounds: "边界",
-                content: "内容区",
-                background: "背景",
-                border: "边框",
-                opacity: "透明度",
-                tools: "工具",
-                toggle_inspector: "切换检查器",
-                pick_element: "拾取元素",
-                opacity_down: "降低透明度",
-                opacity_up: "提高透明度",
-                copy_selection: "复制选中信息",
-                copy_source: "复制源码位置",
-                reset_styles: "重置样式",
+
                 open_logs: "打开日志目录",
                 refresh_windows: "刷新窗口",
                 clear_history: "清空历史",
                 copy_path: "复制路径",
                 open_current_log: "打开当前日志",
                 copy_console: "复制日志内容",
-                live_style: "实时样式",
-                clear_background: "清空背景",
-                inspector_state: "检查器状态",
+
                 selection: "选中状态",
                 selection_locked: "已锁定",
                 selection_empty: "空",
                 frame_time: "帧时间",
                 render_time: "渲染时间",
-                frame_ms: "帧耗时",
+                frame_ms: "实测帧耗时 P50 (ms)",
                 render_ms: "渲染耗时",
-                render_avg_ms: "平均渲染耗时",
+                render_avg_ms: "平滑渲染耗时 (EMA, ms)",
                 console: "日志控制台",
-                console_updated: "最近更新于 {ms}ms 前",
+                console_updated: "内容更新于 {time}",
                 console_not_updated: "尚未更新",
                 console_empty: "当前没有可显示的日志输出。",
                 stall_monitor: "卡顿监控",
                 no_stall_events: "当前没有记录到 UI 前台卡顿事件。",
-                source_unavailable: "无法获取源码位置",
+
                 copied: "已复制",
                 opened: "已打开",
                 refreshed: "已刷新窗口",
                 history_cleared: "已清空历史记录",
-                styles_reset: "已重置选中元素样式",
+
                 unknown: "未知",
                 none: "无",
             },
             _ => Self {
                 devtools: "DevTools",
-                subtitle: "Element viewer, live styles, performance and console",
+
                 overview: "Overview",
                 elements: "Elements",
                 performance: "Performance",
                 logs: "Console",
-                navigator: "Navigation",
-                explorer: "Explorer",
-                selected_node: "Selected Node",
-                recent_nodes: "Recent Picks",
-                recent_nodes_hint: "Click a history item to sync the inspector target again.",
-                no_history: "No recent inspected elements",
+
                 actions: "Actions",
                 paths: "Paths",
-                styles: "Styles",
-                metrics: "Box Model",
+
                 log_source: "Log Source",
                 latest_log: "latest.log",
                 stall_log: "ui_foreground_stall.log",
@@ -1045,53 +948,34 @@ impl DebugCopy {
                 executable: "Executable",
                 exe_size: "Executable Size",
                 updates: "Updates",
-                element_viewer: "Element Viewer",
-                no_selection: "No element selected",
-                pick_hint: "Click `Pick Element` and choose a widget in the main window.",
-                layout: "Layout",
-                appearance: "Appearance",
-                bounds: "Bounds",
-                content: "Content",
-                background: "Background",
-                border: "Border",
-                opacity: "Opacity",
-                tools: "Tools",
-                toggle_inspector: "Toggle Inspector",
-                pick_element: "Pick Element",
-                opacity_down: "Opacity -",
-                opacity_up: "Opacity +",
-                copy_selection: "Copy Selection",
-                copy_source: "Copy Source",
-                reset_styles: "Reset Styles",
+
                 open_logs: "Open Logs",
                 refresh_windows: "Refresh Windows",
                 clear_history: "Clear History",
                 copy_path: "Copy Path",
                 open_current_log: "Open Current Log",
                 copy_console: "Copy Console",
-                live_style: "Live Style",
-                clear_background: "Clear Background",
-                inspector_state: "Inspector State",
+
                 selection: "Selection",
                 selection_locked: "Locked",
                 selection_empty: "Empty",
                 frame_time: "Frame Time",
                 render_time: "Render Time",
-                frame_ms: "Frame ms",
+                frame_ms: "Measured frame P50 (ms)",
                 render_ms: "Render ms",
-                render_avg_ms: "Avg render ms",
+                render_avg_ms: "Smoothed render (EMA, ms)",
                 console: "Console",
-                console_updated: "Updated {ms}ms ago",
+                console_updated: "Content updated at {time}",
                 console_not_updated: "Not updated",
                 console_empty: "No log output available.",
                 stall_monitor: "Stall Monitor",
                 no_stall_events: "No UI foreground stall has been recorded.",
-                source_unavailable: "Source unavailable",
+
                 copied: "Copied",
                 opened: "Opened",
                 refreshed: "Windows refreshed",
                 history_cleared: "History cleared",
-                styles_reset: "Selected element styles reset",
+
                 unknown: "Unknown",
                 none: "None",
             },
@@ -1099,54 +983,14 @@ impl DebugCopy {
     }
 }
 
-#[derive(Clone, Copy)]
-enum LogLevelTone {
-    Error,
-    Warn,
-    Info,
-    Debug,
-    Trace,
-    Plain,
-}
-
-fn detect_log_tone(line: &str) -> LogLevelTone {
-    let upper = line.to_ascii_uppercase();
-    if upper.contains(" ERROR ") || upper.starts_with("ERROR") {
-        LogLevelTone::Error
-    } else if upper.contains(" WARN ") || upper.starts_with("WARN") {
-        LogLevelTone::Warn
-    } else if upper.contains(" INFO ") || upper.starts_with("INFO") {
-        LogLevelTone::Info
-    } else if upper.contains(" DEBUG ") || upper.starts_with("DEBUG") {
-        LogLevelTone::Debug
-    } else if upper.contains(" TRACE ") || upper.starts_with("TRACE") {
-        LogLevelTone::Trace
-    } else {
-        LogLevelTone::Plain
-    }
-}
-
-fn log_tone_colors(tone: LogLevelTone, colors: &ThemeColors) -> (Hsla, Hsla, Hsla) {
-    let tinted = |foreground: Hsla| {
-        (
-            Hsla {
-                a: 0.10,
-                ..foreground
-            },
-            Hsla {
-                a: 0.26,
-                ..foreground
-            },
-            foreground,
-        )
-    };
+fn log_tone_color(tone: LogLevelTone, colors: &ThemeColors) -> Hsla {
     match tone {
-        LogLevelTone::Error => tinted(colors.danger),
-        LogLevelTone::Warn => tinted(colors.stat_orange_text),
-        LogLevelTone::Info => tinted(colors.stat_blue_text),
-        LogLevelTone::Debug => tinted(colors.stat_green_text),
-        LogLevelTone::Trace => tinted(colors.text_muted),
-        LogLevelTone::Plain => (colors.surface, colors.border, colors.text_secondary),
+        LogLevelTone::Error => colors.danger,
+        LogLevelTone::Warn => colors.stat_orange_text,
+        LogLevelTone::Info => colors.stat_blue_text,
+        LogLevelTone::Debug => colors.stat_green_text,
+        LogLevelTone::Trace => colors.text_muted,
+        LogLevelTone::Plain => colors.text_secondary,
     }
 }
 
@@ -1200,64 +1044,56 @@ fn render_log_console(
         .overflow_hidden()
         .overflow_y_scrollbar()
         .min_w(px(0.))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .children(if lines.is_empty() {
-                    vec![
-                        div()
-                            .text_size(px(11.))
-                            .text_color(muted)
-                            .child(copy.console_empty)
-                            .into_any_element(),
-                    ]
-                } else {
-                    lines
-                        .into_iter()
-                        .map(|line| {
-                            let tone = detect_log_tone(line);
-                            let (row_bg, row_border, badge) = log_tone_colors(tone, colors);
+        .child(div().flex().flex_col().children(if lines.is_empty() {
+            vec![
+                div()
+                    .text_size(px(11.))
+                    .text_color(muted)
+                    .child(copy.console_empty)
+                    .into_any_element(),
+            ]
+        } else {
+            lines
+                .into_iter()
+                .enumerate()
+                .map(|(i, line)| {
+                    let tone = detect_log_tone(line);
+                    let badge = log_tone_color(tone, colors);
+                    div()
+                        .w_full()
+                        .when(i != 0, |row| row.border_t_1().border_color(colors.border))
+                        .px(px(8.))
+                        .py(px(6.))
+                        .flex()
+                        .gap(px(8.))
+                        .items_start()
+                        .overflow_hidden()
+                        .child(
                             div()
-                                .w_full()
-                                .rounded(px(crate::ui::theme::tokens::radius::XS))
-                                .bg(row_bg)
-                                .border_1()
-                                .border_color(row_border)
-                                .px(px(8.))
-                                .py(px(6.))
-                                .flex()
-                                .gap(px(8.))
-                                .items_start()
-                                .overflow_hidden()
-                                .child(
-                                    div()
-                                        .min_w(px(52.))
-                                        .px(px(6.))
-                                        .py(px(2.))
-                                        .rounded(px(crate::ui::theme::tokens::radius::FULL))
-                                        .bg(Hsla { a: 0.18, ..badge })
-                                        .text_size(px(10.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(badge)
-                                        .child(log_badge_label(tone)),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .text_size(px(11.))
-                                        .line_height(px(16.))
-                                        .text_color(text)
-                                        .whitespace_nowrap()
-                                        .overflow_x_scrollbar()
-                                        .child(line.to_string()),
-                                )
-                                .into_any_element()
-                        })
-                        .collect()
-                }),
-        )
+                                .min_w(px(52.))
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(crate::ui::theme::tokens::radius::FULL))
+                                .bg(Hsla { a: 0.18, ..badge })
+                                .text_size(px(10.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(badge)
+                                .child(log_badge_label(tone)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_size(px(11.))
+                                .line_height(px(16.))
+                                .text_color(text)
+                                .whitespace_nowrap()
+                                .overflow_x_scrollbar()
+                                .child(line.to_string()),
+                        )
+                        .into_any_element()
+                })
+                .collect()
+        }))
         .into_any_element()
 }
 
@@ -1271,18 +1107,10 @@ impl Render for DebugView {
         let update = cx.global::<UpdateState>();
         let debug_window_width = window.bounds().size.width / px(1.);
         let debug_window_height = window.bounds().size.height / px(1.);
-        let runtime = self.runtime.clone();
-        let narrow_layout = debug_window_width < 1180.0;
-        let compact_layout = debug_window_width < 1440.0;
-        let stacked_layout = debug_window_width < 900.0;
+        let runtime = &self.runtime;
+        let narrow_layout = debug_window_width < 900.0;
+        let compact_layout = debug_window_width < 900.0;
         let short_layout = debug_window_height < 760.0;
-        let history_height = if stacked_layout {
-            px(220.)
-        } else if short_layout {
-            px(300.)
-        } else {
-            px(420.)
-        };
         let console_height = if short_layout {
             px(280.)
         } else if narrow_layout {
@@ -1293,17 +1121,44 @@ impl Render for DebugView {
 
         let theme_state = cx.global::<ThemeState>();
         let colors = crate::ui::theme::ThemeColors::new(theme_k, theme_state.accent);
-        let bg = colors.bg;
-        let card = colors.surface;
+
         let border = colors.border;
         let text = colors.text_primary;
         let muted = colors.text_muted;
         let accent = colors.accent;
 
-        let update_modal = format!(
-            "show_modal={} modal_visible={} downloading={}",
-            update.show_modal, update.modal_visible, update.downloading
-        );
+        let zh = matches!(locale, Locale::ZhCn | Locale::ZhTw);
+        let flag = |value| match (zh, value) {
+            (true, true) => "是",
+            (true, false) => "否",
+            (false, true) => "Yes",
+            (false, false) => "No",
+        };
+        let update_modal = match (
+            update.downloading,
+            update.modal_visible,
+            update.show_modal,
+            zh,
+        ) {
+            (true, _, _, true) => "正在下载",
+            (true, _, _, false) => "Downloading",
+            (_, true, _, true) => "更新窗口已显示",
+            (_, true, _, false) => "Update window visible",
+            (_, _, true, true) => "等待显示更新窗口",
+            (_, _, true, false) => "Update window requested",
+            (_, _, _, true) => "空闲",
+            (_, _, _, false) => "Idle",
+        };
+        let present_rate = |id: Option<u64>| -> SharedString {
+            runtime
+                .gpui_window_metrics
+                .iter()
+                .find(|w| Some(w.window_id) == id && w.present_count >= 2)
+                .map_or_else(
+                    || "—".into(),
+                    |w| format!("{:.1}", w.present_fps_milli as f32 / 1000.).into(),
+                )
+        };
         let displayed_debug_window_width = if runtime.debug_window_width_px > 0.0 {
             runtime.debug_window_width_px
         } else {
@@ -1315,66 +1170,11 @@ impl Render for DebugView {
             debug_window_height
         };
 
-        let sidebar_button = |label: &'static str, active: bool| {
-            div()
-                .when(!narrow_layout, |this| this.w_full())
-                .when(narrow_layout, |this| this.min_w(px(120.)))
-                .px(px(10.))
-                .py(px(8.))
-                .rounded(px(crate::ui::theme::tokens::radius::SM))
-                .bg(if active {
-                    Hsla { a: 0.18, ..accent }
-                } else {
-                    Hsla { a: 0.0, ..accent }
-                })
-                .border_1()
-                .border_color(if active {
-                    Hsla { a: 0.34, ..accent }
-                } else {
-                    Hsla { a: 0.10, ..border }
-                })
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(text)
-                        .child(label),
-                )
-        };
-
-        let filter_button = |label: &'static str, active: bool| {
-            div()
-                .px(px(8.))
-                .py(px(5.))
-                .rounded(px(crate::ui::theme::tokens::radius::FULL))
-                .bg(if active {
-                    Hsla { a: 0.18, ..accent }
-                } else {
-                    Hsla { a: 0.0, ..accent }
-                })
-                .border_1()
-                .border_color(if active {
-                    Hsla { a: 0.34, ..accent }
-                } else {
-                    Hsla { a: 0.12, ..border }
-                })
-                .child(div().text_size(px(11.)).text_color(text).child(label))
-        };
-
-        let action_button = |id: &'static str, label: &'static str| {
-            Button::new(id)
-                .label(label)
-                .bg(colors.surface)
-                .border_color(border)
-                .text_color(text)
-        };
+        let action_button =
+            |id: &'static str, label: &'static str| button::secondary_button(&colors, id, label);
 
         let path_block = |label: &'static str, value: SharedString| {
-            div()
-                .rounded(px(crate::ui::theme::tokens::radius::SM))
-                .bg(colors.surface)
-                .border_1()
-                .border_color(border)
+            crate::ui::components::page_shell::inner_well(&colors)
                 .p(px(10.))
                 .flex()
                 .flex_col()
@@ -1390,828 +1190,265 @@ impl Render for DebugView {
                 )
         };
 
-        let navigation = div()
-            .w(if narrow_layout {
-                relative(1.)
-            } else {
-                px(180.).into()
+        let items = [
+            ("overview", copy.overview, DebugTab::Overview),
+            ("elements", copy.elements, DebugTab::Elements),
+            ("performance", copy.performance, DebugTab::Performance),
+            ("console", copy.logs, DebugTab::Console),
+        ]
+        .into_iter()
+        .map(|(id, label, tab)| {
+            let handle = cx.weak_entity();
+            TabItem::new(id, label, self.tab == tab, move |_, cx| {
+                let _ = handle.update(cx, |this, cx| {
+                    if this.tab != tab {
+                        this.tab = tab;
+                        cx.notify();
+                    }
+                });
             })
-            .min_w(px(0.))
-            .rounded(px(crate::ui::theme::tokens::radius::SM))
-            .bg(colors.surface)
-            .border_1()
-            .border_color(border)
-            .p(px(10.))
-            .flex()
-            .when(narrow_layout, |this| this.flex_wrap().items_center())
-            .when(!narrow_layout, |this| this.flex_col())
-            .gap(px(8.))
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(muted)
-                    .child(copy.navigator),
-            )
-            .child(
-                sidebar_button(copy.elements, self.tab == DebugTab::Elements)
-                    .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.tab = DebugTab::Elements;
-                            tracing::debug!("debug_window_click: tab=elements");
-                            cx.notify();
-                        }),
-                    ),
-            )
-            .child(
-                sidebar_button(copy.logs, self.tab == DebugTab::Console)
-                    .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.tab = DebugTab::Console;
-                            tracing::debug!("debug_window_click: tab=console");
-                            cx.notify();
-                        }),
-                    ),
-            )
-            .child(
-                sidebar_button(copy.performance, self.tab == DebugTab::Performance)
-                    .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.tab = DebugTab::Performance;
-                            tracing::debug!("debug_window_click: tab=performance");
-                            cx.notify();
-                        }),
-                    ),
-            )
-            .child(
-                sidebar_button(copy.overview, self.tab == DebugTab::Overview)
-                    .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.tab = DebugTab::Overview;
-                            tracing::debug!("debug_window_click: tab=overview");
-                            cx.notify();
-                        }),
-                    ),
-            );
+        })
+        .collect();
+        let navigation = Tabs::new("debug-sections", &segmented_colors(&colors), items)
+            .reference_segment()
+            .embedded()
+            .height(px(36.));
 
         let logs_dir = file_ops::logs_dir();
         let latest_log_path = logs_dir.join("latest.log");
         let stall_log_path = logs_dir.join("ui_foreground_stall.log");
         let overview = (self.tab == DebugTab::Overview).then(|| {
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(12.))
-                .child(
-                    div()
-                        .flex()
-                        .when(compact_layout, |this| this.flex_col())
-                        .gap(px(12.))
-                        .children([
-                            panel_card(
-                                card,
-                                border,
-                                copy.runtime,
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(6.))
-                                    .child(line(
-                                        copy.enabled,
-                                        SharedString::from(format!("{}", debug.enabled)),
-                                        muted,
-                                    ))
-                                    .child(line(
-                                        copy.window,
-                                        window_size_summary(
-                                            runtime.main_window_width_px,
-                                            runtime.main_window_height_px,
-                                            runtime.main_window_physical_width_px,
-                                            runtime.main_window_physical_height_px,
-                                            runtime.main_window_scale_factor,
-                                        ),
-                                        muted,
-                                    ))
-                                    .child(line(
-                                        copy.debug_window,
-                                        window_size_summary(
-                                            displayed_debug_window_width,
-                                            displayed_debug_window_height,
-                                            if runtime.debug_window_physical_width_px > 0.0 {
-                                                runtime.debug_window_physical_width_px
-                                            } else {
-                                                displayed_debug_window_width * window.scale_factor()
-                                            },
-                                            if runtime.debug_window_physical_height_px > 0.0 {
-                                                runtime.debug_window_physical_height_px
-                                            } else {
-                                                displayed_debug_window_height
-                                                    * window.scale_factor()
-                                            },
-                                            if runtime.debug_window_scale_factor > 0.0 {
-                                                runtime.debug_window_scale_factor
-                                            } else {
-                                                window.scale_factor()
-                                            },
-                                        ),
-                                        muted,
-                                    ))
-                                    .child(line(
-                                        copy.fps,
-                                        SharedString::from(format!("{:.1}", runtime.main_fps)),
-                                        muted,
-                                    ))
-                                    .child(line(
-                                        copy.app_version,
-                                        SharedString::from(crate::utils::app_info::version()),
-                                        muted,
-                                    ))
-                                    .child(line(
-                                        copy.exe_size,
-                                        SharedString::from(bytes_to_human(debug.exe_size_bytes)),
-                                        muted,
-                                    ))
-                                    .child(line(
-                                        copy.updates,
-                                        SharedString::from(update_modal.clone()),
-                                        muted,
-                                    )),
-                            )
-                            .flex_1()
-                            .into_any_element(),
-                            panel_card(
-                                card,
-                                border,
-                                copy.inspector,
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(6.))
-                                    .child(line(
-                                        copy.enabled,
-                                        SharedString::from(format!("{}", debug.inspector.enabled)),
-                                        muted,
-                                    ))
-                                    .child(line(
-                                        copy.picking,
-                                        SharedString::from(format!("{}", debug.inspector.picking)),
-                                        muted,
-                                    ))
-                                    .child(line(
-                                        copy.selection,
-                                        if debug.inspector.selected_label.is_empty() {
-                                            SharedString::from(copy.selection_empty)
-                                        } else {
-                                            SharedString::from(copy.selection_locked)
-                                        },
-                                        muted,
-                                    ))
-                                    .child(line(
-                                        copy.source,
-                                        if debug.inspector.source_location.is_empty() {
-                                            SharedString::from(copy.none)
-                                        } else {
-                                            debug.inspector.source_location.clone()
-                                        },
-                                        muted,
-                                    )),
-                            )
-                            .flex_1()
-                            .into_any_element(),
-                        ]),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .when(compact_layout, |this| this.flex_col())
-                        .gap(px(12.))
-                        .children([
-                            panel_card(
-                                card,
-                                border,
-                                copy.paths,
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(8.))
-                                    .child(path_block(copy.executable, debug.exe_path.clone()))
-                                    .child(path_block(
-                                        copy.latest_log,
-                                        SharedString::from(
-                                            latest_log_path.to_string_lossy().to_string(),
-                                        ),
-                                    ))
-                                    .child(path_block(
-                                        copy.stall_log,
-                                        SharedString::from(
-                                            stall_log_path.to_string_lossy().to_string(),
-                                        ),
-                                    )),
-                            )
-                            .flex_1()
-                            .into_any_element(),
-                            panel_card(
-                                card,
-                                border,
-                                copy.actions,
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .gap(px(8.))
-                                    .child(
-                                        action_button("debug-copy-exe-path", copy.copy_path)
-                                            .on_click(cx.listener(move |_, _, _, cx| {
-                                                let exe_path =
-                                                    cx.read_global(|debug: &DebugState, _cx| {
-                                                        debug.exe_path.clone()
-                                                    });
-                                                copy_text_to_clipboard(
-                                                    exe_path.to_string(),
-                                                    SharedString::from(format!(
-                                                        "{}: {}",
-                                                        copy.copied, copy.executable
-                                                    )),
-                                                    cx,
-                                                );
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        action_button("debug-open-log-dir", copy.open_logs)
-                                            .on_click(cx.listener(move |_, _, _, cx| {
-                                                open_path_in_background(
-                                                    file_ops::logs_dir(),
-                                                    SharedString::from(format!(
-                                                        "{}: {}",
-                                                        copy.opened, copy.open_logs
-                                                    )),
-                                                    cx,
-                                                );
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        action_button(
-                                            "debug-refresh-windows",
-                                            copy.refresh_windows,
-                                        )
-                                        .on_click(
-                                            cx.listener(move |_, _, _, cx| {
-                                                tracing::debug!(
-                                                    "debug_window_click: action=refresh_windows"
-                                                );
-                                                cx.refresh_windows();
-                                                cx.notify();
-                                                toast::success(
-                                                    cx,
-                                                    SharedString::from(copy.refreshed),
-                                                );
-                                            }),
-                                        ),
-                                    )
-                                    .child(
-                                        action_button("debug-clear-history", copy.clear_history)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                tracing::debug!(
-                                                    "debug_window_click: action=clear_history"
-                                                );
-                                                let _ = cx.update_global(
-                                                    |debug: &mut DebugState, _cx| {
-                                                        debug.clear_inspector_history();
-                                                    },
-                                                );
-                                                this.log_tail_last_updated = Some(Instant::now());
-                                                cx.refresh_windows();
-                                                cx.notify();
-                                                toast::success(
-                                                    cx,
-                                                    SharedString::from(copy.history_cleared),
-                                                );
-                                            })),
-                                    ),
-                            )
-                            .flex_1()
-                            .into_any_element(),
-                        ]),
-                )
-        });
-
-        let inspector_controls = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(8.))
-            .child(
-                action_button("debug-toggle-inspector", copy.toggle_inspector).on_click(
-                    cx.listener(|_, _, _, cx| {
-                        tracing::debug!("debug_window_click: action=toggle_inspector");
-                        devtools::toggle_main_window_inspector(cx);
-                        cx.notify();
-                    }),
-                ),
-            )
-            .child(
-                action_button("debug-pick-inspector", copy.pick_element).on_click(cx.listener(
-                    |_, _, _, cx| {
-                        tracing::debug!("debug_window_click: action=pick_inspector");
-                        devtools::begin_main_window_pick(cx);
-                        cx.notify();
-                    },
-                )),
-            )
-            .child(
-                action_button("debug-opacity-down", copy.opacity_down).on_click(cx.listener(
-                    |_, _, _, cx| {
-                        tracing::debug!("debug_window_click: action=opacity_down");
-                        let current = cx
-                            .read_global(|debug: &DebugState, _cx| debug.inspector.opacity)
-                            .unwrap_or(1.0);
-                        devtools::set_selected_element_opacity(cx, current - 0.05);
-                        cx.notify();
-                    },
-                )),
-            )
-            .child(
-                action_button("debug-opacity-up", copy.opacity_up).on_click(cx.listener(
-                    |_, _, _, cx| {
-                        tracing::debug!("debug_window_click: action=opacity_up");
-                        let current = cx
-                            .read_global(|debug: &DebugState, _cx| debug.inspector.opacity)
-                            .unwrap_or(1.0);
-                        devtools::set_selected_element_opacity(cx, current + 0.05);
-                        cx.notify();
-                    },
-                )),
-            )
-            .child(
-                action_button("debug-copy-selection", copy.copy_selection).on_click(cx.listener(
-                    move |_, _, _, cx| {
-                        let debug = cx.read_global(|debug: &DebugState, _cx| debug.clone());
-                        if debug.inspector.selected_label.is_empty() {
-                            toast::error(cx, SharedString::from(copy.no_selection));
-                            return;
-                        }
-                        copy_text_to_clipboard(
-                            selected_element_summary(&debug, copy.none),
-                            SharedString::from(format!("{}: {}", copy.copied, copy.copy_selection)),
-                            cx,
-                        );
-                        cx.notify();
-                    },
-                )),
-            )
-            .child(
-                action_button("debug-copy-selection-source", copy.copy_source).on_click(
-                    cx.listener(move |_, _, _, cx| {
-                        let source = cx.read_global(|debug: &DebugState, _cx| {
-                            debug.inspector.source_location.clone()
-                        });
-                        if source.is_empty() {
-                            toast::error(cx, SharedString::from(copy.source_unavailable));
-                            return;
-                        }
-                        copy_text_to_clipboard(
-                            source.to_string(),
-                            SharedString::from(format!("{}: {}", copy.copied, copy.copy_source)),
-                            cx,
-                        );
-                        cx.notify();
-                    }),
-                ),
-            )
-            .child(
-                action_button("debug-reset-selection-style", copy.reset_styles).on_click(
-                    cx.listener(move |_, _, _, cx| {
-                        devtools::reset_selected_element_styles(cx);
-                        cx.notify();
-                        toast::success(cx, SharedString::from(copy.styles_reset));
-                    }),
-                ),
-            );
-
-        let color_presets = ["#0ea5e9", "#22c55e", "#f97316", "#ef4444", "#111827"];
-        let has_selection = !debug.inspector.selected_label.is_empty();
-        let elements = (self.tab == DebugTab::Elements).then(|| {
-            div()
-            .flex()
-            .min_w(px(0.))
-            .when(narrow_layout, |this| this.flex_col())
-            .gap(px(12.))
-            .items_start()
-            .child(
+            use crate::ui::components::page_shell::preference_group_stack;
+            let runtime_group = panel_card(
+                &colors,
+                copy.runtime,
                 div()
-                    .w(if narrow_layout {
-                        relative(1.)
-                    } else if compact_layout {
-                        px(220.).into()
-                    } else {
-                        px(240.).into()
-                    })
                     .flex()
                     .flex_col()
-                    .gap(px(12.))
-                    .child(panel_card(
-                        card,
-                        border,
-                        copy.explorer,
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .rounded(px(crate::ui::theme::tokens::radius::SM))
-                                    .bg(colors.surface)
-                                    .border_1()
-                                    .border_color(border)
-                                    .p(px(10.))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(4.))
-                                    .child(
-                                        div()
-                                            .text_size(px(11.))
-                                            .text_color(muted)
-                                            .child(copy.selected_node),
-                                    )
-                                    .child(
-                                        div()
-
-                                            .text_size(px(12.))
-                                            .whitespace_nowrap()
-                                            .overflow_x_scrollbar()
-                                            .child(if has_selection {
-                                                format!("<div {}>", debug.inspector.selected_label)
-                                            } else {
-                                                format!("<div>{}</div>", copy.no_selection)
-                                            }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(muted)
-                                    .child(copy.recent_nodes),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.))
-                                    .text_color(muted)
-                                    .child(copy.recent_nodes_hint),
-                            )
-                            .child(
-                                div()
-                                    .h(history_height)
-                                    .overflow_y_scrollbar()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(8.))
-                                    .children(if debug.inspector_history.is_empty() {
-                                        vec![
-                                            div()
-                                                .rounded(px(crate::ui::theme::tokens::radius::MD))
-                                                .bg(colors.surface)
-                                                .border_1()
-                                                .border_color(border)
-                                                .p(px(10.))
-                                                .text_size(px(11.))
-                                                .text_color(muted)
-                                                .child(copy.no_history)
-                                                .into_any_element(),
-                                        ]
-                                    } else {
-                                        debug
-                                            .inspector_history
-                                            .iter()
-                                            .take(24)
-                                            .enumerate()
-                                            .map(|(index, entry)| {
-                                                div()
-                                                    .rounded(px(crate::ui::theme::tokens::radius::MD))
-                                                    .bg(colors.surface)
-                                                    .border_1()
-                                                    .border_color(border)
-                                                    .p(px(10.))
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap(px(4.))
-                                                    .cursor_pointer()
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        cx.listener(move |_, _, _, cx| {
-                                                            devtools::select_inspector_history_entry(
-                                                                index, cx,
-                                                            );
-                                                            cx.notify();
-                                                        }),
-                                                    )
-                                                    .child(
-                                                        div()
-
-                                                            .text_size(px(11.))
-                                                            .whitespace_nowrap()
-                                                            .overflow_x_scrollbar()
-                                                            .child(format!(
-                                                                "<div {}>",
-                                                                entry.selected_label
-                                                            )),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(10.))
-                                                            .text_color(muted)
-                                                            .whitespace_nowrap()
-                                                            .overflow_x_scrollbar()
-                                                            .child(inspector_value(
-                                                                &entry.source_location,
-                                                                copy.source_unavailable,
-                                                            )),
-                                                    )
-                                                    .into_any_element()
-                                            })
-                                            .collect()
-                                    }),
-                            ),
-                    )),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .when(narrow_layout, |this| this.w_full())
-                    .min_w(px(0.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.))
-                    .child(panel_card(
-                        card,
-                        border,
-                        copy.element_viewer,
-                        div().flex().flex_col().gap(px(10.)).child(
-                            div()
-                                .rounded(px(crate::ui::theme::tokens::radius::SM))
-                                .bg(colors.surface)
-                                .border_1()
-                                .border_color(border)
-                                .p(px(12.))
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.))
-                                .child(
-                                    div()
-
-                                        .text_size(px(13.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .whitespace_nowrap()
-                                        .overflow_x_scrollbar()
-                                        .child(if has_selection {
-                                            debug.inspector.selected_label.clone()
-                                        } else {
-                                            SharedString::from(copy.no_selection)
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .text_color(muted)
-                                        .whitespace_nowrap()
-                                        .overflow_x_scrollbar()
-                                        .child(if has_selection {
-                                            inspector_value(
-                                                &debug.inspector.source_location,
-                                                copy.source_unavailable,
-                                            )
-                                        } else {
-                                            SharedString::from(copy.pick_hint)
-                                        }),
-                                ),
+                    .child(line(
+                        copy.enabled,
+                        SharedString::from(flag(debug.enabled)),
+                        &colors,
+                    ))
+                    .child(super::layout::metric_row(
+                        true,
+                        copy.window,
+                        window_size_summary(
+                            runtime.main_window_width_px,
+                            runtime.main_window_height_px,
+                            runtime.main_window_physical_width_px,
+                            runtime.main_window_physical_height_px,
+                            runtime.main_window_scale_factor,
                         ),
+                        &colors,
                     ))
-                    .child(panel_card(
-                        card,
-                        border,
-                        copy.styles,
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(10.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .when(compact_layout, |this| this.flex_col())
-                                    .gap(px(12.))
-                                    .children([
-                                        panel_card(
-                                            colors.surface,
-                                            border,
-                                            copy.layout,
-                                            div()
-                                                .flex()
-                                                .flex_col()
-                                                .gap(px(6.))
-                                                .child(line(
-                                                    copy.bounds,
-                                                    inspector_value(
-                                                        &debug.inspector.bounds_label,
-                                                        copy.unknown,
-                                                    ),
-                                                    muted,
-                                                ))
-                                                .child(line(
-                                                    copy.content,
-                                                    inspector_value(
-                                                        &debug.inspector.content_size_label,
-                                                        copy.unknown,
-                                                    ),
-                                                    muted,
-                                                )),
-                                        )
-                                        .flex_1()
-                                        .into_any_element(),
-                                        panel_card(
-                                            colors.surface,
-                                            border,
-                                            copy.appearance,
-                                            div()
-                                                .flex()
-                                                .flex_col()
-                                                .gap(px(6.))
-                                                .child(line(
-                                                    copy.background,
-                                                    inspector_value(
-                                                        &debug.inspector.background_hex,
-                                                        copy.none,
-                                                    ),
-                                                    muted,
-                                                ))
-                                                .child(line(
-                                                    copy.border,
-                                                    inspector_value(
-                                                        &debug.inspector.border_hex,
-                                                        copy.none,
-                                                    ),
-                                                    muted,
-                                                ))
-                                                .child(line(
-                                                    copy.opacity,
-                                                    SharedString::from(
-                                                        debug
-                                                            .inspector
-                                                            .opacity
-                                                            .map(|value| format!("{value:.2}"))
-                                                            .unwrap_or_else(|| "1.00".to_string()),
-                                                    ),
-                                                    muted,
-                                                )),
-                                        )
-                                        .flex_1()
-                                        .into_any_element(),
-                                    ]),
-                            )
-                            .child(panel_card(
-                                colors.surface,
-                                border,
-                                copy.live_style,
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(8.))
-                                    .child(div().flex().items_center().gap(px(8.)).children(
-                                        color_presets.into_iter().map(|hex| {
-                                            let color =
-                                                crate::ui::theme::parse_hex_color(
-                                                    hex,
-                                                )
-                                                .unwrap_or(colors.accent);
-                                            div()
-                                                .w(px(28.))
-                                                .h(px(28.))
-                                                .rounded(px(crate::ui::theme::tokens::radius::FULL))
-                                                .bg(color)
-                                                .border_1()
-                                                .border_color(Hsla { a: 0.24, ..text })
-                                                .cursor_pointer()
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |_, _, _, cx| {
-                                                        devtools::set_selected_element_background(
-                                                            cx, hex,
-                                                        );
-                                                        cx.notify();
-                                                    }),
-                                                )
-                                                .into_any_element()
-                                        }),
-                                    ))
-                                    .child(
-                                        action_button(
-                                            "debug-clear-selected-background",
-                                            copy.clear_background,
-                                        )
-                                        .on_click(
-                                            cx.listener(|_, _, _, cx| {
-                                                devtools::clear_selected_element_background(cx);
-                                                cx.notify();
-                                            }),
-                                        ),
-                                    ),
-                            ))
-                            .child(panel_card(
-                                colors.surface,
-                                border,
-                                copy.tools,
-                                inspector_controls,
-                            )),
+                    .child(super::layout::metric_row(
+                        true,
+                        copy.debug_window,
+                        window_size_summary(
+                            displayed_debug_window_width,
+                            displayed_debug_window_height,
+                            if runtime.debug_window_physical_width_px > 0.0 {
+                                runtime.debug_window_physical_width_px
+                            } else {
+                                displayed_debug_window_width * window.scale_factor()
+                            },
+                            if runtime.debug_window_physical_height_px > 0.0 {
+                                runtime.debug_window_physical_height_px
+                            } else {
+                                displayed_debug_window_height * window.scale_factor()
+                            },
+                            if runtime.debug_window_scale_factor > 0.0 {
+                                runtime.debug_window_scale_factor
+                            } else {
+                                window.scale_factor()
+                            },
+                        ),
+                        &colors,
+                    ))
+                    .child(super::layout::metric_row(
+                        true,
+                        copy.fps,
+                        present_rate(runtime.main_window_id),
+                        &colors,
+                    ))
+                    .child(super::layout::metric_row(
+                        true,
+                        copy.app_version,
+                        SharedString::from(crate::utils::app_info::version()),
+                        &colors,
+                    ))
+                    .child(super::layout::metric_row(
+                        true,
+                        copy.exe_size,
+                        SharedString::from(bytes_to_human(debug.exe_size_bytes)),
+                        &colors,
+                    ))
+                    .child(super::layout::metric_row(
+                        true,
+                        copy.updates,
+                        SharedString::from(update_modal),
+                        &colors,
                     )),
-            )
-            .child(
+            );
+            let inspector_group = panel_card(
+                &colors,
+                copy.inspector,
                 div()
-                    .w(if narrow_layout {
-                        relative(1.)
-                    } else if compact_layout {
-                        px(220.).into()
-                    } else {
-                        px(260.).into()
-                    })
-                    .min_w(px(0.))
                     .flex()
                     .flex_col()
-                    .gap(px(12.))
-                    .child(panel_card(
-                        card,
-                        border,
-                        copy.metrics,
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.))
-                            .child(line(
-                                copy.bounds,
-                                inspector_value(&debug.inspector.bounds_label, copy.unknown),
-                                muted,
-                            ))
-                            .child(line(
-                                copy.content,
-                                inspector_value(&debug.inspector.content_size_label, copy.unknown),
-                                muted,
-                            ))
-                            .child(line(
-                                copy.opacity,
-                                SharedString::from(
-                                    debug
-                                        .inspector
-                                        .opacity
-                                        .map(|value| format!("{value:.2}"))
-                                        .unwrap_or_else(|| "1.00".to_string()),
-                                ),
-                                muted,
-                            )),
+                    .child(line(
+                        copy.enabled,
+                        SharedString::from(flag(debug.inspector.enabled)),
+                        &colors,
                     ))
-                    .child(panel_card(
-                        card,
-                        border,
-                        copy.inspector_state,
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.))
-                            .child(line(
-                                copy.enabled,
-                                SharedString::from(format!("{}", debug.inspector.enabled)),
-                                muted,
-                            ))
-                            .child(line(
-                                copy.picking,
-                                SharedString::from(format!("{}", debug.inspector.picking)),
-                                muted,
-                            ))
-                            .child(line(
-                                copy.selection,
-                                if has_selection {
-                                    SharedString::from(copy.selection_locked)
-                                } else {
-                                    SharedString::from(copy.selection_empty)
-                                },
-                                muted,
-                            ))
-                            .child(line(
-                                copy.source,
-                                inspector_value(
-                                    &debug.inspector.source_location,
-                                    copy.source_unavailable,
-                                ),
-                                muted,
-                            )),
+                    .child(super::layout::metric_row(
+                        true,
+                        copy.picking,
+                        SharedString::from(flag(debug.inspector.picking)),
+                        &colors,
+                    ))
+                    .child(super::layout::metric_row(
+                        true,
+                        copy.selection,
+                        if debug.inspector.selected_label.is_empty() {
+                            SharedString::from(copy.selection_empty)
+                        } else {
+                            SharedString::from(copy.selection_locked)
+                        },
+                        &colors,
+                    ))
+                    .child(super::layout::metric_row(
+                        true,
+                        copy.source,
+                        if debug.inspector.source_location.is_empty() {
+                            SharedString::from(copy.none)
+                        } else {
+                            debug.inspector.source_location.clone()
+                        },
+                        &colors,
                     )),
+            );
+            let paths_group = panel_card(
+                &colors,
+                copy.paths,
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(path_block(copy.executable, debug.exe_path.clone()))
+                    .child(path_block(
+                        copy.latest_log,
+                        SharedString::from(latest_log_path.to_string_lossy().to_string()),
+                    ))
+                    .child(path_block(
+                        copy.stall_log,
+                        SharedString::from(stall_log_path.to_string_lossy().to_string()),
+                    )),
+            );
+            let actions_group = panel_card(
+                &colors,
+                copy.actions,
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .child(
+                        action_button("debug-copy-exe-path", copy.copy_path).on_click(cx.listener(
+                            move |_, _, _, cx| {
+                                let exe_path = cx
+                                    .read_global(|debug: &DebugState, _cx| debug.exe_path.clone());
+                                copy_text_to_clipboard(
+                                    exe_path.to_string(),
+                                    SharedString::from(format!(
+                                        "{}: {}",
+                                        copy.copied, copy.executable
+                                    )),
+                                    cx,
+                                );
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(
+                        action_button("debug-open-log-dir", copy.open_logs).on_click(cx.listener(
+                            move |_, _, _, cx| {
+                                open_path_in_background(
+                                    file_ops::logs_dir(),
+                                    SharedString::from(format!(
+                                        "{}: {}",
+                                        copy.opened, copy.open_logs
+                                    )),
+                                    cx,
+                                );
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(
+                        action_button("debug-refresh-windows", copy.refresh_windows).on_click(
+                            cx.listener(move |_, _, _, cx| {
+                                tracing::debug!("debug_window_click: action=refresh_windows");
+                                cx.refresh_windows();
+                                cx.notify();
+                                toast::success(cx, SharedString::from(copy.refreshed));
+                            }),
+                        ),
+                    )
+                    .child(
+                        action_button("debug-clear-history", copy.clear_history).on_click(
+                            cx.listener(move |_, _, _, cx| {
+                                tracing::debug!("debug_window_click: action=clear_history");
+                                let _ = cx.update_global(|debug: &mut DebugState, _cx| {
+                                    debug.clear_inspector_history();
+                                });
+                                cx.refresh_windows();
+                                cx.notify();
+                                toast::success(cx, SharedString::from(copy.history_cleared));
+                            }),
+                        ),
+                    ),
+            );
+            if compact_layout {
+                preference_group_stack()
+                    .child(runtime_group)
+                    .child(inspector_group)
+                    .child(paths_group)
+                    .child(actions_group)
+            } else {
+                h_stack()
+                    .w_full()
+                    .min_w(px(0.))
+                    .gap(px(20.))
+                    .items_start()
+                    .child(
+                        preference_group_stack()
+                            .flex_1()
+                            .child(runtime_group)
+                            .child(actions_group),
+                    )
+                    .child(
+                        preference_group_stack()
+                            .flex_1()
+                            .child(inspector_group)
+                            .child(paths_group),
+                    )
+            }
+        });
+
+        let elements = (self.tab == DebugTab::Elements).then(|| {
+            super::elements::workspace(
+                &colors,
+                zh,
+                px(debug_window_width),
+                &debug,
+                self.history_snapshot.as_ref(),
+                &self.visual,
+                cx,
             )
         });
 
+        let performance = (self.tab == DebugTab::Performance).then(|| {
         let stall_preview = {
             let lines = self
                 .stall_log_tail
@@ -2237,16 +1474,15 @@ impl Render for DebugView {
         let process_tasks = runtime
             .process_task_count
             .map(|count| count.to_string())
-            .unwrap_or_else(|| copy.none.to_string());
+            .unwrap_or_else(|| copy.unknown.to_string());
         let gpu_device = optional_text(&runtime.gpu_device_name, copy.unknown);
         let gpu_driver_name = optional_text(&runtime.gpu_driver_name, copy.none);
         let gpu_driver_info = optional_text(&runtime.gpu_driver_info, copy.none);
-        let map_memory = runtime.bmcbl_memory.map_viewer.clone();
+        let map_memory = &runtime.bmcbl_memory.map_viewer;
         let memory_attribution = SharedString::from(memory_attribution_summary(&runtime));
         let plugin_memory_details =
             SharedString::from(plugin_memory_summary(&runtime.plugin_memory));
 
-        let performance = (self.tab == DebugTab::Performance).then(|| {
             div()
             .flex()
             .flex_col()
@@ -2260,16 +1496,11 @@ impl Render for DebugView {
                     .when(compact_layout, |this| this.flex_col())
                     .gap(px(10.))
                     .children([
-                        panel_card(
-                            card,
-                            border,
-                            copy.frame_time,
-                            div()
+                        panel_card(&colors, copy.frame_time, div()
                                 .flex()
                                 .flex_col()
                                 .gap(px(8.))
-                                .child(metrics_list(
-                                    vec![
+                                .child(metrics_list(vec![
                                         (
                                             SharedString::from(copy.window),
                                             window_size_summary(
@@ -2282,79 +1513,50 @@ impl Render for DebugView {
                                         ),
                                         (
                                             SharedString::from(copy.fps),
-                                            SharedString::from(format!("{:.1}", runtime.main_fps)),
+                                            present_rate(runtime.main_window_id),
                                         ),
                                         (
-                                            SharedString::from("Main state"),
-                                            window_runtime_state_summary(
-                                                &runtime,
-                                                runtime.main_window_id,
-                                            ),
+                                            SharedString::from(if zh { "主窗口状态" } else { "Main window state" }),
+                                            window_runtime_state_summary(runtime, runtime.main_window_id, zh),
                                         ),
                                         (
                                             SharedString::from(copy.frame_ms),
-                                            SharedString::from(format!(
-                                                "{:.2}",
-                                                runtime.main_frame_time_ms
-                                            )),
+                                            runtime.gpui_window_metrics.iter().find(|w| Some(w.window_id) == runtime.main_window_id).and_then(|w| measured_frame_ms(w.frame_duration_sample_count, w.frame_duration_p50_micros)).map_or_else(|| "—".into(), |ms| SharedString::from(format!("{ms:.2}"))),
                                         ),
-                                    ],
-                                    muted,
-                                ))
-                                .child(sparkline(&runtime.frame_time_history_ms, accent)),
-                        )
+                                    ], &colors))
+                                .child(sparkline(&runtime.frame_time_history_ms, accent, &colors, if zh { "尚未采集帧样本" } else { "No frame samples yet" })))
                         .flex_1()
                         .into_any_element(),
-                        panel_card(
-                            card,
-                            border,
-                            copy.render_time,
-                            div()
+                        panel_card(&colors, copy.render_time, div()
                                 .flex()
                                 .flex_col()
                                 .gap(px(8.))
-                                .child(metrics_list(
-                                    vec![
+                                .child(metrics_list(vec![
                                         (
                                             SharedString::from(copy.render_ms),
-                                            SharedString::from(format!(
-                                                "{:.2}",
-                                                runtime.main_render_time_ms
-                                            )),
+                                            if runtime.render_time_history_ms.is_empty() { SharedString::from("—") } else { SharedString::from(format!("{:.2}", runtime.main_render_time_ms)) },
                                         ),
                                         (
                                             SharedString::from(copy.render_avg_ms),
-                                            SharedString::from(format!(
-                                                "{:.2}",
-                                                runtime.main_render_time_avg_ms
-                                            )),
+                                            if runtime.render_time_history_ms.is_empty() { SharedString::from("—") } else { SharedString::from(format!("{:.2}", runtime.main_render_time_avg_ms)) },
                                         ),
                                         (
-                                            SharedString::from("GPUI draw ms"),
-                                            SharedString::from(format!(
-                                                "{:.2}",
-                                                runtime.gpui_draw_time_ms
-                                            )),
+                                            SharedString::from(if zh { "GPUI 绘制 (ms)" } else { "GPUI draw (ms)" }),
+                                            if runtime.gpui_draw_count == 0 { SharedString::from("—") } else { SharedString::from(format!("{:.2}", runtime.gpui_draw_time_ms)) },
                                         ),
                                         (
-                                            SharedString::from("Main Present FPS"),
-                                            SharedString::from(format!(
-                                                "{:.1}",
-                                                runtime.gpui_present_fps
-                                            )),
+                                            SharedString::from(if zh { "主窗口呈现帧率" } else { "Main present FPS" }),
+                                            present_rate(runtime.main_window_id),
                                         ),
                                         (
-                                            SharedString::from("Debug Present FPS"),
-                                            SharedString::from(format!("{:.1}", runtime.debug_fps)),
+                                            SharedString::from(if zh { "调试窗呈现帧率" } else { "Debug present FPS" }),
+                                            present_rate(runtime.debug_window_id),
                                         ),
-                                    ],
-                                    muted,
-                                ))
+                                    ], &colors))
                                 .child(sparkline(
                                     &runtime.render_time_history_ms,
-                                    colors.stat_orange_text,
-                                )),
-                        )
+                                    colors.accent, &colors, if zh { "尚未采集渲染样本" } else { "No render samples yet" },
+                                )))
                         .flex_1()
                         .into_any_element(),
                     ]),
@@ -2367,11 +1569,7 @@ impl Render for DebugView {
                     .grid()
                     .gap(px(10.))
                     .children([
-                        metrics_panel(
-                            card,
-                            border,
-                            "系统 / 进程",
-                            vec![
+                        metrics_panel(&colors, "系统 / 进程", vec![
                                 (SharedString::from("进程 ID"), SharedString::from(process_id)),
                                 (SharedString::from("任务数"), SharedString::from(process_tasks)),
                                 (
@@ -2415,15 +1613,9 @@ impl Render for DebugView {
                                         runtime.system_memory_used_percent
                                     )),
                                 ),
-                            ],
-                            muted,
-                        )
+                            ])
                         .into_any_element(),
-                        panel_card(
-                            card,
-                            border,
-                            "内存验证动作",
-                            div()
+                        panel_card(&colors, "内存验证动作", div()
                                 .flex()
                                 .flex_col()
                                 .gap(px(8.))
@@ -2442,14 +1634,9 @@ impl Render for DebugView {
                                         .on_click(cx.listener(|_, _, _, cx| {
                                             run_aggressive_memory_cleanup(cx);
                                         })),
-                                ),
-                        )
+                                ))
                         .into_any_element(),
-                        metrics_panel(
-                            card,
-                            border,
-                            "GPU / 渲染器",
-                            vec![
+                        metrics_panel(&colors, "GPU / 渲染器", vec![
                                 (
                                     SharedString::from("渲染后端"),
                                     runtime.gpui_renderer_backend.clone(),
@@ -2459,7 +1646,9 @@ impl Render for DebugView {
                                 (SharedString::from("驱动信息"), gpu_driver_info),
                                 (
                                     SharedString::from("软件模拟"),
-                                    SharedString::from(if runtime.gpu_software_emulated {
+                                    SharedString::from(if runtime.gpu_device_name.is_empty() {
+                                        copy.unknown
+                                    } else if runtime.gpu_software_emulated {
                                         "是"
                                     } else {
                                         "否"
@@ -2483,15 +1672,9 @@ impl Render for DebugView {
                                         )
                                     )),
                                 ),
-                            ],
-                            muted,
-                        )
+                            ])
                         .into_any_element(),
-                        metrics_panel(
-                            card,
-                            border,
-                            "帧阶段",
-                            vec![
+                        metrics_panel(&colors, "帧阶段", vec![
                                 (
                                     SharedString::from("当前帧"),
                                     SharedString::from(format!(
@@ -2541,15 +1724,9 @@ impl Render for DebugView {
                                         runtime.gpui_surface_resize_count
                                     )),
                                 ),
-                            ],
-                            muted,
-                        )
+                            ])
                         .into_any_element(),
-                        metrics_panel(
-                            card,
-                            border,
-                            "布局 / 文本缓存",
-                            vec![
+                        metrics_panel(&colors, "布局 / 文本缓存", vec![
                                 (
                                     SharedString::from("布局节点"),
                                     SharedString::from(format!(
@@ -2585,15 +1762,9 @@ impl Render for DebugView {
                                         runtime.gpui_text_layout_misses
                                     )),
                                 ),
-                            ],
-                            muted,
-                        )
+                            ])
                         .into_any_element(),
-                        metrics_panel(
-                            card,
-                            border,
-                            "场景 / 保留渲染",
-                            vec![
+                        metrics_panel(&colors, "场景 / 保留渲染", vec![
                                 (
                                     SharedString::from("场景"),
                                     SharedString::from(format!(
@@ -2638,26 +1809,14 @@ impl Render for DebugView {
                                         runtime.gpui_inactive_present_skip_count
                                     )),
                                 ),
-                            ],
-                            muted,
-                        )
+                            ])
                         .into_any_element(),
-                        metrics_panel(
-                            card,
-                            border,
-                            "内存归因排行",
-                            vec![(
+                        metrics_panel(&colors, "内存归因排行", vec![(
                                 SharedString::from("按估算总量"),
                                 memory_attribution.clone(),
-                            )],
-                            muted,
-                        )
+                            )])
                         .into_any_element(),
-                        metrics_panel(
-                            card,
-                            border,
-                            "BMCBL 内存归因",
-                            vec![
+                        metrics_panel(&colors, "BMCBL 内存归因", vec![
                                 (
                                     SharedString::from("Map Viewer 总计"),
                                     SharedString::from(bytes_to_human(
@@ -2715,15 +1874,9 @@ impl Render for DebugView {
                                         bool_label(map_memory.preview_3d_render_in_flight)
                                     )),
                                 ),
-                            ],
-                            muted,
-                        )
+                            ])
                         .into_any_element(),
-                        metrics_panel(
-                            card,
-                            border,
-                            "插件内存归因",
-                            vec![
+                        metrics_panel(&colors, "插件内存归因", vec![
                                 (
                                     SharedString::from("插件总计"),
                                     SharedString::from(bytes_to_human(
@@ -2745,15 +1898,9 @@ impl Render for DebugView {
                                     SharedString::from("Top plugins"),
                                     plugin_memory_details.clone(),
                                 ),
-                            ],
-                            muted,
-                        )
+                            ])
                         .into_any_element(),
-                        metrics_panel(
-                            card,
-                            border,
-                            "Nova GPU 上传 / 资源",
-                            vec![
+                        metrics_panel(&colors, "Nova GPU 上传 / 资源", vec![
                                 (
                                     SharedString::from("上传"),
                                     SharedString::from(format!(
@@ -3083,18 +2230,12 @@ impl Render for DebugView {
                                         runtime.gpui_backdrop_blur_target_groups
                                     )),
                                 ),
-                            ],
-                            muted,
-                        )
+                            ])
                         .into_any_element(),
-                        render_window_metrics_panel(card, border, muted, &runtime).into_any_element(),
+                        render_window_metrics_panel(&colors, runtime).into_any_element(),
                     ]),
             )
-            .child(panel_card(
-                card,
-                border,
-                copy.stall_monitor,
-                div()
+            .child(panel_card(&colors, copy.stall_monitor, div()
                     .rounded(px(crate::ui::theme::tokens::radius::SM))
                     .bg(colors.surface)
                     .border_1()
@@ -3106,8 +2247,7 @@ impl Render for DebugView {
                             .line_height(px(17.))
                             .whitespace_normal()
                             .child(stall_preview),
-                    ),
-            ))
+                    )))
         });
 
         let active_console_path = match self.console_source {
@@ -3132,9 +2272,71 @@ impl Render for DebugView {
         };
 
         let console = (self.tab == DebugTab::Console).then(|| {
+            let source_items = [
+                (
+                    "latest",
+                    if zh { "应用日志" } else { "Application" },
+                    ConsoleSource::LatestLog,
+                ),
+                (
+                    "stall",
+                    if zh { "前台阻塞" } else { "Stall watch" },
+                    ConsoleSource::StallWatch,
+                ),
+            ]
+            .into_iter()
+            .map(|(id, label, source)| {
+                let handle = cx.weak_entity();
+                TabItem::new(id, label, self.console_source == source, move |_, cx| {
+                    let _ = handle.update(cx, |this, cx| {
+                        if this.console_source != source {
+                            this.console_source = source;
+                            this.console_filter = ConsoleFilter::All;
+                            cx.notify();
+                        }
+                    });
+                })
+            })
+            .collect();
+            let level_items = [
+                ("all", copy.filter_all, ConsoleFilter::All),
+                ("error", copy.filter_errors, ConsoleFilter::Error),
+                ("warn", copy.filter_warnings, ConsoleFilter::Warn),
+                ("info", copy.filter_info, ConsoleFilter::Info),
+                ("debug", copy.filter_debug, ConsoleFilter::Debug),
+                ("trace", copy.filter_trace, ConsoleFilter::Trace),
+            ]
+            .into_iter()
+            .map(|(id, label, filter)| {
+                let handle = cx.weak_entity();
+                TabItem::new(id, label, self.console_filter == filter, move |_, cx| {
+                    let _ = handle.update(cx, |this, cx| {
+                        if this.console_filter != filter {
+                            this.console_filter = filter;
+                            cx.notify();
+                        }
+                    });
+                })
+            })
+            .collect();
+            let source_tabs = Tabs::new(
+                "debug-console-source",
+                &segmented_colors(&colors),
+                source_items,
+            )
+            .reference_segment()
+            .embedded()
+            .height(px(32.));
+            let level_tabs = Tabs::new(
+                "debug-console-level",
+                &segmented_colors(&colors),
+                level_items,
+            )
+            .reference_segment()
+            .embedded()
+            .height(px(32.));
             panel_card(
-                card,
-                border,
+                &colors,
                 copy.console,
                 div()
                     .flex()
@@ -3152,35 +2354,7 @@ impl Render for DebugView {
                                     .text_color(muted)
                                     .child(copy.log_source),
                             )
-                            .child(
-                                filter_button(
-                                    copy.latest_log,
-                                    self.console_source == ConsoleSource::LatestLog,
-                                )
-                                .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.console_source = ConsoleSource::LatestLog;
-                                        cx.notify();
-                                    }),
-                                ),
-                            )
-                            .child(
-                                filter_button(
-                                    copy.stall_log,
-                                    self.console_source == ConsoleSource::StallWatch,
-                                )
-                                .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.console_source = ConsoleSource::StallWatch;
-                                        this.console_filter = ConsoleFilter::All;
-                                        cx.notify();
-                                    }),
-                                ),
-                            )
+                            .child(source_tabs)
                             .child(
                                 action_button("debug-open-current-log", copy.open_current_log)
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -3248,90 +2422,7 @@ impl Render for DebugView {
                                     .text_color(muted)
                                     .child(copy.console_filters),
                             )
-                            .child(
-                                filter_button(
-                                    copy.filter_all,
-                                    self.console_filter == ConsoleFilter::All,
-                                )
-                                .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.console_filter = ConsoleFilter::All;
-                                        cx.notify();
-                                    }),
-                                ),
-                            )
-                            .child(
-                                filter_button(
-                                    copy.filter_errors,
-                                    self.console_filter == ConsoleFilter::Error,
-                                )
-                                .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.console_filter = ConsoleFilter::Error;
-                                        cx.notify();
-                                    }),
-                                ),
-                            )
-                            .child(
-                                filter_button(
-                                    copy.filter_warnings,
-                                    self.console_filter == ConsoleFilter::Warn,
-                                )
-                                .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.console_filter = ConsoleFilter::Warn;
-                                        cx.notify();
-                                    }),
-                                ),
-                            )
-                            .child(
-                                filter_button(
-                                    copy.filter_info,
-                                    self.console_filter == ConsoleFilter::Info,
-                                )
-                                .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.console_filter = ConsoleFilter::Info;
-                                        cx.notify();
-                                    }),
-                                ),
-                            )
-                            .child(
-                                filter_button(
-                                    copy.filter_debug,
-                                    self.console_filter == ConsoleFilter::Debug,
-                                )
-                                .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.console_filter = ConsoleFilter::Debug;
-                                        cx.notify();
-                                    }),
-                                ),
-                            )
-                            .child(
-                                filter_button(
-                                    copy.filter_trace,
-                                    self.console_filter == ConsoleFilter::Trace,
-                                )
-                                .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.console_filter = ConsoleFilter::Trace;
-                                        cx.notify();
-                                    }),
-                                ),
-                            ),
+                            .child(level_tabs),
                     )
                     .children(active_console_error.map(|error| {
                         div()
@@ -3345,9 +2436,9 @@ impl Render for DebugView {
                             active_console_updated_at
                                 .map(|updated_at| {
                                     copy.console_updated.replace(
-                                        "{ms}",
-                                        &now.saturating_duration_since(updated_at)
-                                            .as_millis()
+                                        "{time}",
+                                        &chrono::DateTime::<chrono::Local>::from(updated_at)
+                                            .format("%H:%M:%S")
                                             .to_string(),
                                     )
                                 })
@@ -3386,73 +2477,14 @@ impl Render for DebugView {
             ),
         };
 
-        div().size_full().bg(bg).text_color(text).p(px(14.)).child(
-            div()
-                .size_full()
-                .min_h(px(0.))
-                .min_w(px(0.))
-                .rounded(px(crate::ui::theme::tokens::radius::SM))
-                .bg(card)
-                .border_1()
-                .border_color(border)
-                .p(px(14.))
-                .flex()
-                .flex_col()
-                .gap(px(12.))
-                .overflow_hidden()
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.))
-                                .child(
-                                    div()
-                                        .text_size(px(18.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(text)
-                                        .child(copy.devtools),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .text_color(muted)
-                                        .child(copy.subtitle),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(muted)
-                                .child(crate::utils::app_info::version()),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h(px(0.))
-                        .min_w(px(0.))
-                        .flex()
-                        .when(narrow_layout, |this| this.flex_col())
-                        .gap(px(12.))
-                        .items_start()
-                        .child(navigation)
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_h(px(0.))
-                                .min_w(px(0.))
-                                .overflow_hidden()
-                                .overflow_y_scrollbar()
-                                .child(content),
-                        ),
-                ),
+        super::layout::page(
+            &colors,
+            px(debug_window_width),
+            copy.devtools.into(),
+            crate::utils::app_info::version().into(),
+            navigation,
+            content,
+            self.tab != DebugTab::Elements,
         )
     }
 }
@@ -3485,6 +2517,48 @@ mod realtime_refresh_tests {
 
         let main_after = main_window_realtime_metric(&before, before.main_window_id);
         assert_eq!(main_before, main_after);
+    }
+
+    #[test]
+    fn frame_summary_uses_the_measured_callback_not_the_reciprocal_frame_rate() {
+        let mut m = metrics(1, 10);
+        m.present_fps_milli = 60_000;
+        m.frame_duration_sample_count = 8;
+        m.frame_duration_p50_micros = 2_250;
+        let mut runtime = DebugRuntimeSnapshot {
+            gpui_window_metrics: vec![m],
+            ..Default::default()
+        };
+        let state = super::DebugState {
+            main_window_id: Some(1),
+            ..Default::default()
+        };
+        super::bind_window_roles(&mut runtime, &state);
+        assert_eq!(runtime.main_fps, 60.);
+        assert_eq!(runtime.main_frame_time_ms, 2.25);
+    }
+
+    #[test]
+    fn rereading_unchanged_log_text_preserves_its_original_timestamp() {
+        let mut text = gpui::SharedString::default();
+        let (mut ts, mut error) = (None, None);
+        assert!(super::apply_log_tail_refresh(
+            &mut text,
+            &mut ts,
+            &mut error,
+            Ok("first".into()),
+            "test"
+        ));
+        let first = ts;
+        assert!(first.is_some());
+        assert!(!super::apply_log_tail_refresh(
+            &mut text,
+            &mut ts,
+            &mut error,
+            Ok("first".into()),
+            "test"
+        ));
+        assert_eq!(first, ts);
     }
 
     #[test]
