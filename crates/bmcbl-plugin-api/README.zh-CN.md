@@ -56,3 +56,7 @@ cargo build --manifest-path examples/plugins/hello-wasm/Cargo.toml --release --t
 
 - [架构](../../docs/ARCHITECTURE.md)
 - [crate 目录](../../docs/CRATES.md)
+
+### 工具表单
+
+使用 `form_group(title, rows)` 将标题置于分组表面之外；传入各行内容，不要嵌套卡片。启动器统一提供表面、分隔线、主题与标准开关。构建器沿用 WIT 1.0 视图树。

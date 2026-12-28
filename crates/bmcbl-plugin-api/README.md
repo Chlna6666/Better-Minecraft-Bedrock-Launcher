@@ -62,3 +62,7 @@ cargo build --manifest-path examples/plugins/hello-wasm/Cargo.toml --release --t
 
 - [Architecture](../../docs/ARCHITECTURE.en.md)
 - [Crate catalog](../../docs/CRATES.en.md)
+
+### Tool forms
+
+Use `form_group(title, rows)` to place a section heading above native grouped rows. Pass the individual rows, not a nested card. The launcher supplies the surface, separators, theme and standard switch. This helper uses the existing WIT 1.0 view tree.

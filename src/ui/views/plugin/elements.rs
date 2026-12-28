@@ -57,7 +57,7 @@ fn render_node(
                 && style.align == Align::Center
                 && style.full_width;
             let surface = (style.background == Some(ThemeToken::Surface))
-                .then(|| crate::ui::components::page_shell::page_panel(&colors));
+                .then(|| crate::ui::components::page_shell::preference_surface(&colors));
             let mut element = styled_container_on(style, &colors, surface);
             if columns {
                 // A two-child full-width row is normally "field + action button".
@@ -214,43 +214,13 @@ fn render_node(
                 .as_ref()
                 .map(|v| v.to_string())
                 .or_else(|| Some((!*enabled).to_string()));
-            let knob_offset = if *enabled { 18.0 } else { 2.0 };
-            styled_container(style, &colors)
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .cursor_pointer()
-                .child(
-                    div()
-                        .relative()
-                        .w(px(38.0))
-                        .h(px(22.0))
-                        .rounded(px(999.0))
-                        .bg(if *enabled {
-                            token_color(ThemeToken::Accent, &colors)
-                        } else {
-                            token_color(ThemeToken::Border, &colors)
-                        })
-                        .child(
-                            div()
-                                .absolute()
-                                .left(px(knob_offset))
-                                .top(px(2.0))
-                                .size(px(18.0))
-                                .rounded(px(999.0))
-                                .bg(colors.btn_primary_text),
-                        ),
-                )
+            let id = SharedString::from(format!("plugin-toggle-{plugin_id}-{}-{action_id}-{index}", page_id.as_deref().unwrap_or_default()));
+            let toggle = crate::ui::components::toggle_switch::ToggleSwitch::new(id, &colors, *enabled, move |cx| {
+                crate::plugins::runtime::dispatch_plugin_action(cx, plugin_id.clone(), page_id.clone(), action_id.clone(), action_value.clone());
+            });
+            div().w_full().min_w(px(0.)).flex().items_center().justify_between().gap(px(12.))
                 .child(styled_text(label.clone(), style, &colors).p_0())
-                .on_mouse_up(MouseButton::Left, move |_event, _window, cx| {
-                    crate::plugins::runtime::dispatch_plugin_action(
-                        cx,
-                        plugin_id.clone(),
-                        page_id.clone(),
-                        action_id.clone(),
-                        action_value.clone(),
-                    );
-                })
+                .child(toggle)
                 .into_any_element()
         }
         ViewNode::Select(SelectNode {

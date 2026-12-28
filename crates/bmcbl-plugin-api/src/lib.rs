@@ -1446,6 +1446,23 @@ impl ImageOptions {
     }
 }
 
+/// A host-themed settings/tool group. The title stays outside the surface and
+/// each action retains its own row. The wire format is unchanged.
+#[must_use]
+pub fn form_group(title: impl Into<String>, rows: impl IntoIterator<Item = View>) -> View {
+    let mut body = View::column().padding(0).gap(0).full_width().background(ThemeToken::Surface);
+    for (i, row) in rows.into_iter().enumerate() {
+        if i != 0 {
+            body = body.child(ViewNode::Separator);
+        }
+        body = body.child(View::column().padding(14).gap(8).full_width().child(row));
+    }
+    View::column().padding(0).gap(10).full_width().child(View::node(ViewNode::Text(TextNode {
+        text: title.into(),
+        style: ViewStyle { emphasis: true, ..default_style() },
+    }))).child(body).finish_view()
+}
+
 #[must_use]
 pub fn card(children: impl IntoIterator<Item = View>) -> View {
     let mut container = View::column()

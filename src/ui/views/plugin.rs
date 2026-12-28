@@ -2,7 +2,7 @@ pub(crate) mod elements;
 
 use std::{sync::Arc, time::Duration};
 
-use crate::ui::components::page_shell::{compact_chrome_extra, page_frame, page_panel, page_title};
+use crate::ui::components::page_shell::{detail_title, page_frame, page_panel};
 use crate::ui::components::scroll::ScrollableElement as _;
 use crate::ui::navigation::{self, RouteTarget};
 use crate::ui::state::theme::ThemeState;
@@ -112,9 +112,8 @@ impl Render for PluginPageView {
                     .size_full()
                     .min_h(px(0.))
                     .min_w(px(0.))
-                    .pt(px(19.) + compact_chrome_extra(viewport))
                     .px(inset)
-                    .gap(px(14.))
+                    .gap(px(12.))
                     .on_key_down(|event: &gpui::KeyDownEvent, _, cx| {
                         if event.keystroke.key == "escape" {
                             cx.stop_propagation();
@@ -123,11 +122,12 @@ impl Render for PluginPageView {
                     })
                     .child(
                         h_stack()
+                            .w_full().h(px(40.)).border_b_1().border_color(colors.border)
                             .items_center()
-                            .gap(px(9.))
+                            .gap(px(8.))
                             .flex_none()
                             .child(back)
-                            .child(page_title(title)),
+                            .child(detail_title(title)),
                     )
                     .child(
                         div()
