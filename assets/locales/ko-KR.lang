@@ -339,6 +339,7 @@ StorageMigration.manual_description=휴대용 데이터를 Windows 사용자 폴
 Diagnostics.center.title=진단 센터
 Diagnostics.center.uwp_description=시스템 버전의 월드, 리소스 팩 및 스크린샷 백업
 Diagnostics.center.status=실행 상태
+Diagnostics.center.fps_sample={{fps}} FPS ({{time}} 직전 1초 측정값)
 Diagnostics.center.running=런처가 실행 중입니다
 Diagnostics.center.network=네트워크
 Diagnostics.center.test=테스트

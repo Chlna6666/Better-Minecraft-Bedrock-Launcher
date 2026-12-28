@@ -339,6 +339,7 @@ StorageMigration.manual_description=將可攜資料移轉到 Windows 使用者�
 Diagnostics.center.title=診斷中心
 Diagnostics.center.uwp_description=備份系統版的世界、資源套件和螢幕擷取畫面
 Diagnostics.center.status=執行狀態
+Diagnostics.center.fps_sample={{fps}} FPS（{{time}} 前 1 秒取樣）
 Diagnostics.center.running=啟動器執行正常
 Diagnostics.center.network=網路
 Diagnostics.center.test=測試

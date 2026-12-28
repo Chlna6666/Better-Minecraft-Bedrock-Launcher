@@ -332,6 +332,7 @@ Diagnostics.center.console_description=查看运行日志、归档和保留策�
 Diagnostics.center.title=诊断中心
 Diagnostics.center.uwp_description=备份系统版的世界、资源包与截图
 Diagnostics.center.status=运行状态
+Diagnostics.center.fps_sample={{fps}} FPS（{{time}} 前 1 秒采样）
 Diagnostics.center.running=启动器运行正常
 Diagnostics.center.network=网络
 Diagnostics.center.test=测试

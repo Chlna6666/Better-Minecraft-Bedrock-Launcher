@@ -332,6 +332,7 @@ Diagnostics.center.console_description=View runtime logs, archives, and retentio
 Diagnostics.center.title=Diagnostics
 Diagnostics.center.uwp_description=Back up worlds, resource packs, and screenshots from the system edition
 Diagnostics.center.status=Runtime status
+Diagnostics.center.fps_sample={{fps}} FPS (1s sample at {{time}})
 Diagnostics.center.running=Launcher is running
 Diagnostics.center.network=Network
 Diagnostics.center.test=Test

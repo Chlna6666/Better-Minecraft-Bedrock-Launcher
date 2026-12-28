@@ -339,6 +339,7 @@ StorageMigration.manual_description=ポータブルデータを Windows ユー�
 Diagnostics.center.title=診断センター
 Diagnostics.center.uwp_description=システム版のワールド、リソースパック、スクリーンショットをバックアップ
 Diagnostics.center.status=実行状態
+Diagnostics.center.fps_sample={{fps}} FPS（{{time}} 直前1秒の計測値）
 Diagnostics.center.running=ランチャーは実行中です
 Diagnostics.center.network=ネットワーク
 Diagnostics.center.test=テスト

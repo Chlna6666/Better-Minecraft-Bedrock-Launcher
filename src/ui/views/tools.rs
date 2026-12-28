@@ -506,9 +506,10 @@ impl RenderOnce for DiagnosticsPage {
         let c = cx.global::<ThemeState>().colors(window.animation_time());
         let app_build: SharedString =
             format!("BMCBL · {}", crate::utils::app_info::version()).into();
-        // Only show observed renderer metrics; do not wake an idle window to maintain an FPS label.
-        let snapshot = gpui::diagnostics::performance_metrics::snapshot();
-        let renderer = match snapshot.renderer_backend {
+        // Read only this window's presentation rate during a real page render.
+        // The timestamp identifies a passive sample, not a live counter that wakes idle windows.
+        use gpui::diagnostics::performance_metrics as metrics;
+        let renderer = match metrics::renderer_backend() {
             RendererBackend::NovaDx11 => Some("DirectX 11"),
             RendererBackend::NovaDx12 => Some("DirectX 12"),
             RendererBackend::NovaOpenGl => Some("OpenGL"),
@@ -517,8 +518,11 @@ impl RenderOnce for DiagnosticsPage {
             _ => None,
         };
         let runtime = renderer.map(|renderer| {
-            if snapshot.present_fps.is_finite() && snapshot.present_fps > 0. {
-                format!("{renderer} · {:.0} FPS", snapshot.present_fps).into()
+            if let Some(fps) = metrics::window::recent_present_fps(window.window_handle().window_id())
+            {
+                let time = chrono::Local::now().format("%H:%M:%S").to_string();
+                let sample = t!("Diagnostics.center.fps_sample", fps = &fps.to_string(), time = &time);
+                format!("{renderer} · {sample}").into()
             } else {
                 SharedString::from(renderer)
             }
