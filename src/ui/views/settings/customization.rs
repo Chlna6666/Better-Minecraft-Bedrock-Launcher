@@ -18,6 +18,8 @@ use crate::ui::state::theme::ThemeState;
 
 mod background;
 mod font;
+#[cfg(target_os = "linux")]
+mod gnome_buttons;
 mod theme_color;
 
 pub(super) use background::render_background_dialog;
@@ -32,21 +34,61 @@ pub(super) fn render_customization_tab(
     system_font_names: &[String],
     mode: &str,
 ) -> Div {
-    v_stack().w_full().min_w(px(0.)).items_center().child(
-        super::overview::group_stack()
-            .max_w(px(880.))
-            .child(crate::ui::interface::Selector)
-            .child(ThemeSamples {
-                colors: *colors,
-                mode: mode.to_owned(),
-            })
-            .child(display_section(colors, state, mode))
-            .child(type_and_motion_section(
-                colors,
-                i18n,
-                state,
-                system_font_names,
-            )),
+    let page = super::overview::group_stack()
+        .max_w(px(880.))
+        .child(crate::ui::interface::Selector)
+        .child(ThemeSamples {
+            colors: *colors,
+            mode: mode.to_owned(),
+        })
+        .child(display_section(colors, state, mode))
+        .child(type_and_motion_section(
+            colors,
+            i18n,
+            state,
+            system_font_names,
+        ));
+    #[cfg(target_os = "linux")]
+    let page = page.when(gnome_buttons::available(), |p| {
+        p.child(desktop_buttons(colors))
+    });
+    v_stack().w_full().min_w(px(0.)).items_center().child(page)
+}
+
+#[cfg(target_os = "linux")]
+fn desktop_buttons(c: &ThemeColors) -> Div {
+    use crate::ui::components::toast::{self, ToastKind};
+    appearance_section(
+        c,
+        t!("CustomizationSettings.gnome_title"),
+        appearance_row(c, true)
+            .child(super::common::card_text(
+                c,
+                t!("CustomizationSettings.gnome_buttons"),
+                t!("CustomizationSettings.gnome_scope"),
+            ))
+            .child(
+                command(&c.system_actions(), "appearance-gnome-buttons", false)
+                    .child(t!("CustomizationSettings.gnome_apply"))
+                    .on_click(|ev, _, cx| {
+                        if !ev.standard_click() {
+                            return;
+                        }
+                        cx.spawn(async move |cx| {
+                            let ok = matches!(
+                                crate::tasks::runtime::blocking::run_io(gnome_buttons::apply).await,
+                                Ok(Ok(()))
+                            );
+                            let (kind, msg) = if ok {
+                                (ToastKind::Success, t!("CustomizationSettings.gnome_done"))
+                            } else {
+                                (ToastKind::Error, t!("CustomizationSettings.gnome_failed"))
+                            };
+                            toast::async_app::push(cx, kind, msg);
+                        })
+                        .detach();
+                    }),
+            ),
     )
 }
 
@@ -200,50 +242,68 @@ fn display_section(c: &ThemeColors, state: &SettingsPageState, mode: &str) -> Di
             .child(
                 appearance_row(c, false)
                     .child(t!("CustomizationSettings.accent"))
-                    .child(
-                        theme_color::accent_control(c, state).relative().child(
-                            crate::ui::onboarding::targets::observe(
-                                crate::ui::onboarding::targets::Target::AppearancePalette,
-                            ),
+                    .child(theme_color::accent_control(c, state).relative().child(
+                        crate::ui::onboarding::targets::observe(
+                            crate::ui::onboarding::targets::Target::AppearancePalette,
                         ),
-                    ),
+                    )),
             )
             .child(
                 appearance_row(c, false)
                     .child(t!("CustomizationSettings.home_cover"))
                     .child(
-                        ghost_button(&system, "appearance-home-cover-open", t!("TopNav.icon_select"))
-                            .text_color(system.accent_text)
-                            .child(themed_icon(lucide_gpui::icon!(chevron_right), 13., system.accent_text))
-                            .on_click(|event, _, cx| {
-                                if !event.standard_click() {
-                                    return;
-                                }
-                                let path = cx.global::<crate::ui::views::manage::state::ManagePageState>()
-                                    .selected().map(|entry| entry.path.clone());
-                                if let Some(path) = path {
-                                    crate::ui::main_window::show_instance_cover_for(path, cx);
-                                } else {
-                                    crate::ui::components::toast::push(cx, t!("CustomizationSettings.home_cover_requires_instance"));
-                                }
-                            }),
+                        ghost_button(
+                            &system,
+                            "appearance-home-cover-open",
+                            t!("TopNav.icon_select"),
+                        )
+                        .text_color(system.accent_text)
+                        .child(themed_icon(
+                            lucide_gpui::icon!(chevron_right),
+                            13.,
+                            system.accent_text,
+                        ))
+                        .on_click(|event, _, cx| {
+                            if !event.standard_click() {
+                                return;
+                            }
+                            let path = cx
+                                .global::<crate::ui::views::manage::state::ManagePageState>()
+                                .selected()
+                                .map(|entry| entry.path.clone());
+                            if let Some(path) = path {
+                                crate::ui::main_window::show_instance_cover_for(path, cx);
+                            } else {
+                                crate::ui::components::toast::push(
+                                    cx,
+                                    t!("CustomizationSettings.home_cover_requires_instance"),
+                                );
+                            }
+                        }),
                     ),
             )
             .child(
                 appearance_row(c, false)
                     .child(t!("CustomizationSettings.custom_background"))
                     .child(
-                        ghost_button(&system, "appearance-background-open",
-                            t!("CustomizationSettings.local_network"))
-                            .text_color(system.accent_text)
-                            .child(themed_icon(lucide_gpui::icon!(chevron_right), 13., system.accent_text))
-                            .on_click(|event, _, cx| {
-                                if event.standard_click() {
-                                    cx.update_global(|settings: &mut SettingsPageState, _| {
-                                        settings.background_dialog_open = true;
-                                    });
-                                }
-                            }),
+                        ghost_button(
+                            &system,
+                            "appearance-background-open",
+                            t!("CustomizationSettings.local_network"),
+                        )
+                        .text_color(system.accent_text)
+                        .child(themed_icon(
+                            lucide_gpui::icon!(chevron_right),
+                            13.,
+                            system.accent_text,
+                        ))
+                        .on_click(|event, _, cx| {
+                            if event.standard_click() {
+                                cx.update_global(|settings: &mut SettingsPageState, _| {
+                                    settings.background_dialog_open = true;
+                                });
+                            }
+                        }),
                     ),
             )
             .child(
@@ -320,10 +380,7 @@ fn chrome_material_label(mode: GlassMaterial) -> SharedString {
 }
 
 fn chrome_material_row(colors: &ThemeColors, state: &SettingsPageState) -> Div {
-    let variants = [
-        GlassMaterial::Blur,
-        GlassMaterial::Off,
-    ];
+    let variants = [GlassMaterial::Blur, GlassMaterial::Off];
     let selected = variants
         .iter()
         .position(|&mode| mode == state.glass_material)
