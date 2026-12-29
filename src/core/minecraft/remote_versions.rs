@@ -7,6 +7,7 @@ use futures_util::StreamExt as _;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
@@ -17,8 +18,9 @@ use tracing::debug;
 
 const CACHE_TTL: Duration = Duration::from_secs(60 * 60 * 12);
 const CACHE_FILE_NAME: &str = "appx_api_cache.json";
-// Version 6 uses one current cache file and removes all legacy cache readers.
-const CACHE_SCHEMA_VERSION: u32 = 6;
+// Version 7 binds the one public-index snapshot to its configured source.
+const CACHE_SCHEMA_VERSION: u32 = 7;
+static REQUEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const REMOTE_VERSIONS_MAX_ATTEMPTS: usize = 3;
 const REMOTE_VERSIONS_RETRY_DELAY_MS: u64 = 250;
 
@@ -46,6 +48,7 @@ struct CacheFile {
     #[serde(default)]
     schema_version: u32,
     ts_unix_ms: u64,
+    source_digest: String,
     creation_time: Option<String>,
     versions: Vec<RemoteMinecraftVersion>,
 }
@@ -365,25 +368,36 @@ fn parse_api_reader_streaming<R: std::io::Read>(
     Ok((parsed.creation_time, parsed.versions))
 }
 
-async fn load_once(force_refresh: bool) -> Result<Vec<RemoteMinecraftVersion>> {
-    if !force_refresh {
-        if let Some(cache) = read_cache_off_thread().await {
-            let age = Duration::from_millis(unix_now_ms().saturating_sub(cache.ts_unix_ms));
-            if age <= CACHE_TTL && !cache.versions.is_empty() {
-                return Ok(cache.versions);
-            }
-        }
-    }
-
+pub(crate) fn configured_source() -> String {
     let cfg = read().unwrap_or_else(|_| crate::config::settings::default_config());
-    let api = if cfg.launcher.custom_appx_api.trim().is_empty() {
-        crate::config::settings::default_config()
-            .launcher
-            .custom_appx_api
+    if cfg.launcher.custom_appx_api.trim().is_empty() {
+        crate::config::settings::default_config().launcher.custom_appx_api
     } else {
         cfg.launcher.custom_appx_api
-    };
-    let url = Url::parse(&api).with_context(|| format!("invalid custom_appx_api url: {api}"))?;
+    }
+}
+
+pub(crate) fn configured_source_key() -> String {
+    source_digest(&configured_source())
+}
+
+pub(crate) fn source_digest(source: &str) -> String {
+    hex::encode(Sha256::digest(source.as_bytes()))
+}
+
+pub(crate) async fn cached_catalog(source: &str) -> Option<Vec<RemoteMinecraftVersion>> {
+    let cache = read_cache_off_thread().await?;
+    let age = Duration::from_millis(unix_now_ms().saturating_sub(cache.ts_unix_ms));
+    (cache.source_digest == source_digest(source) && age <= CACHE_TTL && !cache.versions.is_empty())
+        .then_some(cache.versions)
+}
+
+async fn load_once(source: &str, force_refresh: bool) -> Result<Vec<RemoteMinecraftVersion>> {
+    if !force_refresh {
+        if let Some(versions) = cached_catalog(source).await { return Ok(versions); }
+    }
+
+    let url = Url::parse(source).context("invalid custom_appx_api url")?;
 
     let client = client().unwrap_or_else(|e| {
         debug!("proxy client build failed, using global client: {e:?}");
@@ -454,6 +468,7 @@ async fn load_once(force_refresh: bool) -> Result<Vec<RemoteMinecraftVersion>> {
     write_cache_off_thread(CacheFile {
         schema_version: CACHE_SCHEMA_VERSION,
         ts_unix_ms: unix_now_ms(),
+        source_digest: source_digest(source),
         creation_time,
         versions: versions.clone(),
     })
@@ -463,10 +478,15 @@ async fn load_once(force_refresh: bool) -> Result<Vec<RemoteMinecraftVersion>> {
 }
 
 pub async fn load(force_refresh: bool) -> Result<Vec<RemoteMinecraftVersion>> {
+    load_source(&configured_source(), force_refresh).await
+}
+
+pub(crate) async fn load_source(source: &str, force_refresh: bool) -> Result<Vec<RemoteMinecraftVersion>> {
+    let _request = REQUEST.lock().await;
     let mut last_error = None;
 
     for attempt in 0..REMOTE_VERSIONS_MAX_ATTEMPTS {
-        match load_once(force_refresh).await {
+        match load_once(source, force_refresh).await {
             Ok(versions) => return Ok(versions),
             Err(error) => {
                 last_error = Some(error);

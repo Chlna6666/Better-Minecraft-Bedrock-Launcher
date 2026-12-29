@@ -3,7 +3,6 @@ use gpui::{
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Instant;
 
 use crate::ui::components::html_renderer::{HtmlDocument, HtmlRenderOptions};
 use crate::ui::components::input::InputState;
@@ -106,7 +105,7 @@ pub struct GameDialogCdnResult {
     pub error: Option<SharedString>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DownloadRemoteVersion {
     pub date: Option<SharedString>,
     pub package_version: Option<SharedString>,
@@ -118,6 +117,12 @@ pub struct DownloadRemoteVersion {
     pub meta_present: bool,
     pub md5: Option<SharedString>,
     pub is_gdk: bool,
+}
+
+impl DownloadRemoteVersion {
+    pub(crate) fn catalog_key(&self) -> (SharedString, i32, bool, SharedString) {
+        (self.version.clone(), self.version_type, self.is_gdk, self.package_id.clone())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -235,6 +240,9 @@ pub struct DownloadPageState {
     pub task_snapshots: HashMap<Arc<str>, Arc<crate::tasks::task_manager::TaskSnapshot>>,
     pub force_refresh_next: bool,
     pub versions_request_id: u64,
+    pub(crate) versions_revision: u64,
+    pub(crate) versions_clock: super::catalog::cache::RefreshClock,
+    pub(crate) versions_source: String,
     pub downloads_index_loaded: bool,
     pub downloads_index_loading: bool,
     pub downloads_index_request_id: u64,
@@ -298,14 +306,18 @@ pub struct DownloadPageState {
     pub curseforge_results_loading: bool,
     pub curseforge_results_error: Option<SharedString>,
     pub curseforge_mods: Vec<CurseForgeModEntry>,
+    pub(super) curseforge_pages: super::curseforge::PageCache<CurseForgeModEntry>,
     pub curseforge_results_list_seq: u64,
     pub curseforge_total_count: Option<u32>,
     pub curseforge_has_more: bool,
     pub curseforge_last_query_key: SharedString,
+    pub(super) curseforge_visible_query: SharedString,
     pub curseforge_view_epoch: u64,
     pub curseforge_results_epoch: u64,
-    pub curseforge_results_transition_at: Option<Instant>,
     pub curseforge_results_abort_handle: Option<tokio::task::AbortHandle>,
+    pub(super) curseforge_prefetch_abort: Option<tokio::task::AbortHandle>,
+    pub(super) curseforge_prefetch_epoch: u64,
+    pub(super) curseforge_prefetch_backoff: Option<std::time::Instant>,
 
     // 翻页时滚动重置标记：true 表示新数据加载完成后需要重置滚动条到顶部
     pub curseforge_pending_scroll_reset_to_top: bool,
@@ -336,6 +348,8 @@ pub struct DownloadPageState {
     pub curseforge_install_files_request_id: u64,
     pub curseforge_install_selected_file_id: Option<i32>,
     pub curseforge_install_target_folder: Option<SharedString>,
+    pub(super) levi_clock: super::catalog::cache::RefreshClock,
+    pub(super) native_clock: super::catalog::cache::RefreshClock,
     pub levilauncher_loaded: bool,
     pub levilauncher_loading: bool,
     pub levilauncher_error: Option<SharedString>,
@@ -405,6 +419,9 @@ impl Default for DownloadPageState {
             task_snapshots: HashMap::new(),
             force_refresh_next: false,
             versions_request_id: 0,
+            versions_revision: 0,
+            versions_clock: Default::default(),
+            versions_source: String::new(),
             downloads_index_loaded: false,
             downloads_index_loading: false,
             downloads_index_request_id: 0,
@@ -466,14 +483,18 @@ impl Default for DownloadPageState {
             curseforge_results_loading: false,
             curseforge_results_error: None,
             curseforge_mods: Vec::new(),
+            curseforge_pages: Default::default(),
             curseforge_results_list_seq: 0,
             curseforge_total_count: None,
             curseforge_has_more: false,
             curseforge_last_query_key: SharedString::from(""),
+            curseforge_visible_query: SharedString::default(),
             curseforge_view_epoch: 0,
             curseforge_results_epoch: 0,
-            curseforge_results_transition_at: None,
             curseforge_results_abort_handle: None,
+            curseforge_prefetch_abort: None,
+            curseforge_prefetch_epoch: 0,
+            curseforge_prefetch_backoff: None,
             curseforge_pending_scroll_reset_to_top: false,
             curseforge_invalidate_seq: 0,
             curseforge_invalidate_task: None,
@@ -501,6 +522,8 @@ impl Default for DownloadPageState {
             curseforge_install_files_request_id: 0,
             curseforge_install_selected_file_id: None,
             curseforge_install_target_folder: None,
+            levi_clock: Default::default(),
+            native_clock: Default::default(),
             levilauncher_loaded: false,
             levilauncher_loading: false,
             levilauncher_error: None,
@@ -567,6 +590,13 @@ impl DownloadPageState {
         self.levilauncher_scroll.set_offset(point(px(0.), px(0.)));
     }
 
+    pub(crate) fn publish_versions(&mut self, versions: Vec<DownloadRemoteVersion>) {
+        if super::catalog::cache::reconcile(&mut self.versions, versions, DownloadRemoteVersion::catalog_key) {
+            self.versions_revision = self.versions_revision.wrapping_add(1);
+        }
+        self.loaded = true;
+    }
+
     pub(crate) fn set_page_index(&mut self, page: usize) {
         self.page_index = page;
         self.game_page_anchor = None;
@@ -610,7 +640,6 @@ impl DownloadPageState {
             || self.curseforge_total_count.is_some()
             || self.curseforge_has_more
             || !self.curseforge_last_query_key.as_ref().is_empty()
-            || self.curseforge_results_transition_at.is_some()
             || self.curseforge_pending_scroll_reset_to_top
             || self.curseforge_mod_page_open
             || self.curseforge_mod_page_loading
@@ -667,6 +696,8 @@ impl DownloadPageState {
         self.error = None;
         self.versions_request_id = self.versions_request_id.wrapping_add(1);
         self.versions.clear();
+        self.versions_clock.invalidate();
+        self.versions_revision = self.versions_revision.wrapping_add(1);
         self.local_path_by_package.clear();
         self.local_files.clear();
         self.downloads_index_loaded = false;
@@ -691,6 +722,7 @@ impl DownloadPageState {
     }
 
     pub fn release_curseforge_tab_state(&mut self, _cx: &mut App) {
+        self.cancel_curseforge_prefetch();
         if let Some(handle) = self.curseforge_results_abort_handle.take() {
             handle.abort();
         }
@@ -719,10 +751,12 @@ impl DownloadPageState {
         self.curseforge_last_query_key = SharedString::from("");
         self.curseforge_results_loading = false;
         self.curseforge_results_error = None;
+        // Keep only bounded public summaries for a quick return; renderer entities,
+        // image owners and requests are released with the route. Changing source clears them.
+        self.curseforge_visible_query = SharedString::default();
         self.curseforge_mods.clear();
         self.curseforge_total_count = None;
         self.curseforge_has_more = false;
-        self.curseforge_results_transition_at = None;
         self.curseforge_pending_scroll_reset_to_top = false;
         self.curseforge_results_scroll
             .set_offset(point(px(0.), px(0.)));
@@ -743,6 +777,11 @@ impl DownloadPageState {
         self.curseforge_install_files.clear();
         self.curseforge_install_selected_file_id = None;
         self.curseforge_install_target_folder = None;
+    }
+
+    pub(crate) fn cancel_curseforge_prefetch(&mut self) {
+        if let Some(handle) = self.curseforge_prefetch_abort.take() { handle.abort(); }
+        self.curseforge_prefetch_epoch = self.curseforge_prefetch_epoch.wrapping_add(1);
     }
 
     pub fn bump_curseforge_results_list_seq(&mut self) {

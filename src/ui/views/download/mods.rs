@@ -43,6 +43,41 @@ pub(in crate::ui::views) struct ModPanelRenderCache {
     query: Option<CatalogQuery>,
     indices: Vec<usize>,
     detail: project::ProjectPage,
+    levi_rows: catalog::Rows<ModRow>,
+    native_rows: catalog::Rows<ModRow>,
+}
+
+#[derive(Clone, PartialEq)]
+enum ModEntry {
+    Levi(LeviLaminaModEntry),
+    Native(crate::core::native_mods::NativeModEntry),
+}
+
+#[derive(PartialEq)]
+struct ModRow {
+    entry: ModEntry,
+    mode: ResourceViewMode,
+    compact: bool,
+    colors: ThemeColors,
+    images: Entity<BoundedImageCache>,
+    sort: ModSort,
+    language: u64,
+}
+
+impl ModRow {
+    fn key(&self) -> (bool, String) {
+        match &self.entry {
+            ModEntry::Levi(entry) => (false, entry.package_id.clone()),
+            ModEntry::Native(entry) => (true, entry.id.clone()),
+        }
+    }
+}
+
+fn mod_row(row: &ModRow, _: &mut Window, _: &mut App) -> AnyElement {
+    match &row.entry {
+        ModEntry::Levi(entry) => render_row(row.mode, row.compact, &row.colors, entry, &row.images, row.sort).into_any_element(),
+        ModEntry::Native(entry) => super::native::row(row.mode, row.compact, &row.colors, entry).into_any_element(),
+    }
 }
 
 impl CatalogQuery {
@@ -233,7 +268,7 @@ pub(super) fn project_open(state: &DownloadPageState) -> bool {
 }
 
 pub(super) fn render_mod_panel(
-    cx: &App,
+    cx: &mut App,
     window: &mut Window,
     c: &ThemeColors,
     cache: &mut ModPanelRenderCache,
@@ -262,7 +297,7 @@ pub(super) fn render_mod_panel(
 }
 
 fn render_catalog(
-    cx: &App,
+    cx: &mut App,
     window: &mut Window,
     c: &ThemeColors,
     cache: &mut ModPanelRenderCache,
@@ -281,7 +316,7 @@ fn render_catalog(
             c, mode, width, s.levilauncher_page_size.max(1),
         )));
     }
-    if let Some(error) = error {
+    if let Some(error) = error.as_ref().filter(|_| if native { !s.native_mods_loaded } else { !s.levilauncher_loaded }) {
         return panel.child(catalog::enter_content(s, window,
             center()
                 .flex_1()
@@ -297,13 +332,7 @@ fn render_catalog(
                 .child(
                     secondary_button(c, "retry-mods", t!("common.retry")).on_click(
                         move |_, _, cx| {
-                            if native {
-                                crate::core::native_mods::clear_cache();
-                                super::ensure_native_mods_loaded(cx);
-                            } else {
-                                crate::core::levilamina::clear_cache();
-                                super::ensure_levilauncher_loaded(cx);
-                            }
+                            super::load_mod_catalog(native, true, cx);
                         },
                     ),
                 ),
@@ -320,19 +349,16 @@ fn render_catalog(
         cache.indices.len(),
     );
     let compact = width <= px(760.);
-    let rows = cache
-        .indices
-        .iter()
-        .skip(page.index * page.size)
-        .take(page.size)
-        .map(|&index| {
-            if native {
-                super::native::row(mode, compact, c, &s.native_mods[index], index).into_any_element()
-            } else {
-                render_row(mode, compact, c, &s.levilauncher_all_mods[index], index, images, s.levilauncher_sort)
-                    .into_any_element()
-            }
-        });
+    let rows = cache.indices.iter().skip(page.index * page.size).take(page.size)
+        .map(|&index| ModRow {
+            entry: if native { ModEntry::Native(s.native_mods[index].clone()) }
+                else { ModEntry::Levi(s.levilauncher_all_mods[index].clone()) },
+            mode, compact, colors: *c, images: images.clone(), sort: s.levilauncher_sort,
+            language: cx.global::<I18n>().revision(),
+        }).collect();
+    let rows = if native { &mut cache.native_rows } else { &mut cache.levi_rows }.update(rows, ModRow::key, mod_row, cx);
+    let s = cx.global::<DownloadPageState>();
+    let error = if native { &s.native_mods_error } else { &s.levilauncher_error };
     let list = v_stack()
         .id(("mod-rows", mode as usize))
         .flex_1()
@@ -340,7 +366,7 @@ fn render_catalog(
         .overflow_y_scroll()
         .scrollbar_width(px(0.))
         .track_scroll(&s.levilauncher_scroll)
-        .child(catalog::layout_items(mode, catalog::grid_columns(width), rows))
+        .child(catalog::layout_items(mode, catalog::grid_columns(width), rows.iter().cloned().map(IntoElement::into_any_element)))
         .when(cache.indices.is_empty(), |list| {
             list.child(
                 center()
@@ -361,7 +387,7 @@ fn render_catalog(
                 catalog::present_page_turn(list, s, window, page.index),
             ))
             .child(observe_catalog_capacity(mode, cache.indices.len())),
-    ).child(footer)
+    ).when_some(error.clone(), |panel, error| panel.child(super::loading::refresh_error(c, error))).child(footer)
 }
 
 pub(super) fn page_count(state: &DownloadPageState) -> usize {
@@ -743,15 +769,14 @@ fn render_avatar(
         return fallback_icon(colors, edge);
     };
     let palette = *colors;
-    img(url.to_owned())
-        .size(edge)
-        .flex_none()
-        .rounded(px(crate::ui::theme::tokens::radius::SM))
-        .object_fit(ObjectFit::Cover)
-        .image_cache(cache)
-        .with_loading(move || fallback_icon(&palette, edge))
-        .with_fallback(move || fallback_icon(&palette, edge))
-        .into_any_element()
+    catalog::Thumbnail {
+        cache: cache.clone(),
+        source: AssetLocation::Uri(url.to_owned().into()),
+        edge,
+        radius: px(crate::ui::theme::tokens::radius::SM),
+        fit: ObjectFit::Cover,
+        placeholder: move || fallback_icon(&palette, edge),
+    }.into_any_element()
 }
 
 pub(super) fn discovery_row(
@@ -818,19 +843,18 @@ fn render_row(
     compact: bool,
     c: &ThemeColors,
     entry: &LeviLaminaModEntry,
-    index: usize,
     cache: &Entity<BoundedImageCache>,
     sort: ModSort,
 ) -> Stateful<Div> {
-    let avatar = render_avatar(c, &entry.avatar_url, Some(cache), px(38.));
+    let avatar = render_avatar(c, &entry.avatar_url, Some(cache), px(if mode == ResourceViewMode::Grid { 40. } else { 38. }));
     let hint = game_hint(&entry.game_versions);
     let downloads = || mod_metric(c, lucide_gpui::icon!(download), entry.downloads);
     let stars = || mod_metric(c, lucide_gpui::icon!(star), entry.stargazer_count.into());
     let id = entry.package_id.clone();
     let install = id.clone();
-    let action = catalog::install(c, ("levilamina-install", index)).on_click(move |_, _, cx| {
+    let action = catalog::install(c, SharedString::from(format!("levilamina-install-{id}"))).on_click(move |_, _, cx| {
         cx.stop_propagation();
-        open_catalog_entry(cx, index, &install, true);
+        open_catalog_entry(cx, &install, true);
     });
     let summary = if entry.description.trim().is_empty() {
         t!("LeviLaminaMods.no_description")
@@ -845,22 +869,22 @@ fn render_row(
             .when(!entry.updated_at.trim().is_empty(), |row| {
                 row.child(super::common::format_date_ymd(&entry.updated_at))
             });
-        discovery_row(c, ("levilamina-row", index), compact, avatar,
+        discovery_row(c, SharedString::from(format!("levilamina-row-{id}")), compact, avatar,
             entry.name.clone().into(), hint, summary, stats, action)
     } else {
         let meta = mod_grid_meta(hint, if sort == ModSort::Stars { stars() } else { downloads() });
-        catalog::item_for(mode, c, ("levilamina-row", index), avatar,
+        catalog::item_for(mode, c, SharedString::from(format!("levilamina-row-{id}")), avatar,
             entry.name.clone().into(), summary, meta, action)
     }
-    .on_click(move |_, _, cx| open_catalog_entry(cx, index, &id, false))
+    .on_click(move |_, _, cx| open_catalog_entry(cx, &id, false))
 }
 
-fn open_catalog_entry(cx: &mut App, index: usize, id: &str, prepare: bool) {
+fn open_catalog_entry(cx: &mut App, id: &str, prepare: bool) {
     let entry = cx.read_global(|state: &DownloadPageState, _| {
         state
             .levilauncher_all_mods
-            .get(index)
-            .filter(|entry| entry.package_id == id)
+            .iter()
+            .find(|entry| entry.package_id == id)
             .cloned()
     });
     if let Some(entry) = entry {

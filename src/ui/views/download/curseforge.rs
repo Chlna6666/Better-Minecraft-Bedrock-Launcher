@@ -9,7 +9,6 @@ use crate::ui::hooks::local_versions::{LocalVersionsSnapshot, snapshot};
 use crate::ui::state::i18n::I18n;
 use crate::ui::theme::ThemeColors;
 use crate::ui::views::download::state::{DownloadPageState, DownloadTab, ResourceViewMode};
-use gpui::AnimationExt;
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use std::collections::HashMap;
@@ -28,6 +27,8 @@ mod install_dialog;
 mod modals;
 mod preview;
 mod results_state;
+mod page_cache;
+pub(super) use page_cache::PageCache;
 mod share_actions;
 
 /// Drop source-specific metadata and in-flight result generations after an API
@@ -47,6 +48,8 @@ pub(crate) fn on_api_source_changed(cx: &mut App) {
         state.curseforge_page_index = 0;
         state.curseforge_total_count = None;
         // A different endpoint is not a refresh of the same data source.
+        state.curseforge_visible_query = SharedString::default();
+        state.curseforge_pages.clear();
         state.curseforge_mods.clear();
         state.curseforge_results_list_seq = state.curseforge_results_list_seq.wrapping_add(1);
         state.curseforge_view_epoch = state.curseforge_view_epoch.wrapping_add(1);
@@ -64,8 +67,6 @@ pub(crate) use share_actions::{handle_clipboard_share_paste, render_share_import
 pub(super) use share_actions::production_share_import;
 
 
-const RESULT_CARD_STAGGER_MS: u64 = 18;
-const RESULT_CARD_ANIMATION_MS: u64 = 120;
 pub(super) const LIST_PAGE_SIZE: u32 = 6;
 const MAX_PAGE_SIZE: usize = 50;
 const RESULT_LOGO_CACHE_ITEMS: usize = MAX_PAGE_SIZE;
@@ -101,6 +102,7 @@ fn clamp_results_scroll(state: &DownloadPageState) {
         .set_offset(point(px(0.), clamped_offset_y));
 }
 
+#[derive(PartialEq)]
 struct ResultCardProps {
     mod_id: i32,
     title: SharedString,
@@ -110,6 +112,54 @@ struct ResultCardProps {
     logo_url: Option<SharedString>,
     download_count_label: SharedString,
     date_modified_label: SharedString,
+}
+
+#[derive(Clone, PartialEq)]
+struct CardAppearance {
+    mode: ResourceViewMode,
+    compact: bool,
+    colors: ThemeColors,
+    target: Option<SharedString>,
+}
+
+struct ResultCardView {
+    props: ResultCardProps,
+    appearance: CardAppearance,
+    cache: Entity<BoundedImageCache>,
+}
+
+impl Render for ResultCardView {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let a = &self.appearance;
+        render_result_card(a.mode, a.compact, &a.colors, &self.props, &self.cache, a.target.clone())
+    }
+}
+
+fn reconcile_views(
+    rows: &[Entity<ResultCardView>],
+    props: Vec<ResultCardProps>,
+    appearance: &CardAppearance,
+    cache: &Entity<BoundedImageCache>,
+    cx: &mut App,
+) -> Rc<[Entity<ResultCardView>]> {
+    let mut previous = rows.iter()
+        .map(|view| (view.read(cx).props.mod_id, view.clone()))
+        .collect::<HashMap<_, _>>();
+    props.into_iter().map(|props| {
+        if let Some(view) = previous.remove(&props.mod_id) {
+            let old = view.read(cx);
+            if old.props != props || &old.appearance != appearance {
+                view.update(cx, |row, cx| {
+                    row.props = props;
+                    row.appearance = appearance.clone();
+                    cx.notify();
+                });
+            }
+            view
+        } else {
+            cx.new(|_| ResultCardView { props, appearance: appearance.clone(), cache: cache.clone() })
+        }
+    }).collect::<Vec<_>>().into()
 }
 
 #[derive(PartialEq, Eq)]
@@ -183,7 +233,8 @@ pub(crate) struct ResourcePanelView {
     detail: detail::DetailNavigation,
     last: Option<ResourceSnapshot>,
     active: bool,
-    cached_page_card_props: Rc<[ResultCardProps]>,
+    rows: Rc<[Entity<ResultCardView>]>,
+    appearance: Option<CardAppearance>,
     result_logo_cache: Entity<BoundedImageCache>,
     signature: Option<(u64, u64, u64, usize)>,
     pending_resize: Option<(u32, Task<()>)>,
@@ -237,7 +288,8 @@ impl ResourcePanelView {
             detail: detail::DetailNavigation::default(),
             active: false,
             last: None,
-            cached_page_card_props: Rc::from([]),
+            rows: Rc::from([]),
+            appearance: None,
             signature: None,
             pending_resize: None,
             resize_request: None,
@@ -728,7 +780,6 @@ fn render_results_list(
     window: &mut Window,
     cx: &mut Context<ResourcePanelView>,
 ) -> Div {
-    let frame_now = window.animation_time();
     let i18n = cx.global::<I18n>().clone();
     let state = cx.global::<DownloadPageState>();
     let results_loading = state.curseforge_results_loading;
@@ -739,7 +790,6 @@ fn render_results_list(
         .or_else(|| state.curseforge_error.clone());
     let mode = state.catalog_view_modes[DownloadTab::ResourcePack.index()];
     let compact = window.viewport_size().width <= px(760.);
-    let results_transition_at = state.curseforge_results_transition_at;
     let failed_page_index = state.curseforge_failed_page_index;
     let signature = (
         state.curseforge_view_epoch,
@@ -747,11 +797,17 @@ fn render_results_list(
         state.curseforge_results_list_seq,
         state.curseforge_mods.len(),
     );
-    if this.signature != Some(signature) {
-        this.cached_page_card_props = build_result_card_props(state, &i18n).into();
+    let appearance = CardAppearance {
+        mode, compact, colors: *colors, target: default_install_target_for_results(cx),
+    };
+    if this.signature != Some(signature) || this.appearance.as_ref() != Some(&appearance) {
+        let props = build_result_card_props(state, &i18n);
+        this.rows = reconcile_views(&this.rows, props, &appearance, &this.result_logo_cache, cx);
+        this.appearance = Some(appearance);
         this.signature = Some(signature);
     }
-    let has_cached_cards = !this.cached_page_card_props.is_empty();
+    let state = cx.global::<DownloadPageState>();
+    let has_cached_cards = !this.rows.is_empty();
 
     let show_loading_overlay = results_loading && has_cached_cards;
 
@@ -777,21 +833,15 @@ fn render_results_list(
         ));
     }
 
-    let props = Rc::clone(&this.cached_page_card_props);
-    let row_count = props.len();
-    let row_colors = *colors;
-    let result_logo_cache = this.result_logo_cache.clone();
-    let default_install_target = default_install_target_for_results(cx);
+    let rows = Rc::clone(&this.rows);
+    let row_count = rows.len();
     let results_scroll = cx
         .global::<DownloadPageState>()
         .curseforge_results_scroll
         .clone();
     let scrollbar = Scrollbar::new("cf-results-scrollbar", &results_scroll, colors).transient();
     let list = if mode == ResourceViewMode::Grid {
-        let tiles = (0..row_count).map(|index| render_result_card(
-            mode, compact, &row_colors, &props[index], &result_logo_cache,
-            default_install_target.clone(), results_transition_at, frame_now, index,
-        ));
+        let tiles = rows.iter().cloned().map(IntoElement::into_any_element);
         div().id("curseforge-results-grid").size_full().min_h(px(0.)).min_w(px(0.))
             .overflow_y_scroll().scrollbar_width(px(0.)).track_scroll(&results_scroll)
             .child(catalog::layout_items(mode, catalog::grid_columns(window.viewport_size().width), tiles))
@@ -801,19 +851,7 @@ fn render_results_list(
     uniform_list_each(
         "curseforge-results-scroll",
         row_count,
-        move |index, _, _| {
-            render_result_card(
-                mode,
-                compact,
-                &row_colors,
-                &props[index],
-                &result_logo_cache,
-                default_install_target.clone(),
-                results_transition_at,
-                frame_now,
-                index,
-            )
-        },
+        move |index, _, _| rows[index].clone(),
     )
     .with_sizing_behavior(ListSizingBehavior::Auto)
     .with_item_height(px(catalog::DISCOVERY_ROW_HEIGHT))
@@ -897,22 +935,20 @@ fn render_result_card(
     props: &ResultCardProps,
     cache: &Entity<BoundedImageCache>,
     target: Option<SharedString>,
-    started: Option<Instant>,
-    now: Instant,
-    index: usize,
 ) -> AnyElement {
     let c = *colors;
     let id = props.mod_id;
     let key = id as usize;
     let placeholder = move || catalog::logo(&c, lucide_gpui::icon!(image)).into_any_element();
     let logo = props.logo_url.clone().map_or_else(placeholder, |url| {
-        img(url)
-            .image_cache(cache)
-            .size_full()
-            .object_fit(ObjectFit::Cover)
-            .with_loading(placeholder)
-            .with_fallback(placeholder)
-            .into_any_element()
+        catalog::Thumbnail {
+            cache: cache.clone(),
+            source: AssetLocation::Uri(url.to_string().into()),
+            edge: px(if mode == ResourceViewMode::Grid { 40. } else { 38. }),
+            radius: px(8.),
+            fit: ObjectFit::Cover,
+            placeholder,
+        }.into_any_element()
     });
     let byline = props.primary_tag_label.as_ref().map_or_else(
         || props.authors.clone(),
@@ -936,7 +972,7 @@ fn render_result_card(
         let detail = div().min_w(px(0.)).truncate().text_size(px(12.)).line_height(px(16.))
             .text_color(c.text_secondary).child(byline);
         selectable(&c, ("cf-resource", key))
-            .w_full().h(px(catalog::DISCOVERY_ROW_HEIGHT)).min_w(px(0.)).flex_none().px(px(9.))
+            .w_full().h(px(catalog::DISCOVERY_ROW_HEIGHT)).min_w(px(0.)).flex_none().px(px(10.))
             .flex().items_center().gap(px(if compact { 10. } else { 14. }))
             .border_b_1().border_color(c.border)
             .child(center().size(px(38.)).flex_none().rounded(px(8.)).overflow_hidden().child(logo))
@@ -958,54 +994,7 @@ fn render_result_card(
             modals::open_mod_page(id, cx)
         }
     });
-    if let Some(animation) = started.and_then(|at| result_card_animation(at, now, index)) {
-        card.with_visual_animation(("cf-result", key), animation)
-            .expect("row translation and opacity")
-            .into_any_element()
-    } else {
-        card.into_any_element()
-    }
-}
-
-fn result_card_animation(
-    started_at: Instant,
-    now: Instant,
-    visible_index: usize,
-) -> Option<Animation> {
-    let elapsed_ms = now
-        .saturating_duration_since(started_at)
-        .as_millis()
-        .min(u128::from(u64::MAX)) as u64;
-    let stagger_ms = (visible_index.min(5) as u64).saturating_mul(RESULT_CARD_STAGGER_MS);
-    let local_elapsed_ms = elapsed_ms.saturating_sub(stagger_ms);
-    if local_elapsed_ms >= RESULT_CARD_ANIMATION_MS {
-        return None;
-    }
-
-    let initial_progress = local_elapsed_ms as f32 / RESULT_CARD_ANIMATION_MS as f32;
-    let initial_eased = crate::ui::animation::ease_out_cubic(initial_progress);
-    let remaining_easing_range = 1.0 - initial_eased;
-    if remaining_easing_range <= f32::EPSILON {
-        return None;
-    }
-
-    let remaining_duration =
-        Duration::from_millis(RESULT_CARD_ANIMATION_MS.saturating_sub(local_elapsed_ms));
-    let remaining_delay = Duration::from_millis(stagger_ms.saturating_sub(elapsed_ms));
-    // Results should settle into their final row positions immediately. A
-    // second translation here made the list jump again when the request completed.
-    let initial_opacity = 0.68 + initial_eased * 0.32;
-    let animation = Animation::new(remaining_duration)
-        .delay(remaining_delay)
-        .fill_mode(FillMode::Both)
-        .with_easing(move |progress| {
-            let resumed_progress = initial_progress + progress * (1.0 - initial_progress);
-            ((crate::ui::animation::ease_out_cubic(resumed_progress) - initial_eased)
-                / remaining_easing_range)
-                .clamp(0.0, 1.0)
-        })
-        .with_property(AnimationProperty::opacity(initial_opacity, 1.0));
-    Some(animation)
+    card.into_any_element()
 }
 
 pub(super) fn current_page(state: &DownloadPageState) -> catalog::Page {

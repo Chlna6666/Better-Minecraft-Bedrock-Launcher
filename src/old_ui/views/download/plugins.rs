@@ -137,7 +137,7 @@ pub(super) fn render(
     let entries: Vec<_> = registry
         .catalog
         .iter()
-        .flat_map(|catalog| catalog.plugins.iter())
+        .flat_map(|catalog| catalog.plugins.iter().map(Arc::as_ref))
         .filter(|plugin| {
             query.is_empty()
                 || [
@@ -755,7 +755,7 @@ mod tests {
             let mut state = DownloadPageState::default();
             state.tab = DownloadTab::Plugin;
             let mut catalog = registry::Catalog::default();
-            catalog.plugins = vec![sample_plugin("first")].into();
+            catalog.plugins = vec![Arc::new(sample_plugin("first"))].into();
             state.plugin_catalog.catalog = Some(catalog);
             cx.set_global(state);
         });
@@ -778,7 +778,7 @@ mod tests {
         visual.update(|_, cx| {
             cx.update_global(|state: &mut DownloadPageState, _| {
                 state.plugin_catalog.catalog.as_mut().unwrap().plugins =
-                    vec![sample_plugin("first"), sample_plugin("second")].into();
+                    vec![Arc::new(sample_plugin("first")), Arc::new(sample_plugin("second"))].into();
             });
         });
         visual.simulate_resize(size(px(640.), px(460.)));

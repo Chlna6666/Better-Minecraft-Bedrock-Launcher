@@ -179,6 +179,27 @@ pub fn clear_cache() {
 
 /// Return the current catalog, coalescing concurrent loads. A refresh that
 /// arrives during I/O invalidates that result before it can be published.
+pub(crate) async fn cached_catalog() -> Option<LeviLaminaIndexResult> {
+    let cached = INDEX_CACHE.lock().unwrap_or_else(|e| e.into_inner()).index.clone();
+    if cached.is_some() { return cached; }
+    read_api_cache().await
+}
+
+/// Read a new public index even if the process/disk snapshot is still fresh.
+/// Keep the prior snapshot (including the disk copy) until success.
+pub(crate) async fn refresh_catalog() -> Result<LeviLaminaIndexResult, String> {
+    let _request = INDEX_REQUEST.lock().await;
+    loop {
+        let generation = INDEX_CACHE.lock().unwrap_or_else(|e| e.into_inner()).generation;
+        let index = fetch_levilamina_index().await?;
+        if INDEX_CACHE.lock().unwrap_or_else(|e| e.into_inner()).generation != generation { continue; }
+        write_api_cache(index.clone()).await;
+        if INDEX_CACHE.lock().unwrap_or_else(|e| e.into_inner()).publish(generation, index.clone()) {
+            return Ok(index);
+        }
+    }
+}
+
 pub async fn package_index() -> Result<LeviLaminaIndexResult, String> {
     let _request = INDEX_REQUEST.lock().await;
     loop {

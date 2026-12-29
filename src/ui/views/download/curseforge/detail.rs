@@ -173,18 +173,7 @@ impl DetailNavigation {
             "CurseForge".into()
         };
         let go_back = behavior.clone();
-        let back = ghost_control(colors, "cf-project-back")
-            .h(px(36.))
-            .px(px(9.))
-            .gap(px(7.))
-            .rounded(px(10.))
-            .text_color(colors.text_secondary)
-            .child(themed_icon(
-                lucide_gpui::icon!(chevron_left),
-                14.,
-                colors.text_secondary,
-            ))
-            .child(back_label)
+        let back = crate::ui::components::button::back_link(colors, "cf-project-back", back_label)
             .on_click(move |_, _, cx| go_back.back(cx));
         let make_tab = |key, label, tab| {
             let action = behavior.clone();

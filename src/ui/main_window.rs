@@ -1111,114 +1111,70 @@ impl MainWindowView {
     }
 
     fn ensure_download_page_loaded(&mut self, force_refresh: bool, cx: &mut Context<Self>) {
+        use crate::ui::views::download::state::{DownloadPageState, DownloadRemoteVersion};
         self.ensure_downloads_index(cx);
-
-        let (loaded, loading, has_error) = {
-            let s: &crate::ui::views::download::state::DownloadPageState =
-                cx.global::<crate::ui::views::download::state::DownloadPageState>();
-            (s.loaded, s.loading, s.error.is_some())
-        };
-        if loading {
-            if force_refresh {
-                cx.update_global(
-                    |s: &mut crate::ui::views::download::state::DownloadPageState, _cx| {
-                        s.force_refresh_next = true;
-                    },
-                );
-            }
-            return;
-        }
-        if (loaded || has_error) && !force_refresh {
-            return;
-        }
-
-        let request_id = cx.update_global(
-            |s: &mut crate::ui::views::download::state::DownloadPageState, _cx| {
-                s.loading = true;
-                s.error = None;
-                s.force_refresh_next = false;
-                s.versions_request_id = s.versions_request_id.wrapping_add(1);
-                s.versions_request_id
-            },
-        );
-        self.notify_download_page(cx);
-
-        let load_task = gpui_tokio::Tokio::spawn_result(cx, async move {
-            let remote = remote_versions::load(force_refresh).await?;
-            let versions = remote
-                .into_iter()
-                .map(
-                    |v| crate::ui::views::download::state::DownloadRemoteVersion {
-                        version: SharedString::from(v.version),
-                        date: v.date.map(SharedString::from),
-                        package_version: v.package_version.map(SharedString::from),
-                        package_id: SharedString::from(v.package_id),
-                        version_type: v.version_type,
-                        build_type: SharedString::from(v.build_type),
-                        archival_status: v.archival_status,
-                        meta_present: v.meta_present,
-                        md5: v.md5.map(SharedString::from),
-                        is_gdk: v.is_gdk,
-                    },
-                )
-                .collect::<Vec<_>>();
-            Ok::<_, anyhow::Error>(versions)
+        let source = remote_versions::configured_source();
+        let source_key = remote_versions::source_digest(&source);
+        let now = std::time::Instant::now();
+        let (loading, due, same_source, loaded) = cx.read_global(|s: &DownloadPageState, _| {
+            (s.loading, s.versions_clock.due(now), s.versions_source == source_key, s.loaded)
         });
+        if same_source && (loading || (!force_refresh && !due)) { return; }
 
-        let download_page_view = self.download_page_view.as_ref().map(Entity::downgrade);
-        cx.spawn(async move |handle, cx| {
-            let result = load_task.await;
-
-            match result {
-                Ok(versions) => {
-                    let (applied, refresh_again) = cx.update_global(
-                        |s: &mut crate::ui::views::download::state::DownloadPageState, _cx| {
-                            if s.versions_request_id != request_id {
-                                return (false, false);
-                            }
-                            let refresh_again = s.force_refresh_next;
-                            s.versions = versions;
-                            s.local_path_by_package.clear();
-                            s.loaded = true;
-                            s.loading = false;
-                            s.error = None;
-                            s.force_refresh_next = false;
-                            (true, refresh_again)
-                        },
-                    )?;
-                    if applied {
-                        if let Some(view) = &download_page_view {
-                            notify_weak_view(view, cx)?;
-                        }
-                        if refresh_again {
-                            handle.update(cx, |this, cx| {
-                                this.ensure_download_page_loaded(true, cx);
-                            })?;
-                        }
-                    }
-                }
-                Err(e) => {
-                    let applied = cx.update_global(
-                        |s: &mut crate::ui::views::download::state::DownloadPageState, _cx| {
-                            if s.versions_request_id != request_id {
-                                return false;
-                            }
-                            s.loading = false;
-                            s.error = Some(SharedString::from(e.to_string()));
-                            true
-                        },
-                    )?;
-                    if applied {
-                        if let Some(view) = &download_page_view {
-                            notify_weak_view(view, cx)?;
-                        }
-                    }
-                }
+        let generation = cx.update_global(|s: &mut DownloadPageState, _| {
+            if !same_source {
+                s.versions_source = source_key;
+                s.versions.clear();
+                s.loaded = false;
+                s.versions_revision = s.versions_revision.wrapping_add(1);
+                s.set_page_index(0);
             }
-
+            s.loading = true;
+            s.error = None;
+            s.force_refresh_next = false;
+            s.versions_request_id = s.versions_request_id.wrapping_add(1);
+            s.versions_clock.begin(now)
+        });
+        fn convert(remote: Vec<remote_versions::RemoteMinecraftVersion>) -> Vec<DownloadRemoteVersion> {
+            remote.into_iter().map(|v| DownloadRemoteVersion {
+                version: v.version.into(), date: v.date.map(Into::into),
+                package_version: v.package_version.map(Into::into),
+                package_id: v.package_id.into(), version_type: v.version_type,
+                build_type: v.build_type.into(), archival_status: v.archival_status,
+                meta_present: v.meta_present, md5: v.md5.map(Into::into), is_gdk: v.is_gdk,
+            }).collect()
+        }
+        let cached = (!loaded || !same_source).then(|| {
+            let source = source.clone();
+            gpui_tokio::Tokio::spawn_result(cx, async move {
+                Ok(remote_versions::cached_catalog(&source).await.map(convert))
+            })
+        });
+        let load = gpui_tokio::Tokio::spawn_result(cx, async move {
+            remote_versions::load_source(&source, true).await.map(convert)
+        });
+        cx.spawn(async move |_, cx| {
+            if let Some(cached) = cached
+                && let Ok(Some(rows)) = cached.await
+            {
+                let _ = cx.update_global(|s: &mut DownloadPageState, _| {
+                    if s.versions_clock.accepts(generation) && !s.loaded {
+                        s.publish_versions(rows);
+                    }
+                });
+            }
+            let result = load.await;
+            let _ = cx.update_global(|s: &mut DownloadPageState, _| {
+                if !s.versions_clock.accepts(generation) { return; }
+                s.versions_clock.complete(generation, std::time::Instant::now());
+                s.loading = false;
+                match result {
+                    Ok(rows) => s.publish_versions(rows),
+                    Err(error) => s.error = Some(error.to_string().into()),
+                }
+            });
             Ok::<(), anyhow::Error>(())
-        })
-        .detach();
+        }).detach();
     }
 
     fn ensure_curseforge_loaded(&mut self, cx: &mut Context<Self>) {
@@ -1598,15 +1554,14 @@ impl MainWindowView {
                     return;
                 }
 
-                let (tab, force_refresh_next, loading) = cx.read_global(
+                let (tab, force_refresh_next) = cx.read_global(
                     |s: &crate::ui::views::download::state::DownloadPageState, _cx| {
-                        (s.tab, s.force_refresh_next, s.loading)
+                        (s.tab, s.force_refresh_next)
                     },
                 );
 
                 if tab != crate::ui::views::download::state::DownloadTab::Game
                     || !force_refresh_next
-                    || loading
                 {
                     return;
                 }
@@ -1637,6 +1592,7 @@ impl MainWindowView {
                     let query = input.read(cx).value();
                     cx.update_global(|s: &mut crate::ui::views::download::state::DownloadPageState, cx| {
                         if matches!(s.tab, crate::ui::views::download::state::DownloadTab::ResourcePack) {
+                            s.cancel_curseforge_prefetch();
                             s.curseforge_search_commit_task.take();
                             s.curseforge_search_commit_seq =
                                 s.curseforge_search_commit_seq.wrapping_add(1);

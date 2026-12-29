@@ -1,5 +1,5 @@
 use crate::core::native_mods::{NativeModEntry, NativeModInstallRequest};
-use crate::ui::components::button::{ghost_button, primary_button};
+use crate::ui::components::button::{back_link, primary_button};
 use crate::ui::components::icon::themed_icon;
 use crate::ui::components::tabs::{TabItem, Tabs};
 use crate::ui::components::dropdown::{Dropdown, DropdownOption};
@@ -43,10 +43,8 @@ pub(super) fn render_project(
     let project = state.native_mod_project.as_ref()?;
     let entry = &project.entry;
     let id = entry.id.clone();
-    let back = ghost_button(c, "native-project-back", "")
+    let back = back_link(c, "native-project-back", t!("CurseForge.back_to_list"))
         .debug_selector(|| "native-project-back".to_string())
-        .child(themed_icon(lucide_gpui::icon!(arrow_left), 17., c.text_primary))
-        .child(t!("CurseForge.back_to_list"))
         .on_click(|_, _, cx| { close_project(cx); });
     let compact = window.viewport_size().width <= px(760.);
     let lead = super::mods::project_lead(
@@ -121,14 +119,14 @@ pub(super) fn render_project(
 }
 
 
-pub(super) fn row(mode: super::state::ResourceViewMode, compact: bool, c: &ThemeColors, entry: &NativeModEntry, index: usize) -> Stateful<Div> {
+pub(super) fn row(mode: super::state::ResourceViewMode, compact: bool, c: &ThemeColors, entry: &NativeModEntry) -> Stateful<Div> {
     let open = |id: String, install| {
         move |cx: &mut App| {
             if let Some(entry) = cx
                 .global::<DownloadPageState>()
                 .native_mods
-                .get(index)
-                .filter(|e| e.id == id)
+                .iter()
+                .find(|e| e.id == id)
                 .cloned()
             {
                 if install { open_modal(entry, None, cx); }
@@ -139,7 +137,7 @@ pub(super) fn row(mode: super::state::ResourceViewMode, compact: bool, c: &Theme
     let details = open(entry.id.clone(), false);
     let install = open(entry.id.clone(), true);
     let icon = super::catalog::logo(c, lucide_gpui::icon!(puzzle));
-    let action = super::catalog::install(c, ("native-install", index)).on_click(move |_, _, cx| {
+    let action = super::catalog::install(c, SharedString::from(format!("native-install-{}", entry.id))).on_click(move |_, _, cx| {
         cx.stop_propagation();
         install(cx);
     });
@@ -166,11 +164,11 @@ pub(super) fn row(mode: super::state::ResourceViewMode, compact: bool, c: &Theme
     };
     let files = super::mods::mod_metric(c, lucide_gpui::icon!(files), entry.files.len() as u64);
     if mode == super::state::ResourceViewMode::List {
-        super::mods::discovery_row(c, ("native-mod", index), compact, icon, entry.name.clone().into(),
+        super::mods::discovery_row(c, SharedString::from(format!("native-mod-{}", entry.id)), compact, icon, entry.name.clone().into(),
             hint, summary, files, action)
     } else {
         let meta = super::mods::mod_grid_meta(hint, files);
-        super::catalog::item_for(mode, c, ("native-mod", index), icon, entry.name.clone().into(),
+        super::catalog::item_for(mode, c, SharedString::from(format!("native-mod-{}", entry.id)), icon, entry.name.clone().into(),
             summary, meta, action)
     }
     .on_click(move |_, _, cx| details(cx))

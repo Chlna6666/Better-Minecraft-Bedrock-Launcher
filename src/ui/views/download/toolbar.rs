@@ -35,7 +35,7 @@ pub(super) fn render_toolbar(
         .when(stack_search, |search| search.w_full())
         .when(!stack_search, |search| search.w(search_width(viewport_width)));
     #[cfg(test)]
-    let search = search.child(tests::observe_geometry(true));
+    let search = search.debug_selector(|| "catalog-toolbar-search".to_owned());
 
     v_stack()
         .relative()
@@ -196,7 +196,7 @@ pub(crate) fn select_tab(tab: DownloadTab, window: &mut Window, cx: &mut App) {
         match tab {
             DownloadTab::Game => {
                 cx.update_global(|s: &mut DownloadPageState, _cx| {
-                    if !s.loaded && !s.loading {
+                    if (!s.loading && s.versions_clock.due(std::time::Instant::now())) || s.versions_source != crate::core::minecraft::remote_versions::configured_source_key() {
                         s.force_refresh_next = true;
                     }
                 });
@@ -205,6 +205,13 @@ pub(crate) fn select_tab(tab: DownloadTab, window: &mut Window, cx: &mut App) {
                 cx.update_global(|s: &mut DownloadPageState, _cx| {
                     if !s.curseforge_loaded && !s.curseforge_loading {
                         s.curseforge_invalidate_seq = s.curseforge_invalidate_seq.wrapping_add(1);
+                    }
+                });
+                // Entering the tab is a revalidation trigger. If a request
+                // is running, keep it; otherwise let the cache freshness decide.
+                cx.update_global(|s: &mut DownloadPageState, _| {
+                    if s.curseforge_results_abort_handle.is_none() && s.curseforge_pending_page_index.is_none() {
+                        s.curseforge_last_query_key = SharedString::default();
                     }
                 });
                 super::curseforge::ensure_results_loaded(cx);
@@ -229,6 +236,7 @@ fn switch_search(state: &mut DownloadPageState, tab: DownloadTab, draft: SharedS
     state.catalog_searches[state.tab.index()] = draft;
     if state.tab == DownloadTab::ResourcePack {
         state.curseforge_share_import = None;
+        state.cancel_curseforge_prefetch();
         state.curseforge_search_commit_task.take();
         state.curseforge_search_commit_seq = state.curseforge_search_commit_seq.wrapping_add(1);
     }
@@ -273,6 +281,7 @@ fn render_toolbar_controls(
                 || state.curseforge_search_commit_task.is_some()
                 || state.curseforge_loading
                 || state.curseforge_results_loading
+                || state.curseforge_results_abort_handle.is_some()
                 || state.curseforge_pending_page_index.is_some()
                 || state.curseforge_page_commit_task.is_some()
         }
@@ -339,22 +348,18 @@ fn render_toolbar_controls(
         .hover_fill(colors.surface_hover)
         .spinning(refresh_disabled)
         .disabled(refresh_disabled)
-        .on_click(|_ev, window, cx: &mut App| {
+        .on_click(|_ev, _window, cx: &mut App| {
             let refreshed_tab = cx.read_global(|s: &DownloadPageState, _cx| s.tab);
             if refreshed_tab == DownloadTab::Plugin {
                 super::plugins::load(cx, true);
                 return;
             }
             if refreshed_tab == DownloadTab::Mod {
-                crate::core::levilamina::support::clear_cache();
                 let native_source = cx.read_global(|state: &DownloadPageState, _cx| {
                     state.levilauncher_selected_loader == "native"
                 });
-                if native_source {
-                    crate::core::native_mods::clear_cache();
-                } else {
-                    crate::core::levilamina::clear_cache();
-                }
+                super::load_mod_catalog(native_source, true, cx);
+                return;
             }
             cx.update_global(|s: &mut DownloadPageState, cx| match s.tab {
                 DownloadTab::Plugin => {}
@@ -369,41 +374,17 @@ fn render_toolbar_controls(
                     s.curseforge_loaded = false;
                     s.curseforge_loading = false;
                     s.curseforge_error = None;
-                    // Metadata is replaced only on a successful refresh.
-                    s.curseforge_page_index = 0;
+                    // Explicit retry bypasses freshness; keep rendered rows until success.
+                    s.curseforge_pages.clear();
+                    // Retry the visible page. Do not jump to page one on a failed revalidation.
                     s.curseforge_last_query_key = SharedString::from("");
                     s.curseforge_results_error = None;
                     s.curseforge_results_loading = true;
                     // The results commit owns the scroll reset.
                 }
-                DownloadTab::Mod => {
-                    if s.levilauncher_selected_loader == "native" {
-                        s.native_mods_loaded = false;
-                        s.native_mods_loading = false;
-                        s.native_mods_error = None;
-                        s.native_mods.clear();
-                    } else {
-                        s.levilauncher_loaded = false;
-                        s.levilauncher_loading = false;
-                        s.levilauncher_error = None;
-                        s.levilauncher_all_mods.clear();
-                    }
-                    s.reset_mod_pagination();
-                }
+                DownloadTab::Mod => {}
             });
-            if refreshed_tab == DownloadTab::Mod {
-                window.on_next_frame(|_window, cx| {
-                    super::ensure_levilamina_support_loaded(cx);
-                    let native_source = cx.read_global(|state: &DownloadPageState, _cx| {
-                        state.levilauncher_selected_loader == "native"
-                    });
-                    if native_source {
-                        super::ensure_native_mods_loaded(cx);
-                    } else {
-                        super::ensure_levilauncher_loaded(cx);
-                    }
-                });
-            }
+
         })
         .into_any_element();
 
@@ -427,6 +408,7 @@ fn render_toolbar_controls(
                 .child(super::plugins::category_picker(colors, state))
                 .child(super::plugins::publisher_picker(colors, state))
                 .child(sort_control(colors, state));
+            actions = actions.child(crate::ui::window::import::plugin::button(colors, "catalog-plugin-import-local"));
         }
         DownloadTab::Game => {
             row = row.child(channel_picker(colors, state)).child(loader_filter);
@@ -640,7 +622,7 @@ fn render_toolbar_controls(
         })
         .when(retry_visible, |actions| actions.child(refresh));
     #[cfg(test)]
-    let auxiliary = auxiliary.child(tests::observe_geometry(false));
+    let auxiliary = auxiliary.child(tests::observe_actions());
     h_stack()
         .w_full()
         .min_w(px(0.))
@@ -901,30 +883,19 @@ mod tests {
     struct ToolbarGeometry {
         toolbar: Option<Bounds<Pixels>>,
         tabs: Option<Bounds<Pixels>>,
-        search: Option<Bounds<Pixels>>,
         actions: Option<Bounds<Pixels>>,
     }
 
     impl Global for ToolbarGeometry {}
 
     // Test-only bounds observations: no additional production observers.
-    pub(super) fn observe_geometry(search: bool) -> BoundsObserver {
+    pub(super) fn observe_actions() -> BoundsObserver {
         bounds_observer(move |bounds, _window, cx| {
             let Some(geometry) = cx.try_global::<ToolbarGeometry>() else {
                 return;
             };
-            let previous = if search {
-                geometry.search
-            } else {
-                geometry.actions
-            };
-            if previous != Some(bounds) {
-                let geometry = cx.global_mut::<ToolbarGeometry>();
-                if search {
-                    geometry.search = Some(bounds);
-                } else {
-                    geometry.actions = Some(bounds);
-                }
+            if geometry.actions != Some(bounds) {
+                cx.global_mut::<ToolbarGeometry>().actions = Some(bounds);
             }
         })
         .absolute()
@@ -979,11 +950,15 @@ mod tests {
                     probe.0.tab = tab;
                     cx.notify();
                 });
+                // Measure the search control itself, not a child inset by its border.
+                let search = visual.debug_bounds("catalog-toolbar-search").unwrap();
+                let import = visual.debug_bounds("catalog-plugin-import-local");
+                assert_eq!(import.is_some(), tab == DownloadTab::Plugin);
+                if let Some(button) = import { assert!(button.left() >= px(0.) && button.right() <= px(width)); }
                 visual.update(|_, cx| {
                     let geometry = cx.global::<ToolbarGeometry>();
                     let toolbar = geometry.toolbar.unwrap();
                     let tabs = geometry.tabs.unwrap();
-                    let search = geometry.search.unwrap();
                     let actions = geometry.actions.unwrap();
                     let tolerance = px(1. / scale);
                     let close = |actual: Pixels, expected: Pixels| {

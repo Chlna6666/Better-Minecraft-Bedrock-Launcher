@@ -35,11 +35,11 @@ static READMES: Mutex<VecDeque<CachedReadme>> = Mutex::new(VecDeque::new());
 #[derive(Clone, Default)]
 pub(crate) struct Catalog {
     revision: String,
-    pages: BTreeMap<String, Arc<Vec<Plugin>>>,
-    pub(crate) plugins: Arc<[Plugin]>,
+    pages: BTreeMap<String, Arc<Vec<Arc<Plugin>>>>,
+    pub(crate) plugins: Arc<[Arc<Plugin>]>,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 pub(crate) struct Plugin {
     pub(crate) id: String,
     pub(crate) name: String,
@@ -61,7 +61,7 @@ pub(crate) struct Plugin {
     pub(crate) icon: Option<Icon>,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 pub(crate) struct Icon {
     path: String,
     sha256: String,
@@ -134,6 +134,11 @@ enum Source {
     Other,
 }
 
+fn retained_plugin(old_rows: &BTreeMap<&str, Arc<Plugin>>, plugin: Plugin) -> Arc<Plugin> {
+    old_rows.get(plugin.id.as_str()).filter(|old| old.as_ref() == &plugin)
+        .map(|old| (*old).clone()).unwrap_or_else(|| Arc::new(plugin))
+}
+
 pub(crate) async fn catalog(previous: Catalog) -> Result<Catalog, String> {
     let client = crate::http::proxy::clients::client().map_err(|error| error.to_string())?;
     let index: Index = decode(&fetch(&client, "/v1/index.json", MAX_INDEX_BYTES).await?)?;
@@ -147,10 +152,12 @@ pub(crate) async fn catalog(previous: Catalog) -> Result<Catalog, String> {
     if index.revision == previous.revision {
         return Ok(previous);
     }
+    let old_rows = previous.plugins.iter().map(|plugin| (plugin.id.as_str(), plugin.clone())).collect::<BTreeMap<_, _>>();
     let pages: Vec<_> = futures::stream::iter(index.pages.into_iter().enumerate())
         .map(|(number, descriptor)| {
             let client = &client;
             let cached = previous.pages.get(&descriptor.sha256).cloned();
+            let old_rows = &old_rows;
             async move {
                 let PageRef {
                     page,
@@ -179,7 +186,7 @@ pub(crate) async fn catalog(previous: Catalog) -> Result<Catalog, String> {
                     if data.schema_version != 1 || data.page != page || data.total < count {
                         return Err("插件目录分页与索引不符".into());
                     }
-                    Arc::new(data.plugins)
+                    Arc::new(data.plugins.into_iter().map(|plugin| retained_plugin(old_rows, plugin)).collect())
                 };
                 if entries.len() != count {
                     return Err("插件目录分页数量不符".into());
@@ -339,5 +346,27 @@ mod tests {
         assert_eq!(plugin.tags, ["networking", "p2p"]);
         assert_eq!(plugin.package_download_count, Some(0));
         assert_eq!(plugin.github_star_count, Some(17));
+    }
+}
+
+#[cfg(test)]
+mod retained_plugin_tests {
+    use super::*;
+    fn plugin(id: &str, name: &str) -> Plugin {
+        Plugin { id: id.into(), name: name.into(), description: String::new(), publisher: "fixture".into(),
+            status: "community".into(), category: None, version: "1".into(),
+            package_download_count: None, github_star_count: None, tags: vec![], icon: None }
+    }
+    #[test]
+    fn modified_page_shares_unchanged_projects_by_id() {
+        let a = Arc::new(plugin("a","A"));
+        let b = Arc::new(plugin("b","B"));
+        let old = BTreeMap::from([("a", a.clone()), ("b", b.clone())]);
+        let same_b = retained_plugin(&old, plugin("b","B"));
+        let changed_a = retained_plugin(&old, plugin("a","new"));
+        let new_c = retained_plugin(&old, plugin("c","C"));
+        assert!(Arc::ptr_eq(&same_b, &b));
+        assert!(!Arc::ptr_eq(&changed_a, &a));
+        assert_eq!(new_c.id, "c");
     }
 }

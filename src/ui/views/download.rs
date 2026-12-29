@@ -9,7 +9,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use tracing::warn;
 
-mod catalog;
+pub(crate) mod catalog;
 mod common;
 pub(crate) mod curseforge;
 mod game;
@@ -89,7 +89,7 @@ fn build_game_panel_observe_signature(state: &DownloadPageState) -> GamePanelObs
         channel_filter: state.channel_filter,
         loader_filter: state.loader_filter,
         sort_by_date: state.sort_by_date,
-        request: state.versions_request_id,
+        request: state.versions_revision,
         page_index: state.page_index,
         page_size: state.page_size,
         local_file_count: state.local_files.len(),
@@ -393,6 +393,7 @@ pub struct DownloadPageView {
     curseforge_resource_panel: Entity<curseforge::ResourcePanelView>,
     game_panel_view: Option<Entity<game::DownloadGamePanelView>>,
     mod_panel_cache: mods::ModPanelRenderCache,
+    plugin_panel_cache: plugins::RenderCache,
     mod_image_cache: Entity<BoundedImageCache>,
     secondary_prefetch_scheduled: bool,
     last_observed_tab: DownloadTab,
@@ -441,7 +442,7 @@ impl CurseForgeToolbarSignature {
             searching: !s.search_query.trim().is_empty(),
             invalidating: s.curseforge_invalidate_task.is_some(),
             search_pending: s.curseforge_search_commit_task.is_some(),
-            results_loading: s.curseforge_results_loading,
+            results_loading: s.curseforge_results_loading || s.curseforge_results_abort_handle.is_some(),
             page_commit: s.curseforge_page_commit_task.is_some(),
             page_pending: s.curseforge_pending_page_index.is_some(),
         }
@@ -563,6 +564,7 @@ impl DownloadPageView {
             curseforge_resource_panel: cx.new(curseforge::ResourcePanelView::new),
             game_panel_view,
             mod_panel_cache: mods::ModPanelRenderCache::default(),
+            plugin_panel_cache: Default::default(),
             mod_image_cache,
             secondary_prefetch_scheduled: false,
             last_observed_tab,
@@ -717,6 +719,7 @@ impl Render for DownloadPageView {
                 &self.curseforge_resource_panel,
                 game_panel_view.as_ref(),
                 &mut self.mod_panel_cache,
+                &mut self.plugin_panel_cache,
                 &self.mod_image_cache,
             ))
             .children(page_jump)
@@ -730,6 +733,7 @@ pub(super) fn render_download_page(
     curseforge_resource_panel: &Entity<curseforge::ResourcePanelView>,
     game_panel_view: Option<&Entity<game::DownloadGamePanelView>>,
     mod_panel_cache: &mut mods::ModPanelRenderCache,
+    plugin_panel_cache: &mut plugins::RenderCache,
     mod_image_cache: &Entity<BoundedImageCache>,
 ) -> impl IntoElement {
     let state = cx.global::<DownloadPageState>();
@@ -751,7 +755,7 @@ pub(super) fn render_download_page(
             .map(IntoElement::into_any_element)
             .unwrap_or_else(|| div().size_full().into_any_element()),
         DownloadTab::ResourcePack => curseforge_resource_panel.clone().into_any_element(),
-        DownloadTab::Plugin => plugins::render_panel(&colors, window, cx, mod_image_cache),
+        DownloadTab::Plugin => plugins::render_panel(&colors, window, cx, mod_image_cache, plugin_panel_cache),
         DownloadTab::Mod => mods::render_mod_panel(cx, window, &colors, mod_panel_cache, mod_image_cache),
     };
 
@@ -887,86 +891,113 @@ fn merge_support_loader_versions(state: &mut DownloadPageState) {
     });
 }
 
-pub fn ensure_levilauncher_loaded(cx: &mut App) {
-    let (loaded, loading) = cx
-        .read_global(|s: &DownloadPageState, _cx| (s.levilauncher_loaded, s.levilauncher_loading));
-    if loaded || loading {
-        return;
+fn publish_levi_catalog(s: &mut DownloadPageState, data: crate::core::levilamina::LeviLaminaIndexResult) {
+    let old_versions = std::mem::take(&mut s.levilauncher_loader_versions);
+    s.levilauncher_loader_versions = data.loader_versions.into_iter().map(SharedString::from).collect();
+    merge_support_loader_versions(s);
+    if catalog::cache::reconcile(&mut s.levilauncher_all_mods, data.client_mods, |row| row.package_id.clone())
+        || s.levilauncher_loader_versions != old_versions
+    {
+        s.levilauncher_catalog_revision = s.levilauncher_catalog_revision.wrapping_add(1);
     }
+    s.levilauncher_loaded = true;
+}
 
-    cx.update_global(|s: &mut DownloadPageState, _cx| {
-        s.levilauncher_loading = true;
-        s.levilauncher_error = None;
-    });
-
-    let load_task = gpui_tokio::Tokio::spawn_result(cx, async {
-        crate::core::levilamina::package_index()
-            .await
-            .map_err(anyhow::Error::msg)
-    });
-    cx.spawn(async move |cx| {
-        let result = load_task.await;
-        let _ = cx.update_global(|s: &mut DownloadPageState, _cx| {
-            s.levilauncher_loading = false;
-            match result {
-                Ok(data) => {
-                    s.levilauncher_loaded = true;
-                    s.levilauncher_loader_versions = data
-                        .loader_versions
-                        .into_iter()
-                        .map(SharedString::from)
-                        .collect();
-                    s.levilauncher_all_mods = data.client_mods;
-                    s.levilauncher_catalog_revision =
-                        s.levilauncher_catalog_revision.wrapping_add(1);
-                    merge_support_loader_versions(s);
-                }
-                Err(err) => {
-                    s.levilauncher_loaded = false;
-                    s.levilauncher_error = Some(SharedString::from(err.to_string()));
-                }
-            }
-        });
-    })
-    .detach();
+pub fn ensure_levilauncher_loaded(cx: &mut App) {
+    load_mod_catalog(false, false, cx);
 }
 
 pub fn ensure_native_mods_loaded(cx: &mut App) {
-    let (loaded, loading) = cx.read_global(|state: &DownloadPageState, _cx| {
-        (state.native_mods_loaded, state.native_mods_loading)
-    });
-    if loaded || loading {
-        return;
-    }
+    load_mod_catalog(true, false, cx);
+}
 
-    cx.update_global(|state: &mut DownloadPageState, _cx| {
-        state.native_mods_loading = true;
-        state.native_mods_error = None;
+pub(super) fn load_mod_catalog(native: bool, refresh: bool, cx: &mut App) {
+    let now = std::time::Instant::now();
+    let (loading, due, loaded) = cx.read_global(|s: &DownloadPageState, _| {
+        if native {
+            (s.native_mods_loading, s.native_clock.due(now), s.native_mods_loaded)
+        } else {
+            (s.levilauncher_loading, s.levi_clock.due(now), s.levilauncher_loaded)
+        }
     });
-    let load_task = gpui_tokio::Tokio::spawn_result(cx, async {
-        crate::core::native_mods::package_index()
-            .await
-            .map_err(anyhow::Error::msg)
+    if loading || (!refresh && !due) { return; }
+    let generation = cx.update_global(|s: &mut DownloadPageState, _| {
+        if native {
+            s.native_mods_loading = true;
+            s.native_mods_error = None;
+            s.native_clock.begin(now)
+        } else {
+            s.levilauncher_loading = true;
+            s.levilauncher_error = None;
+            s.levi_clock.begin(now)
+        }
     });
-    cx.spawn(async move |cx| {
-        let result = load_task.await;
-        let _ = cx.update_global(|state: &mut DownloadPageState, _cx| {
-            state.native_mods_loading = false;
-            match result {
-                Ok(entries) => {
-                    state.native_mods_loaded = true;
-                    state.native_mods = entries;
-                    state.levilauncher_catalog_revision =
-                        state.levilauncher_catalog_revision.wrapping_add(1);
-                }
-                Err(error) => {
-                    state.native_mods_loaded = false;
-                    state.native_mods_error = Some(SharedString::from(error.to_string()));
-                }
-            }
+    if native {
+        let cached = (!loaded && !refresh).then(|| gpui_tokio::Tokio::spawn_result(cx, async {
+            Ok(crate::core::native_mods::cached_catalog().await)
+        }));
+        let load = gpui_tokio::Tokio::spawn_result(cx, async {
+            crate::core::native_mods::refresh_catalog().await.map_err(anyhow::Error::msg)
         });
-    })
-    .detach();
+        cx.spawn(async move |cx| {
+            // Both tasks are started already. Publish disk data first (if
+            // present), then the authoritative network result or failure.
+            if let Some(cached) = cached
+                && let Ok(Some(entries)) = cached.await
+            {
+                let _ = cx.update_global(|s: &mut DownloadPageState, _| {
+                    if s.native_clock.accepts(generation) && !s.native_mods_loaded {
+                        publish_native_catalog(s, entries);
+                    }
+                });
+            }
+            let result = load.await;
+            let _ = cx.update_global(|s: &mut DownloadPageState, _| {
+                if !s.native_clock.accepts(generation) { return; }
+                s.native_clock.complete(generation, std::time::Instant::now());
+                s.native_mods_loading = false;
+                match result {
+                    Ok(entries) => publish_native_catalog(s, entries),
+                    Err(error) => s.native_mods_error = Some(error.to_string().into()),
+                }
+            });
+        }).detach();
+    } else {
+        let cached = (!loaded && !refresh).then(|| gpui_tokio::Tokio::spawn_result(cx, async {
+            Ok(crate::core::levilamina::cached_catalog().await)
+        }));
+        let load = gpui_tokio::Tokio::spawn_result(cx, async {
+            crate::core::levilamina::refresh_catalog().await.map_err(anyhow::Error::msg)
+        });
+        cx.spawn(async move |cx| {
+            if let Some(cached) = cached
+                && let Ok(Some(index)) = cached.await
+            {
+                let _ = cx.update_global(|s: &mut DownloadPageState, _| {
+                    if s.levi_clock.accepts(generation) && !s.levilauncher_loaded {
+                        publish_levi_catalog(s, index);
+                    }
+                });
+            }
+            let result = load.await;
+            let _ = cx.update_global(|s: &mut DownloadPageState, _| {
+                if !s.levi_clock.accepts(generation) { return; }
+                s.levi_clock.complete(generation, std::time::Instant::now());
+                s.levilauncher_loading = false;
+                match result {
+                    Ok(data) => publish_levi_catalog(s, data),
+                    Err(error) => s.levilauncher_error = Some(error.to_string().into()),
+                }
+            });
+        }).detach();
+    }
+}
+
+fn publish_native_catalog(s: &mut DownloadPageState, entries: Vec<crate::core::native_mods::NativeModEntry>) {
+    if catalog::cache::reconcile(&mut s.native_mods, entries, |row| row.id.clone()) {
+        s.levilauncher_catalog_revision = s.levilauncher_catalog_revision.wrapping_add(1);
+    }
+    s.native_mods_loaded = true;
 }
 
 pub fn ensure_levilamina_support_loaded(cx: &mut App) {
@@ -1013,4 +1044,66 @@ pub fn ensure_levilamina_support_loaded(cx: &mut App) {
         }
     })
     .detach();
+}
+
+#[cfg(test)]
+mod catalog_swr_tests {
+    use super::*;
+    use crate::core::{levilamina::{LeviLaminaIndexResult, LeviLaminaModEntry}, native_mods::NativeModEntry};
+    use crate::ui::views::download::state::DownloadRemoteVersion;
+    use std::collections::BTreeMap;
+
+    fn levi(id: &str, title: &str) -> LeviLaminaModEntry {
+        LeviLaminaModEntry { package_id: id.into(), name: title.into(), ..Default::default() }
+    }
+    fn native(id: &str, title: &str) -> NativeModEntry {
+        NativeModEntry { id: id.into(), name: title.into(), description: String::new(),
+            repository: String::new(), author: String::new(), tags: vec![], files: BTreeMap::new() }
+    }
+    fn version(id: &str, title: &str) -> DownloadRemoteVersion {
+        DownloadRemoteVersion { date: None, package_version: None, version: title.to_owned().into(),
+            package_id: id.to_owned().into(), version_type: 0, build_type: "release".into(),
+            archival_status: None, meta_present: true, md5: None, is_gdk: true }
+    }
+    #[::core::prelude::v1::test]
+    fn public_index_changes_do_not_reset_active_query_or_untouched_source() {
+        let mut state = DownloadPageState::default();
+        state.search_query = "cached query".into();
+        state.levilauncher_page_index = 3;
+        state.page_index = 2;
+        let levi_rows = vec![levi("a", "A"), levi("b", "B"), levi("c", "C")];
+        let data = |client_mods| LeviLaminaIndexResult { loader_versions: vec![], client_mods };
+        publish_levi_catalog(&mut state, data(levi_rows.clone()));
+        let revision = state.levilauncher_catalog_revision;
+        let pointer = state.levilauncher_all_mods[1].name.as_ptr();
+        publish_levi_catalog(&mut state, data(levi_rows));
+        assert_eq!(state.levilauncher_catalog_revision, revision);
+        publish_levi_catalog(&mut state, data(vec![levi("b","B"), levi("c","Changed"), levi("d","D")]));
+        assert_eq!(state.levilauncher_all_mods[0].name.as_ptr(), pointer);
+        assert_ne!(state.levilauncher_catalog_revision, revision);
+
+        let native_rows = vec![native("a","A"), native("b","B"), native("c","C")];
+        publish_native_catalog(&mut state, native_rows.clone());
+        let revision = state.levilauncher_catalog_revision;
+        let pointer = state.native_mods[1].name.as_ptr();
+        publish_native_catalog(&mut state, native_rows);
+        assert_eq!(state.levilauncher_catalog_revision, revision);
+        publish_native_catalog(&mut state, vec![native("b","B"), native("c","Changed"), native("d","D")]);
+        assert_eq!(state.native_mods[0].name.as_ptr(), pointer);
+        assert_eq!(state.levilauncher_all_mods[0].package_id, "b");
+
+        let versions = vec![version("a","A"), version("b","B"), version("c","C")];
+        state.publish_versions(versions.clone());
+        let revision = state.versions_revision;
+        state.publish_versions(versions);
+        assert_eq!(state.versions_revision, revision);
+        state.publish_versions(vec![version("b","B"), version("c","Changed"), version("d","D")]);
+        assert_ne!(state.versions_revision, revision);
+        assert_eq!(state.versions[0].package_id.as_ref(), "b");
+        state.publish_versions(vec![version("shared","26.60"), version("shared","26.70")]);
+        assert_eq!(state.versions.len(), 2);
+        assert_eq!(state.search_query.as_ref(), "cached query");
+        assert_eq!(state.levilauncher_page_index, 3);
+        assert_eq!(state.page_index, 2);
+    }
 }

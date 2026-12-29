@@ -27,6 +27,7 @@ const LIST_PAGE_SIZE: usize = 7;
 #[derive(Default)]
 pub(super) struct State {
     catalog: Option<registry::Catalog>,
+    clock: super::catalog::cache::RefreshClock,
     pub(super) loading: bool,
     pub(super) sort_by_version: bool,
     pub(super) sort_by_name: bool,
@@ -124,14 +125,15 @@ impl Drop for Details {
 pub(crate) fn load(cx: &mut App, refresh: bool) {
     let previous = cx.update_global(|state: &mut DownloadPageState, _| {
         let state = &mut state.plugin_catalog;
-        if state.loading || (!refresh && (state.catalog.is_some() || state.error.is_some())) {
+        let now = std::time::Instant::now();
+        if state.loading || (!refresh && !state.clock.due(now)) {
             return None;
         }
         state.loading = true;
         state.error = None;
-        Some(state.catalog.clone().unwrap_or_default())
+        Some((state.catalog.clone().unwrap_or_default(), state.clock.begin(now)))
     });
-    let Some(previous) = previous else { return };
+    let Some((previous, generation)) = previous else { return };
     cx.spawn(async move |cx| {
         let result = match crate::tasks::runtime::spawn_io(registry::catalog(previous)) {
             Ok(job) => job
@@ -141,6 +143,8 @@ pub(crate) fn load(cx: &mut App, refresh: bool) {
             Err(error) => Err(error),
         };
         let _ = cx.update_global(|state: &mut DownloadPageState, _| {
+            if !state.plugin_catalog.clock.accepts(generation) { return; }
+            state.plugin_catalog.clock.complete(generation, std::time::Instant::now());
             state.plugin_catalog.loading = false;
             match result {
                 Ok(catalog) => state.plugin_catalog.catalog = Some(catalog),
@@ -195,7 +199,7 @@ fn filtered_catalog(state: &DownloadPageState) -> impl Iterator<Item = &registry
     state.plugin_catalog
         .catalog
         .iter()
-        .flat_map(|catalog| catalog.plugins.iter())
+        .flat_map(|catalog| catalog.plugins.iter().map(Arc::as_ref))
         .filter(move |plugin| state.plugin_catalog.category.is_none_or(|category| plugin.category.as_deref() == Some(category)))
         .filter(move |plugin| state.plugin_catalog.publisher.is_none_or(|publisher| {
             let status = match plugin.status.as_str() {
@@ -263,11 +267,31 @@ fn observe_capacity(mode: ResourceViewMode) -> BoundsObserver {
     }).absolute().inset_0()
 }
 
+#[derive(Default)]
+pub(in crate::ui::views) struct RenderCache {
+    rows: catalog::Rows<PluginRow>,
+}
+
+#[derive(PartialEq)]
+struct PluginRow {
+    entry: registry::Plugin,
+    mode: ResourceViewMode,
+    compact: bool,
+    colors: ThemeColors,
+    images: Entity<BoundedImageCache>,
+    language: u64,
+}
+
+fn plugin_row(row: &PluginRow, _: &mut Window, _: &mut App) -> AnyElement {
+    catalog_row(row.mode, row.compact, &row.colors, &row.images, &row.entry).into_any_element()
+}
+
 pub(super) fn render_panel(
     colors: &ThemeColors,
     window: &mut Window,
-    cx: &App,
+    cx: &mut App,
     image_cache: &Entity<BoundedImageCache>,
+    cache: &mut RenderCache,
 ) -> AnyElement {
     let details = cx.global::<DownloadPageState>().plugin_details_open();
     let enter = crate::ui::animation::section_entrance(
@@ -277,15 +301,16 @@ pub(super) fn render_panel(
         },
     );
     let body = render_project(colors, window, cx)
-        .unwrap_or_else(|| render(colors, cx, image_cache, window).into_any_element());
+        .unwrap_or_else(|| render(colors, cx, image_cache, window, cache).into_any_element());
     enter(body)
 }
 
 fn render(
     colors: &ThemeColors,
-    cx: &App,
+    cx: &mut App,
     image_cache: &Entity<BoundedImageCache>,
     window: &Window,
+    cache: &mut RenderCache,
 ) -> Div {
     let state = cx.global::<DownloadPageState>();
     let width = window.viewport_size().width;
@@ -349,19 +374,22 @@ fn render(
         );
     }
     let first = page * capacity;
-    list = list.child(catalog::layout_items(
-        mode, catalog::grid_columns(width),
-        entries[first..].iter().take(capacity).map(|plugin|
-            catalog_row(mode, width <= px(760.), colors, image_cache, plugin).into_any_element()
-        ),
-    ));
+    let total = entries.len();
+    let props = entries[first..].iter().take(capacity).map(|plugin| PluginRow {
+        entry: (*plugin).clone(), mode, compact: width <= px(760.), colors: *colors,
+        images: image_cache.clone(), language: cx.global::<I18n>().revision(),
+    }).collect();
+    let rows = cache.rows.update(props, |row| row.entry.id.clone(), plugin_row, cx);
+    list = list.child(catalog::layout_items(mode, catalog::grid_columns(width), rows.iter().cloned().map(IntoElement::into_any_element)));
+    let state = cx.global::<DownloadPageState>();
+    let registry = &state.plugin_catalog;
     let mut panel = v_stack()
         .size_full()
         .min_h(px(0.))
         .child(div().relative().flex_1().min_h(px(0.))
             .child(catalog::present_page_turn(list, state, window, page))
             .child(observe_capacity(mode)));
-    if !entries.is_empty()
+    if total != 0
         && let Some(error) = &registry.error
     {
         panel = panel.child(super::loading::refresh_error(
@@ -370,7 +398,7 @@ fn render(
         ));
     }
     panel
-        .child(catalog::Page::known(page, capacity, entries.len()).footer(colors, set_page, cx, width))
+        .child(catalog::Page::known(page, capacity, total).footer(colors, set_page, cx, width))
 }
 
 fn catalog_row(
@@ -513,12 +541,20 @@ fn icon(
     image_cache: &Entity<BoundedImageCache>,
     plugin: &registry::Plugin,
 ) -> AnyElement {
-    let icon = plugin
-        .icon
-        .as_ref()
-        .and_then(|icon| icon.url(&plugin.id))
-        .map(|url| img(url).image_cache(image_cache));
-    plugin_icon::render(colors, px(34.), icon)
+    let edge = px(34.);
+    let palette = *colors;
+    let placeholder = move || plugin_icon::render(&palette, edge, None);
+    match plugin.icon.as_ref().and_then(|icon| icon.url(&plugin.id)) {
+        Some(url) => catalog::Thumbnail {
+            cache: image_cache.clone(),
+            source: AssetLocation::Uri(url.into()),
+            edge,
+            radius: px(crate::ui::theme::tokens::radius::MD),
+            fit: ObjectFit::Contain,
+            placeholder,
+        }.into_any_element(),
+        None => placeholder(),
+    }
 }
 
 fn channel(plugin: &registry::Plugin) -> SharedString {
@@ -682,7 +718,7 @@ fn permission_section(colors: &ThemeColors, details: &Details) -> Div {
     let text = |rules: &[String]| if rules.is_empty() { t!("PluginSettings.project_none") }
         else { rules.join("\n").into() };
     let capabilities = &package.manifest.capabilities;
-    let names = capabilities.iter().map(|cap| capability_name(cap).to_string())
+    let names = capabilities.iter().map(|cap| plugin_install::capability_name(cap).to_string())
         .collect::<Vec<_>>().join(" · ");
     let capability_row = project::permission(colors, lucide_gpui::icon!(shield_check),
         t!("PluginSettings.review_capabilities"),
@@ -853,78 +889,6 @@ pub(super) fn close_install_review(cx: &mut App) -> bool {
     true
 }
 
-fn capability_name(capability: &crate::plugins::manifest::PluginCapability) -> SharedString {
-    use crate::plugins::manifest::PluginCapability::*;
-    match capability {
-        UiPage => t!("PluginSettings.capability.ui_page"),
-        UiWindow => t!("PluginSettings.capability.ui_window"),
-        UiHook => t!("PluginSettings.capability.ui_hook"),
-        EventGlobal => t!("PluginSettings.capability.event_global"),
-        Toast => t!("PluginSettings.capability.toast"),
-        NetworkHttp => t!("PluginSettings.capability.network_http"),
-        ClipboardRead => t!("PluginSettings.capability.clipboard_read"),
-        ClipboardWrite => t!("PluginSettings.capability.clipboard_write"),
-        ExternalOpen => t!("PluginSettings.capability.external_open"),
-        ResourceRead => t!("PluginSettings.capability.resource_read"),
-        StorageKv => t!("PluginSettings.capability.storage_kv"),
-        TaskProgress => t!("PluginSettings.capability.task_progress"),
-        ConfigRead => t!("PluginSettings.capability.config_read"),
-        ConfigWrite => t!("PluginSettings.capability.config_write"),
-        DownloadStart => t!("PluginSettings.capability.download_start"),
-        GameModCall => t!("PluginSettings.capability.game_mod_call"),
-    }
-}
-
-fn review_permission_rows(colors: &ThemeColors, manifest: Option<&crate::plugins::manifest::PluginManifest>) -> Div {
-    use crate::ui::components::{skeleton, tooltip::Tooltip};
-
-    let explanation = if manifest.is_some() {
-        t!("PluginSettings.review_note")
-    } else {
-        t!("PluginSettings.review_loading")
-    };
-    let value = |id: &'static str, text: Option<String>| -> AnyElement {
-        match text {
-            None => skeleton::skeleton_text(
-                SharedString::from(format!("plugin-review-placeholder-{id}")),
-                div().h(px(20.)).w_full().flex().items_center().child(
-                    skeleton::static_block(px(0.), px(9.), px(4.), colors.text_secondary, 0.10)
-                        .w(relative(0.63)).max_w(px(196.)),
-                ),
-            ),
-            Some(text) if text.is_empty() => {
-                plugin_install::notice(colors, t!("PluginSettings.project_none")).into_any_element()
-            }
-            Some(text) => {
-                let label = plugin_install::notice(colors, text.into()).text_color(colors.text_primary);
-                if id == "capabilities" && let Some(manifest) = manifest {
-                    let ids = manifest.capabilities.iter().map(|cap| cap.as_str()).collect::<Vec<_>>().join(" · ");
-                    return Tooltip::new(ids).attach(label.id("plugin-review-capabilities")).into_any_element();
-                }
-                label.into_any_element()
-            }
-        }
-    };
-    let capabilities = manifest.map(|m| m.capabilities.iter()
-        .map(|cap| capability_name(cap).to_string()).collect::<Vec<_>>().join(" · "));
-    let mut rows = plugin_install::permissions(colors, t!("PluginSettings.review_required"), explanation)
-        .child(plugin_install::permission_row(colors, lucide_gpui::icon!(shield_check),
-            t!("PluginSettings.review_capabilities"), value("capabilities", capabilities)))
-        .child(plugin_install::permission_row(colors, lucide_gpui::icon!(network),
-            t!("PluginSettings.project_network"), value("network", manifest.map(|m| m.permissions.network_allow.join("\n")))))
-        .child(plugin_install::permission_row(colors, lucide_gpui::icon!(folder_open),
-            t!("PluginSettings.project_resources"), value("resource", manifest.map(|m| m.permissions.resource_allow.join("\n")))))
-        .child(plugin_install::permission_row(colors, lucide_gpui::icon!(external_link),
-            t!("PluginSettings.project_external"), value("external", manifest.map(|m| m.permissions.external_allow.join("\n")))));
-    if let Some(manifest) = manifest && !manifest.dependencies.is_empty() {
-        let requirements = manifest.dependencies.iter().map(|(id, constraint)| format!("{id}  {constraint}"))
-            .collect::<Vec<_>>().join("\n");
-        rows = rows.child(plugin_install::permission_row(colors, lucide_gpui::icon!(blocks),
-            t!("PluginSettings.review_dependencies"), value("dependencies", Some(requirements))));
-    }
-    rows
-}
-
 // Keep the shell, close button and confirmation controls stationary while a
 // verified manifest replaces its skeleton. Opening/closing belongs to Modal.
 #[derive(IntoElement)]
@@ -979,7 +943,7 @@ pub(super) fn render_install_review(colors: &ThemeColors, viewport: Size<Pixels>
                 .rounded(px(10.)).h(px(34.)).min_w(px(76.)).px(px(12.))
                 .bg(actions.surface).text_color(actions.text_secondary)
                 .text_size(px(13.)).font_weight(FontWeight::MEDIUM).child(action);
-            (review_permission_rows(colors, None), pending)
+            (plugin_install::permission_summary(colors, None), pending)
         }
         Some(Err(error)) => {
             let panel = plugin_install::failure(colors, t!("PluginSettings.review_unavailable"),
@@ -998,7 +962,7 @@ pub(super) fn render_install_review(colors: &ThemeColors, viewport: Size<Pixels>
                 .on_click(|event, _, cx| {
                     if event.standard_click() { install_reviewed(cx); }
                 });
-            (review_permission_rows(colors, Some(&package.manifest)), install)
+            (plugin_install::permission_summary(colors, Some(&package.manifest)), install)
         }
     };
     let cancel_button = secondary_button(&actions, "plugin-review-cancel", t!("common.cancel"))
@@ -1093,11 +1057,11 @@ mod tests {
         }
     }
 
-    struct CatalogProbe(Entity<BoundedImageCache>);
+    struct CatalogProbe(Entity<BoundedImageCache>, RenderCache);
 
     impl Render for CatalogProbe {
         fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            render_panel(&crate::ui::theme::ThemeColors::new(0., None), window, cx, &self.0)
+            render_panel(&crate::ui::theme::ThemeColors::new(0., None), window, cx, &self.0, &mut self.1)
         }
     }
 
@@ -1125,7 +1089,7 @@ mod tests {
             let mut state = DownloadPageState::default();
             state.tab = DownloadTab::Plugin;
             let mut catalog = registry::Catalog::default();
-            catalog.plugins = vec![sample_plugin("first")].into();
+            catalog.plugins = vec![Arc::new(sample_plugin("first"))].into();
             state.plugin_catalog.catalog = Some(catalog);
             cx.set_global(state);
         });
@@ -1133,7 +1097,7 @@ mod tests {
             CatalogProbe(BoundedImageCache::new(
                 BoundedImageCacheConfig::default(),
                 cx,
-            ))
+            ), Default::default())
         });
         visual.simulate_resize(size(px(972.), px(600.)));
         let wide = visual.debug_bounds("catalog-row-first").unwrap();
@@ -1154,7 +1118,7 @@ mod tests {
         visual.update(|_, cx| {
             cx.update_global(|state: &mut DownloadPageState, _| {
                 state.plugin_catalog.catalog.as_mut().unwrap().plugins =
-                    vec![sample_plugin("first"), sample_plugin("second")].into();
+                    vec![Arc::new(sample_plugin("first")), Arc::new(sample_plugin("second"))].into();
             });
         });
         visual.simulate_resize(size(px(640.), px(460.)));
@@ -1207,6 +1171,18 @@ mod tests {
         // Even a project with a long description has room for its README.
         let body = visual.debug_bounds("plugin-project-body").unwrap();
         assert!(body.top() - bounds.top() <= px(190.), "{body:?}");
+        for (width, scale) in [(1069., 1.), (760., 1.25), (420., 2.)] {
+            visual.simulate_resize(size(px(width), px(460.)));
+            visual.simulate_scale_factor_change(scale);
+            let button = visual.debug_bounds("plugin-project-back").unwrap();
+            let icon = visual.debug_bounds("plugin-project-back-icon").unwrap();
+            let label = visual.debug_bounds("plugin-project-back-label").unwrap();
+            let tolerance = px(1.);
+            assert!((icon.left() - button.left() - (button.right() - label.right())).abs() <= tolerance);
+            assert!(button.right() - label.right() >= px(8.));
+            assert!((label.left() - icon.right() - px(7.)).abs() <= tolerance);
+            assert!((icon.center().y - label.center().y).abs() <= tolerance);
+        }
         let close = visual.debug_bounds("plugin-project-back").unwrap();
         assert!(close.origin.y + close.size.height <= bounds.origin.y + bounds.size.height);
         visual.simulate_click(close.center(), Modifiers::default());

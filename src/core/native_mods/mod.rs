@@ -17,6 +17,7 @@ pub use install::{
 const INDEX_URL: &str = "https://pkg.roundstudio.top/index.json";
 const API_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
 
+static INDEX_REQUEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static INDEX_CACHE: Lazy<Mutex<Option<Vec<NativeModEntry>>>> = Lazy::new(|| Mutex::new(None));
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,7 +83,22 @@ pub fn clear_cache() {
 /// Returns the native-mod catalog cached for the lifetime of this process.
 ///
 /// The catalog is independent from the LeviLamina registry. Failed requests are not cached.
+pub(crate) async fn cached_catalog() -> Option<Vec<NativeModEntry>> {
+    let cached = INDEX_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if cached.is_some() { return cached; }
+    read_api_cache().await
+}
+
+pub(crate) async fn refresh_catalog() -> Result<Vec<NativeModEntry>, String> {
+    let _request = INDEX_REQUEST.lock().await;
+    let entries = fetch_index().await?;
+    write_api_cache(entries.clone()).await;
+    *INDEX_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(entries.clone());
+    Ok(entries)
+}
+
 pub async fn package_index() -> Result<Vec<NativeModEntry>, String> {
+    let _request = INDEX_REQUEST.lock().await;
     if let Some(entries) = INDEX_CACHE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())

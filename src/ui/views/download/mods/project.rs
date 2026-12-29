@@ -1,5 +1,5 @@
 use super::*;
-use crate::ui::components::button::{ghost_button, primary_button};
+use crate::ui::components::button::{back_link, primary_button};
 use std::{cell::Cell, rc::Rc};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -39,13 +39,7 @@ impl ProjectPage {
         let active = self.section.get();
         let compact = window.viewport_size().width <= px(760.);
         let owner = window.current_view();
-        let back = ghost_button(colors, "mod-project-back", "")
-            .child(themed_icon(
-                lucide_gpui::icon!(arrow_left),
-                17.,
-                colors.text_primary,
-            ))
-            .child(t!("CurseForge.back_to_list"))
+        let back = back_link(colors, "mod-project-back", t!("CurseForge.back_to_list"))
             .on_click(move |_, _, cx| {
                 if project_is_current(cx, request_id) {
                     super::super::mod_install::dismiss_modal(cx);

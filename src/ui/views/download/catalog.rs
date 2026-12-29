@@ -1,3 +1,9 @@
+pub(crate) mod cache;
+mod rows;
+pub(super) use rows::Rows;
+mod thumbnail;
+pub(super) use thumbnail::Thumbnail;
+
 use super::state::{DownloadPageState, DownloadTab};
 use std::time::{Duration, Instant};
 use crate::ui::components::{
@@ -564,7 +570,7 @@ pub(super) fn loading_catalog(
 ) -> Div {
     use super::state::ResourceViewMode;
     let c = *c;
-    let compact = width <= px(560.);
+    let compact = width <= px(760.);
     let (columns, rows, pitch) = loading_geometry(mode, width, page_size);
     let list = uniform_list_each(
         id,

@@ -184,11 +184,12 @@ pub(super) struct GamePanelRenderCache {
     page_rows: Arc<[DownloadRemoteVersion]>,
     latest_release: Option<SharedString>,
     latest_preview: Option<SharedString>,
+    rows: super::catalog::Rows<VersionRow>,
 }
 
 fn build_game_panel_render_signature(state: &DownloadPageState) -> GamePanelRenderSignature {
     (
-        state.versions_request_id,
+        state.versions_revision,
         state.versions.len(),
         state.search_query.clone(),
         state.channel_filter,
@@ -312,6 +313,7 @@ fn rebuild_game_panel_render_cache(
         page_rows,
         latest_release: latest_version_package(&state.versions, false),
         latest_preview: latest_version_package(&state.versions, true),
+        rows: Default::default(),
     }
 }
 
@@ -358,9 +360,11 @@ pub(super) fn render_game_panel(
     let render_signature =
         cx.read_global(|state: &DownloadPageState, _cx| build_game_panel_render_signature(state));
     if cache.last_signature.as_ref() != Some(&render_signature) {
-        *cache = cx.read_global(|state: &DownloadPageState, _cx| {
+        let mut next = cx.read_global(|state: &DownloadPageState, _cx| {
             rebuild_game_panel_render_cache(state, render_signature.clone())
         });
+        next.rows = std::mem::take(&mut cache.rows);
+        *cache = next;
     }
 
     let state = cx.global::<DownloadPageState>();
@@ -395,42 +399,34 @@ pub(super) fn render_game_panel(
     let filtered_total = cache.filtered_total;
     let page_rows = Arc::clone(&cache.page_rows);
     let row_count = page_rows.len();
-    let row_colors = colors.clone();
-    let row_icon_cache = icon_cache.clone();
     let latest_release = cache.latest_release.clone();
     let latest_preview = cache.latest_preview.clone();
     let handle = UniformListScrollHandle::with_base_handle(state.game_rows_scroll.clone());
     let refresh_error = state.error.clone();
 
-    // Let GPUI select rows from the actual layout viewport. The row factory
-    // reads current task/local-file state only for materialized indices;
-    // there is no application-side viewport estimate or spacer tree.
-    let rows = uniform_list_each(
-        "download-game-rows-scroll",
-        row_count,
-        move |index, _, cx| {
-            let row = &page_rows[index];
-            let state = cx.global::<DownloadPageState>();
-            let local_path = state
-                .local_path_by_package
-                .get(&row.package_id)
-                .cloned()
-                .or_else(|| {
-                    let file_name = SharedString::from(format!(
-                        "{}{}",
-                        row.version,
-                        if row.is_gdk { ".msixvc" } else { ".appx" }
-                    ));
-                    state
-                        .local_files
-                        .contains(&file_name)
-                        .then(|| local_game_file_path(&file_name))
-                });
-            let installed = crate::ui::hooks::local_versions::snapshot(cx).versions.iter()
-                .any(|installed| version_is_installed(row, installed));
-            render_version_row(&row_colors, &i18n, row, state, local_path, &row_icon_cache,
-                (if row.version_type >= 2 { latest_preview.as_ref() } else { latest_release.as_ref() }) == Some(&row.package_id), installed, index == 0)
-        },
+    // Page size is bounded to 120. Materialize retained entities for this
+    // page, while GPUI still lays out/paints only viewport rows.
+    let local_versions = crate::ui::hooks::local_versions::snapshot(cx);
+    let props = page_rows.iter().enumerate().map(|(index, row)| {
+        let local_path = state.local_path_by_package.get(&row.package_id).cloned().or_else(|| {
+            let file_name = SharedString::from(format!("{}{}", row.version, if row.is_gdk { ".msixvc" } else { ".appx" }));
+            state.local_files.contains(&file_name).then(|| local_game_file_path(&file_name))
+        });
+        let operation = state.operations_by_package.get(&row.package_id);
+        VersionRow {
+            version: row.clone(), local_path, colors: *colors, icons: icon_cache.clone(), language: i18n.revision(),
+            pending: operation.map(|op| state.task_snapshots.get(op.task_id.as_ref())
+                .map(|snapshot| task_stage_text(&snapshot.stage)).unwrap_or_else(|| t!("common.processing"))),
+            latest: (if row.version_type >= 2 { latest_preview.as_ref() } else { latest_release.as_ref() }) == Some(&row.package_id),
+            installed: local_versions.versions.iter().any(|installed| version_is_installed(row, installed)),
+            capability: row.is_gdk && row.version_type == 0 && state.levilamina_support_loaded
+                && state.levilamina_support.supports_game(&row.version),
+            first_row: index == 0,
+        }
+    }).collect();
+    let views = cache.rows.update(props, |row| row.version.catalog_key(), version_row, cx);
+    let rows = uniform_list_each("download-game-rows-scroll", row_count,
+        move |index, _, _| views[index].clone(),
     )
     .with_sizing_behavior(ListSizingBehavior::Auto)
     .with_item_height(px(GAME_ROW_PITCH_PX))
@@ -449,6 +445,7 @@ pub(super) fn render_game_panel(
     } else {
         rows.into_any_element()
     };
+    let state = cx.global::<DownloadPageState>();
     panel
         .child(game_rows_viewport(super::catalog::present_page_turn(
             body, state, window, state.page_index,
@@ -517,30 +514,34 @@ fn row_dialog(v: &DownloadRemoteVersion, path: Option<SharedString>) -> GameDial
     }
 }
 
-fn render_version_row(
-    c: &ThemeColors,
-    i18n: &I18n,
-    v: &DownloadRemoteVersion,
-    state: &DownloadPageState,
+#[derive(PartialEq)]
+struct VersionRow {
+    version: DownloadRemoteVersion,
     local_path: Option<SharedString>,
-    icons: &Entity<BoundedImageCache>,
+    colors: ThemeColors,
+    icons: Entity<BoundedImageCache>,
+    language: u64,
+    pending: Option<SharedString>,
     latest: bool,
     installed: bool,
+    capability: bool,
     first_row: bool,
-) -> Stateful<Div> {
+}
+
+fn version_row(row: &VersionRow, _: &mut Window, cx: &mut App) -> AnyElement {
+    render_version_row(row, cx.global::<I18n>()).into_any_element()
+}
+
+fn render_version_row(row: &VersionRow, i18n: &I18n) -> Stateful<Div> {
+    let (c, v, icons) = (&row.colors, &row.version, &row.icons);
+    let (latest, installed, first_row, capability) = (row.latest, row.installed, row.first_row, row.capability);
+    let local_path = row.local_path.clone();
     let local = local_path.is_some();
     let detail_local_path = local_path.clone();
-    let operation = state.operations_by_package.get(&v.package_id);
     let unavailable = !local && (!v.meta_present || matches!(v.archival_status, Some(0 | 1)));
-    let disabled = unavailable || operation.is_some() || (state.loading && !local);
-    let pending = operation.map(|op| {
-        state
-            .task_snapshots
-            .get(op.task_id.as_ref())
-            .map(|snapshot| task_stage_text(&snapshot.stage))
-            .unwrap_or_else(|| t!("common.processing"))
-    });
-    let key = render_fingerprint(&v.package_id);
+    let disabled = unavailable || row.pending.is_some();
+    let pending = row.pending.clone();
+    let key = render_fingerprint(&v.catalog_key());
     let icon = game_icon(v.version_type);
     let name = h_stack()
         .items_center()
@@ -548,13 +549,11 @@ fn render_version_row(
         .min_w(px(0.))
         .overflow_hidden()
         .child(
-            img(icon)
-                .image_cache(icons)
-                .id(("download-game-row-icon", key))
-                .size(px(38.))
-                .flex_none()
-                .rounded(px(7.))
-                .object_fit(ObjectFit::Contain),
+            super::catalog::Thumbnail {
+                cache: icons.clone(), source: AssetLocation::Embedded(icon.into()), edge: px(38.),
+                radius: px(7.), fit: ObjectFit::Contain,
+                placeholder: { let c = *c; move || super::catalog::logo(&c, lucide_gpui::icon!(gamepad_2)).into_any_element() },
+            },
         )
         .child(
             v_stack()
@@ -609,8 +608,6 @@ fn render_version_row(
                 }
             }).into_any_element()
     };
-    let capability = v.is_gdk && v.version_type == 0 && state.levilamina_support_loaded
-        && state.levilamina_support.supports_game(&v.version);
     let status = if installed {
         Some(t!("PluginSettings.installed"))
     } else if local {
