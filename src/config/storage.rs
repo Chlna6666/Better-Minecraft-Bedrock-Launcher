@@ -12,12 +12,14 @@ use once_cell::sync::Lazy;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Condvar, Mutex, Once, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use std::{fs, io};
 use tracing::{debug, error};
 
 static CACHE: Lazy<RwLock<Option<Config>>> = Lazy::new(|| RwLock::new(None));
 static SYNC_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+static PUBLIC_IMAGE_PROXY_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 /// 配置写盘合并：任意设置项改动先更新内存缓存并标记 dirty，
 /// 由后台线程在 ~500ms 静默期后统一序列化 + fsync + rename，
@@ -200,10 +202,33 @@ pub fn read_proxy() -> io::Result<super::settings::ProxyConfig> {
         .ok_or_else(cache_not_initialized_error)
 }
 
+pub(crate) fn read_public_image_proxy() -> io::Result<(super::settings::ProxyConfig, bool, u64)> {
+    CACHE
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+        .map(|config| {
+            let download = &config.launcher.download;
+            (
+                download.proxy.clone(),
+                download.public_image_auto_proxy,
+                PUBLIC_IMAGE_PROXY_GENERATION.load(Ordering::Relaxed),
+            )
+        })
+        .ok_or_else(cache_not_initialized_error)
+}
+
 fn store_cached(config: &Config) {
     let mut cache = CACHE
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if cache.as_ref().is_none_or(|previous| {
+        previous.launcher.download.proxy != config.launcher.download.proxy
+            || previous.launcher.download.public_image_auto_proxy
+                != config.launcher.download.public_image_auto_proxy
+    }) {
+        PUBLIC_IMAGE_PROXY_GENERATION.fetch_add(1, Ordering::Relaxed);
+    }
     *cache = Some(config.clone());
 }
 
@@ -573,8 +598,12 @@ where
             return Err(cache_not_initialized_error());
         };
         let previous_proxy = config.launcher.download.proxy.clone();
+        let previous_image_auto = config.launcher.download.public_image_auto_proxy;
         let result = mutator(config);
         let proxy_changed = config.launcher.download.proxy != previous_proxy;
+        if proxy_changed || config.launcher.download.public_image_auto_proxy != previous_image_auto {
+            PUBLIC_IMAGE_PROXY_GENERATION.fetch_add(1, Ordering::Relaxed);
+        }
         (result, proxy_changed)
     };
     schedule_flush();

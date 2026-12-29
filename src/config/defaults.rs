@@ -141,6 +141,7 @@ pub fn default_config() -> Config {
                     http_proxy_url: "".to_string(),
                     socks_proxy_url: "".to_string(),
                 },
+                public_image_auto_proxy: false,
                 github: GithubConfig::default(),
                 curseforge_api_source: Default::default(),
                 curseforge_api_base: "https://mod.mcimirror.top/curseforge".to_string(),

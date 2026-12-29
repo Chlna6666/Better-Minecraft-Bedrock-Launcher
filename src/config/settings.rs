@@ -58,6 +58,10 @@ pub fn read_proxy() -> std::io::Result<ProxyConfig> {
     super::storage::read_proxy()
 }
 
+pub(crate) fn read_public_image_proxy() -> std::io::Result<(ProxyConfig, bool, u64)> {
+    super::storage::read_public_image_proxy()
+}
+
 pub fn update<T, F>(mutator: F) -> std::io::Result<T>
 where
     F: FnOnce(&mut Config) -> T,
@@ -409,6 +413,9 @@ pub struct DownloadConfig {
     pub max_threads: u32,
     pub auto_thread_count: bool,
     pub proxy: ProxyConfig,
+    /// Opt-in automatic routing for anonymous, public image assets only.
+    #[serde(default)]
+    pub public_image_auto_proxy: bool,
     #[serde(default)]
     pub github: GithubConfig,
     #[serde(default)]
@@ -427,6 +434,7 @@ impl std::fmt::Debug for DownloadConfig {
             .field("max_threads", &self.max_threads)
             .field("auto_thread_count", &self.auto_thread_count)
             .field("proxy", &self.proxy)
+            .field("public_image_auto_proxy", &self.public_image_auto_proxy)
             .field("github", &self.github)
             .field("curseforge_api_source", &self.curseforge_api_source)
             .field("curseforge_api_base", &self.curseforge_api_base)
