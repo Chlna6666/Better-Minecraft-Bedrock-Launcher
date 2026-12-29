@@ -14,6 +14,30 @@ use gpui::{
     StatefulInteractiveElement, Styled, Subscription, Window, div, h_stack, px, v_stack,
 };
 
+/// Keep the installed list and catalog in sync after a local package operation.
+pub(crate) fn observe_task(
+    cx: &mut gpui::App, id: String, success: gpui::SharedString, failure: gpui::SharedString,
+    completed: impl FnOnce(&mut gpui::App) + 'static,
+) {
+    let wait = gpui_tokio::Tokio::spawn_result(cx, async move {
+        crate::tasks::task_manager::wait_for_task(&id).await.map_err(anyhow::Error::msg)
+    });
+    cx.spawn(async move |cx| {
+        let result = wait.await;
+        cx.update(|cx| match result {
+            Ok(task) if task.status.as_ref() == "completed" => {
+                crate::plugins::runtime::reload_plugins(cx);
+                completed(cx);
+                crate::ui::components::toast::success(cx, success);
+            }
+            Ok(task) => { crate::ui::components::toast::error(cx,
+                format!("{failure}: {}", task.message.as_deref().unwrap_or(task.status.as_ref())).into()); }
+            Err(error) => { crate::ui::components::toast::error(cx, format!("{failure}: {error}").into()); }
+        })?;
+        Ok::<(), anyhow::Error>(())
+    }).detach();
+}
+
 pub struct PluginPageView {
     plugin_id: String,
     page_id: String,

@@ -43,7 +43,7 @@ pub(crate) fn open_version_package_sheet_with_paths(
         view.update(cx, |view, cx| view.stage(paths, cx));
         return;
     }
-    if state.entity_in(owner_window_id).is_some() {
+    if state.plugin.is_some() || state.entity_in(owner_window_id).is_some() {
         return;
     }
     cx.update_global(|state: &mut DropdownOverlayState, _| state.clear_for_window(owner_window_id));

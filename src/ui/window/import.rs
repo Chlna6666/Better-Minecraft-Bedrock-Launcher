@@ -1,4 +1,5 @@
 mod compatibility;
+pub(crate) mod plugin;
 mod version_package;
 pub(crate) use version_package::{PackageSheet, open_version_package_sheet, open_version_package_sheet_with_paths};
 pub mod view;
@@ -160,6 +161,9 @@ pub fn render_import_overlay(
 ) -> Option<AnyElement> {
     let owner = window.window_handle().window_id().as_u64();
     let state = cx.try_global::<crate::ui::state::import::ImportOverlayState>()?;
+    if let Some(sheet) = state.plugin.as_ref().filter(|sheet| sheet.owner == owner) {
+        return Some(plugin::overlay(colors, window.viewport_size(), sheet, cx));
+    }
     let (body, handle, active_view) = if let Some(entry) = state.version.as_ref().filter(|entry| entry.owner_window_id == owner) {
         (entry.view.clone().into_any_element(), entry.dismiss.clone(), None)
     } else {

@@ -12,6 +12,78 @@ pub(crate) struct Header {
     pub metadata: SharedString,
 }
 
+pub(crate) fn capability_name(capability: &crate::plugins::manifest::PluginCapability) -> SharedString {
+    use crate::plugins::manifest::PluginCapability::*;
+    match capability {
+        UiPage => t!("PluginSettings.capability.ui_page"),
+        UiWindow => t!("PluginSettings.capability.ui_window"),
+        UiHook => t!("PluginSettings.capability.ui_hook"),
+        EventGlobal => t!("PluginSettings.capability.event_global"),
+        Toast => t!("PluginSettings.capability.toast"),
+        NetworkHttp => t!("PluginSettings.capability.network_http"),
+        ClipboardRead => t!("PluginSettings.capability.clipboard_read"),
+        ClipboardWrite => t!("PluginSettings.capability.clipboard_write"),
+        ExternalOpen => t!("PluginSettings.capability.external_open"),
+        ResourceRead => t!("PluginSettings.capability.resource_read"),
+        StorageKv => t!("PluginSettings.capability.storage_kv"),
+        TaskProgress => t!("PluginSettings.capability.task_progress"),
+        ConfigRead => t!("PluginSettings.capability.config_read"),
+        ConfigWrite => t!("PluginSettings.capability.config_write"),
+        DownloadStart => t!("PluginSettings.capability.download_start"),
+        GameModCall => t!("PluginSettings.capability.game_mod_call"),
+    }
+}
+
+pub(crate) fn permission_summary(colors: &ThemeColors, manifest: Option<&crate::plugins::manifest::PluginManifest>) -> Div {
+    use super::skeleton;
+
+    let explanation = if manifest.is_some() {
+        t!("PluginSettings.review_note")
+    } else {
+        t!("PluginSettings.review_loading")
+    };
+    let value = |id: &'static str, text: Option<String>| -> AnyElement {
+        match text {
+            None => skeleton::skeleton_text(
+                SharedString::from(format!("plugin-review-placeholder-{id}")),
+                div().h(px(20.)).w_full().flex().items_center().child(
+                    skeleton::static_block(px(0.), px(9.), px(4.), colors.text_secondary, 0.10)
+                        .w(relative(0.63)).max_w(px(196.)),
+                ),
+            ),
+            Some(text) if text.is_empty() => {
+                notice(colors, t!("PluginSettings.project_none")).into_any_element()
+            }
+            Some(text) => {
+                let label = notice(colors, text.into()).text_color(colors.text_primary);
+                if id == "capabilities" && let Some(manifest) = manifest {
+                    let ids = manifest.capabilities.iter().map(|cap| cap.as_str()).collect::<Vec<_>>().join(" · ");
+                    return Tooltip::new(ids).attach(label.id("plugin-review-capabilities")).into_any_element();
+                }
+                label.into_any_element()
+            }
+        }
+    };
+    let capabilities = manifest.map(|m| m.capabilities.iter()
+        .map(|cap| capability_name(cap).to_string()).collect::<Vec<_>>().join(" · "));
+    let mut rows = permissions(colors, t!("PluginSettings.review_required"), explanation)
+        .child(permission_row(colors, lucide_gpui::icon!(shield_check),
+            t!("PluginSettings.review_capabilities"), value("capabilities", capabilities)))
+        .child(permission_row(colors, lucide_gpui::icon!(network),
+            t!("PluginSettings.project_network"), value("network", manifest.map(|m| m.permissions.network_allow.join("\n")))))
+        .child(permission_row(colors, lucide_gpui::icon!(folder_open),
+            t!("PluginSettings.project_resources"), value("resource", manifest.map(|m| m.permissions.resource_allow.join("\n")))))
+        .child(permission_row(colors, lucide_gpui::icon!(external_link),
+            t!("PluginSettings.project_external"), value("external", manifest.map(|m| m.permissions.external_allow.join("\n")))));
+    if let Some(manifest) = manifest && !manifest.dependencies.is_empty() {
+        let requirements = manifest.dependencies.iter().map(|(id, constraint)| format!("{id}  {constraint}"))
+            .collect::<Vec<_>>().join("\n");
+        rows = rows.child(permission_row(colors, lucide_gpui::icon!(blocks),
+            t!("PluginSettings.review_dependencies"), value("dependencies", Some(requirements))));
+    }
+    rows
+}
+
 fn identity(colors: &ThemeColors, header: Header) -> Div {
     let name = Tooltip::new(header.name.clone()).attach(
         div()

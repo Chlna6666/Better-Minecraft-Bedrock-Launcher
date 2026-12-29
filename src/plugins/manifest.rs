@@ -24,6 +24,7 @@ pub const HARD_RESOURCE_LIMIT_BYTES: u64 = 4 * 1024 * 1024;
 pub const HARD_STORAGE_LIMIT_BYTES: u64 = 8 * 1024 * 1024;
 const PENDING_BACKUP_FILE: &str = ".bmcbl-plugin-backup";
 const TRANSACTION_PREFIX: &str = ".bmcbl-plugin-transaction-";
+const MAX_VERIFIED_PACKAGE: u64 = 256 * 1024 * 1024;
 const MAX_PACKAGE_ENTRY_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_GAME_MOD_BYTES: u64 = 32 * 1024 * 1024;
 const SHA256_PREFIX: &str = "sha256:";
@@ -860,7 +861,6 @@ pub(super) fn install_reviewed_package(package_path: &Path, plugins_dir: &Path, 
         // Review and installation must use the same archive, not just the same pathname.
         // Check the same open file that ZipArchive will read, with a bounded stream.
         use sha2::{Digest, Sha256};
-        const MAX_VERIFIED_PACKAGE: u64 = 256 * 1024 * 1024;
         let mut digest = Sha256::new();
         let mut bounded = (&mut package_file).take(MAX_VERIFIED_PACKAGE + 1);
         let mut bytes = 0;
@@ -1393,6 +1393,20 @@ fn read_package_entry_to_string<R: Read + Seek>(
 ) -> Result<String> {
     let bytes = read_package_entry_to_bytes(archive, name)?;
     String::from_utf8(bytes).with_context(|| format!("plugin package entry {name} is not utf-8"))
+}
+
+/// The manifest and digest must describe the exact same bytes, even if the
+/// original file is replaced while the user is reviewing its permissions.
+pub(crate) fn inspect_local_package(path: &Path) -> Result<(PluginManifest, String)> {
+    if !is_plugin_package_path(path) { bail!("expected a .{PLUGIN_PACKAGE_EXTENSION} package"); }
+    let file = fs::File::open(path)?;
+    if file.metadata()?.len() > MAX_VERIFIED_PACKAGE { bail!("plugin package exceeds the size limit"); }
+    let mut bytes = Vec::new();
+    file.take(MAX_VERIFIED_PACKAGE + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_VERIFIED_PACKAGE { bail!("plugin package exceeds the size limit"); }
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes))?;
+    let text = read_package_text(&mut archive, PLUGIN_MANIFEST_FILE, 64 * 1024)?;
+    Ok((PluginManifest::parse(path, &text)?, paths::sha256_bytes(&bytes)))
 }
 
 pub(crate) fn inspect_catalog_package(path: &Path, id: &str, version: &str) -> Result<PluginManifest> {
@@ -2371,6 +2385,26 @@ game_versions = ["1.26.60"]
             .expect("system clock should be after epoch")
             .as_nanos();
         std::env::temp_dir().join(format!("{prefix}-{nonce}"))
+    }
+
+    #[test]
+    fn local_plugin_review_reads_only_and_binds_install_to_selected_bytes() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("fixture.bmcblx");
+        let target = root.path().join("plugins");
+        fs::create_dir(&target).unwrap();
+        let wasm = b"fixture";
+        write_test_package_with_resources(&source, &test_manifest("1.0.0", &sha256_hex(wasm)), wasm);
+        let (reviewed, digest) = inspect_local_package(&source).unwrap();
+        assert_eq!(reviewed.version, "1.0.0");
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+        write_test_package_with_resources(&source, &test_manifest("2.0.0", &sha256_hex(wasm)), wasm);
+        assert!(install_reviewed_package(&source, &target, Some(&digest)).is_err());
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+        let (_, current) = inspect_local_package(&source).unwrap();
+        assert_eq!(install_reviewed_package(&source, &target, Some(&current)).unwrap().version, "2.0.0");
+        fs::write(&source, b"not a plugin archive").unwrap();
+        assert!(inspect_local_package(&source).is_err());
     }
 
     #[test]

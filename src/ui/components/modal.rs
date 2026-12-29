@@ -281,6 +281,10 @@ impl DismissHandle {
         }
     }
 
+    pub(crate) fn is_closing(&self) -> bool {
+        self.control.get().closing_started_at.is_some()
+    }
+
     /// Starts the closing transition and invalidates only the mounted modal's owning Entity.
     /// Repeated requests retain the original closing deadline and do not schedule another frame.
     pub fn dismiss(&self, cx: &mut App) {

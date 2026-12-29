@@ -23,6 +23,7 @@ pub struct ImportOverlayEntry {
 #[derive(Default)]
 pub struct ImportOverlayState {
     pub active: Option<ImportOverlayEntry>,
+    pub(crate) plugin: Option<crate::ui::window::import::plugin::Sheet>,
     pub(crate) version: Option<crate::ui::window::import::PackageSheet>,
 }
 
@@ -30,8 +31,9 @@ impl Global for ImportOverlayState {}
 
 impl ImportOverlayState {
     pub(crate) fn entity_in(&self, owner: u64) -> Option<gpui::EntityId> {
-        self.version.as_ref().filter(|entry| entry.owner_window_id == owner)
-            .map(|entry| entry.view.entity_id())
+        self.plugin.as_ref().filter(|entry| entry.owner == owner).map(|entry| entry.review.entity_id())
+            .or_else(|| self.version.as_ref().filter(|entry| entry.owner_window_id == owner)
+            .map(|entry| entry.view.entity_id()))
             .or_else(|| self.active.as_ref().filter(|entry| entry.owner_window_id == owner)
                 .map(|entry| entry.view.entity_id()))
     }
@@ -80,6 +82,7 @@ fn mount_import_sheet(
     cx: &mut App,
 ) {
     let owner_window_id = window.window_handle().window_id().as_u64();
+    if cx.global::<ImportOverlayState>().plugin.is_some() { return; }
     // A dropdown from the page underneath must not survive into a newly opened Import modal,
     // but dropdowns belonging to other windows are independent.
     cx.update_global(
@@ -121,7 +124,8 @@ pub fn dismiss_import_overlay(cx: &mut App) {
     let dismiss = cx
         .try_global::<ImportOverlayState>()
         .and_then(|state| {
-            state.version.as_ref().map(|entry| entry.dismiss.clone())
+            state.plugin.as_ref().map(|entry| entry.dismiss.clone())
+                .or_else(|| state.version.as_ref().map(|entry| entry.dismiss.clone()))
                 .or_else(|| state.active.as_ref().map(|entry| entry.dismiss.clone()))
         });
     if let Some(dismiss) = dismiss {
@@ -133,7 +137,8 @@ pub fn clear_import_overlay(cx: &mut App) {
     let owner_window_id = cx
         .try_global::<ImportOverlayState>()
         .and_then(|state| {
-            state.version.as_ref().map(|entry| entry.owner_window_id)
+            state.plugin.as_ref().map(|entry| entry.owner)
+                .or_else(|| state.version.as_ref().map(|entry| entry.owner_window_id))
                 .or_else(|| state.active.as_ref().map(|entry| entry.owner_window_id))
         });
     if let Some(owner_window_id) = owner_window_id {
@@ -146,5 +151,6 @@ pub fn clear_import_overlay(cx: &mut App) {
     cx.update_global(|state: &mut ImportOverlayState, _cx| {
         state.active = None;
         state.version = None;
+        state.plugin = None;
     });
 }

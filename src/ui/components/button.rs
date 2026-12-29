@@ -312,6 +312,20 @@ pub(crate) fn ghost_control(
         .px(px(8.))
 }
 
+/// A labeled back control with the same hit target as the catalog toolbar.
+pub(crate) fn back_link(
+    colors: &ThemeColors,
+    id: &'static str,
+    label: SharedString,
+) -> gpui::Stateful<gpui::Div> {
+    ghost_control(colors, id)
+        .px(px(9.))
+        .text_color(colors.text_secondary)
+        .child(themed_icon(lucide_gpui::icon!(chevron_left), 14., colors.text_secondary)
+            .debug_selector(|| format!("{id}-icon")))
+        .child(div().debug_selector(|| format!("{id}-label")).child(label))
+}
+
 pub fn ghost_button(
     colors: &ThemeColors,
     id: impl Into<ElementId>,

@@ -232,18 +232,8 @@ impl RenderOnce for ProjectBody {
 }
 
 pub(crate) fn back(colors: &ThemeColors, label: SharedString) -> Stateful<Div> {
-    ghost_button(colors, "plugin-project-back", "")
+    super::button::back_link(colors, "plugin-project-back", label)
         .debug_selector(|| "plugin-project-back".to_owned())
-        .h(px(34.))
-        .px(px(0.))
-        .gap(px(8.))
-        .text_color(colors.text_muted)
-        .child(themed_icon(
-            lucide_gpui::icon!(chevron_left),
-            16.,
-            colors.text_muted,
-        ))
-        .child(label)
 }
 
 pub(crate) fn heading(label: SharedString) -> Div {
