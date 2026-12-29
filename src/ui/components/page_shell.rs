@@ -94,6 +94,14 @@ pub fn page_frame(content: impl IntoElement) -> Div {
         )
 }
 
+/// Full-window desktop workspaces share page chrome and insets without the
+/// settings form's max-width constraint.
+pub fn workspace_frame(content: impl IntoElement) -> Div {
+    div().absolute().left(PAGE_INSET_X).right(PAGE_INSET_X)
+        .top(PAGE_INSET_TOP).bottom(PAGE_INSET_BOTTOM)
+        .min_w(px(0.)).min_h(px(0.)).child(div().size_full().child(content))
+}
+
 pub fn split_page(sidebar: impl IntoElement, content: impl IntoElement) -> Div {
     h_stack()
         .size_full()

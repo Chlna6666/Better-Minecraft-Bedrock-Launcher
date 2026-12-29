@@ -1,6 +1,6 @@
 use gpui::Window;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tracing::warn;
@@ -126,6 +126,74 @@ pub fn prompt_for_file_path(
         let _guard = guard;
         dialog.pick_file().await.map(|file| file.path().to_owned())
     })
+}
+
+/// One asynchronous native dialog entry point for shared path fields.
+/// No file is opened or saved here. The selected path is only a string.
+pub fn prompt_path(
+    window: &Window,
+    choice: &bmcbl_plugin_api::PathDialog,
+    current: &str,
+) -> Option<impl Future<Output = Option<PathBuf>> + use<>> {
+    use bmcbl_plugin_api::PathPickerMode;
+    let guard = try_open_native_file_dialog()?;
+    window.activate_window();
+    let mut dialog = rfd::AsyncFileDialog::new()
+        .set_parent(window)
+        .set_title(format!("BMCBL · {}", choice.label));
+    let (folder, filename) = path_dialog_seed(current, &choice.mode);
+    if let Some(folder) = folder {
+        dialog = dialog.set_directory(folder);
+    }
+    for filter in &choice.filters {
+        dialog = dialog.add_filter(&filter.name, &filter.extensions);
+    }
+    if choice.mode == PathPickerMode::SaveFile {
+        let name = filename.filter(|name| {
+            choice.filters.is_empty() || choice.filters.iter().flat_map(|f| &f.extensions)
+                .any(|ext| Path::new(name).extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case(ext)))
+        }).unwrap_or_else(|| choice.suggested_name.clone());
+        if !name.is_empty() {
+            dialog = dialog.set_file_name(name);
+        }
+    }
+    let mode = choice.mode.clone();
+    Some(async move {
+        let _guard = guard;
+        let result = match mode {
+            PathPickerMode::Folder => dialog.pick_folder().await,
+            PathPickerMode::OpenFile => dialog.pick_file().await,
+            PathPickerMode::SaveFile => dialog.save_file().await,
+        };
+        result.map(|file| file.path().to_owned())
+    })
+}
+
+/// Initial directory is derived lexically, and only from absolute local paths.
+/// In particular, never cause UNC/device-path resolution from plugin text.
+fn path_dialog_seed(current: &str, mode: &bmcbl_plugin_api::PathPickerMode) -> (Option<PathBuf>, Option<String>) {
+    use bmcbl_plugin_api::PathPickerMode;
+    let value = current.trim().trim_matches('"');
+    let path = Path::new(value);
+    if !path.is_absolute() || value.starts_with("\\\\") || value.starts_with("//") {
+        return (None, None);
+    }
+    #[cfg(windows)]
+    if !matches!(path.components().next(), Some(std::path::Component::Prefix(p))
+        if matches!(p.kind(), std::path::Prefix::Disk(_))) {
+        return (None, None);
+    }
+    let folder = if *mode == PathPickerMode::Folder {
+        Some(path.to_path_buf())
+    } else {
+        path.parent().map(Path::to_path_buf)
+    };
+    let name = if *mode == PathPickerMode::SaveFile {
+        path.file_name().and_then(|name| name.to_str()).filter(|name| {
+            !name.is_empty() && !name.chars().any(char::is_control) && !name.contains([':', '*', '?', '"', '<', '>', '|'])
+        }).map(str::to_owned)
+    } else { None };
+    (folder, name)
 }
 
 /// Open a native file picker and return a selected background image path.

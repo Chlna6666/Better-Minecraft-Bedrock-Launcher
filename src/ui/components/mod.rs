@@ -27,6 +27,8 @@ pub(crate) mod resource_install;
 pub mod minecraft_text;
 pub mod modal;
 pub mod page_shell;
+pub(crate) mod path_picker;
+pub(crate) mod progress;
 pub mod scroll;
 pub mod skeleton;
 pub mod slider;

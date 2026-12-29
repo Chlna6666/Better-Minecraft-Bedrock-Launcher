@@ -163,3 +163,14 @@ fn plugin_progress_uses_available_width_and_real_fraction(cx: &mut TestAppContex
         assert!((fill.size.width - track.size.width * 0.37).abs() <= px(1.));
     }
 }
+
+#[test]
+fn registered_plugin_icons_are_svg_paths_from_the_host_whitelist() {
+    assert_eq!(registered_icon_path("languages"), Some(lucide_gpui::icon!(languages)));
+    assert_eq!(registered_icon_path("users"), Some(lucide_gpui::icon!(users)));
+    assert_eq!(registered_icon_path("arrow_left_right"), Some(lucide_gpui::icon!(arrow_left_right)));
+    for unknown in ["../assets/secret.svg", "https://example.test/icon.svg", "not-a-host-icon"] {
+        assert_eq!(registered_icon_path(unknown), None);
+        assert_eq!(icon_path(unknown), lucide_gpui::icon!(info));
+    }
+}

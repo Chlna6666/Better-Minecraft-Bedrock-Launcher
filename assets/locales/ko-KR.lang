@@ -4387,3 +4387,8 @@ GameOptions.field.gfx_upscaling=그래픽 업스케일
 GameOptions.field.gamma_calibration=밝기 보정
 GameOptions.field.subtitle_duration=자막 표시 시간(설정값)
 GameOptions.field.frame_pacing_enabled=프레임 페이싱(모바일)
+
+PluginPathPicker.path_encoding=이 경로를 표시할 수 없습니다. 올바른 유니코드 이름의 파일을 선택하세요.
+PluginPathPicker.file_type=선택한 파일 형식이 필터와 일치하지 않습니다. 다른 파일을 선택하세요.
+
+Common.input_clear=입력 지우기

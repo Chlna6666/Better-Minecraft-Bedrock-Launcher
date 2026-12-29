@@ -4387,3 +4387,8 @@ GameOptions.field.gfx_upscaling=グラフィックスのアップスケール
 GameOptions.field.gamma_calibration=輝度キャリブレーション
 GameOptions.field.subtitle_duration=字幕の表示時間（設定値）
 GameOptions.field.frame_pacing_enabled=フレームペーシング（モバイル）
+
+PluginPathPicker.path_encoding=このパスは表現できません。有効な Unicode 名のファイルを選択してください。
+PluginPathPicker.file_type=選択したファイルの種類がフィルターと一致しません。別のファイルを選択してください。
+
+Common.input_clear=入力をクリア

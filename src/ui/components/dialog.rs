@@ -49,6 +49,32 @@ pub(crate) fn title_bar_with_pointer(
     activate_on_press: bool,
     dismiss: impl Fn(&mut App) + 'static,
 ) -> Div {
+    title_bar_with_content(
+        c,
+        div()
+            .min_w(px(0.))
+            .flex_1()
+            .line_clamp(2)
+            .text_size(px(18.))
+            .line_height(px(26.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(title.into()),
+        None,
+        activate_on_press,
+        dismiss,
+    )
+}
+
+/// The standard dialog chrome with a replaceable heading and an optional
+/// trailing action. A field may animate within that heading without changing
+/// the title bar or moving the dismissal target.
+pub(crate) fn title_bar_with_content(
+    c: &ThemeColors,
+    heading: impl IntoElement,
+    action: Option<AnyElement>,
+    activate_on_press: bool,
+    dismiss: impl Fn(&mut App) + 'static,
+) -> Div {
     let dismiss = Rc::new(dismiss);
     let dismiss_on_press = dismiss.clone();
     let quiet = ThemeColors {
@@ -63,31 +89,25 @@ pub(crate) fn title_bar_with_pointer(
         .flex_none()
         .items_center()
         .gap(px(12.))
+        .child(heading)
+        .children(action)
         .child(
-            div()
-                .min_w(px(0.))
-                .flex_1()
-                .line_clamp(2)
-                .text_size(px(18.))
-                .line_height(px(26.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(title.into()),
-        )
-        .child(
-            icon_action(&quiet, "dialog-close", lucide_gpui::icon!(x))
-                .debug_selector(|| "dialog-close".to_string())
-                .size(px(30.))
-                .rounded_full()
-                .bg(c.surface)
-                .border_color(transparent_black())
-                .when(activate_on_press, |button| {
-                    button.on_mouse_down(MouseButton::Left, move |_, _, cx| dismiss_on_press(cx))
-                })
-                .on_click(move |event, _, cx| {
-                    if !activate_on_press || event.is_keyboard() {
-                        dismiss(cx);
-                    }
-                }),
+            super::tooltip::Tooltip::new(t!("common.close")).attach(
+                icon_action(&quiet, "dialog-close", lucide_gpui::icon!(x))
+                    .debug_selector(|| "dialog-close".to_string())
+                    .size(px(30.))
+                    .rounded_full()
+                    .bg(c.surface)
+                    .border_color(transparent_black())
+                    .when(activate_on_press, |button| {
+                        button.on_mouse_down(MouseButton::Left, move |_, _, cx| dismiss_on_press(cx))
+                    })
+                    .on_click(move |event, _, cx| {
+                        if event.standard_click() && (!activate_on_press || event.is_keyboard()) {
+                            dismiss(cx);
+                        }
+                    }),
+            ),
         )
 }
 

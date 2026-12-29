@@ -1798,9 +1798,17 @@ impl ApplicationHandler<WindowsUserEvent> for WindowsApplication {
                         repeat,
                         ..
                     },
+                is_synthetic,
                 ..
             } => {
-                if let Some(keystroke) =
+                // Winit reconstructs pressed keys when a window gains focus.
+                // Those are state reconciliation, not new user actions: an
+                // Escape used to close a native dialog must not also dismiss
+                // its owner's page/modal. Keep synthetic releases so key-up
+                // consumers can clear state after focus loss; modifiers are
+                // independently synchronized by ModifiersChanged.
+                if should_dispatch_winit_key(state, is_synthetic)
+                    && let Some(keystroke) =
                     keystroke_from_winit(&logical_key, &physical_key, self.current_modifiers, &text)
                 {
                     let mut state_ref = window.0.state.borrow_mut();
@@ -1865,6 +1873,25 @@ impl ApplicationHandler<WindowsUserEvent> for WindowsApplication {
         ACTIVE_CONTEXT.with(|storage| {
             *storage.borrow_mut() = None;
         });
+    }
+}
+
+/// Focus reconciliation must never produce a fresh key-down action.
+fn should_dispatch_winit_key(state: ::winit::event::ElementState, is_synthetic: bool) -> bool {
+    !is_synthetic || state == ::winit::event::ElementState::Released
+}
+
+#[cfg(test)]
+mod keyboard_focus_tests {
+    use super::should_dispatch_winit_key;
+    use ::winit::event::ElementState;
+
+    #[test]
+    fn synthetic_focus_press_is_not_a_user_action() {
+        assert!(!should_dispatch_winit_key(ElementState::Pressed, true));
+        assert!(should_dispatch_winit_key(ElementState::Released, true));
+        assert!(should_dispatch_winit_key(ElementState::Pressed, false));
+        assert!(should_dispatch_winit_key(ElementState::Released, false));
     }
 }
 

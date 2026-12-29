@@ -1,3 +1,4 @@
+use gpui::FluentBuilder as _;
 use crate::ui::components::icon::themed_icon;
 use crate::ui::theme::{ThemeColors, tokens::font};
 use gpui::{
@@ -247,29 +248,29 @@ pub(crate) fn command_with_hover(
         (colors.surface, colors.surface_hover, colors.text_primary)
     };
     let focus = if primary { ink } else { colors.accent_text };
-    div()
-        .id(id)
+    command_geometry().id(id)
         .tab_index(0)
         .cursor_pointer()
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap(px(7.))
-        .h(px(36.))
-        .px(px(12.))
-        .rounded(px(10.))
-        // Reserve the focus ring in layout without drawing any idle stroke.
-        .border_1()
-        .border_color(gpui::transparent_black())
-        .text_size(px(font::SUBHEAD))
-        .font_weight(gpui::FontWeight::MEDIUM)
-        .whitespace_nowrap()
         .bg(fill)
         .text_color(ink)
         .hover(move |s| s.bg(hover_override.unwrap_or(hover)))
         .focus_visible(move |s| s.border_color(focus))
         .active(|style| style.opacity(0.92))
+}
+
+fn command_geometry() -> gpui::Div {
+    div().flex_none().flex().items_center().justify_center().gap(px(7.))
+        .h(px(36.)).px(px(12.)).rounded(px(10.))
+        .border_1().border_color(gpui::transparent_black())
+        .text_size(px(font::SUBHEAD)).font_weight(gpui::FontWeight::MEDIUM)
+        .whitespace_nowrap()
+}
+
+pub(crate) fn disabled_command(colors: &ThemeColors, label: impl Into<SharedString>, primary: bool, ghost: bool) -> gpui::Div {
+    command_geometry().when(ghost, |s| s.px(px(8.)))
+        .bg(if ghost { gpui::transparent_black() } else if primary { colors.accent } else { colors.surface })
+        .text_color(if primary { colors.btn_primary_text } else { colors.text_primary })
+        .opacity(0.45).child(label.into())
 }
 
 pub fn icon_action(

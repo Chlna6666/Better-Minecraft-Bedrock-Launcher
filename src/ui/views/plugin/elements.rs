@@ -1,13 +1,14 @@
+use gpui::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, AppContext, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
-    ObjectFit, ParentElement, SharedString, Styled, StyledImage, Window, div, img, px, relative,
+    AnyElement, App, AppContext, FontWeight, Hsla, InteractiveElement, IntoElement, StatefulInteractiveElement,
+    ObjectFit, ParentElement, SharedString, Styled, StyledImage, Window, div, img, px,
 };
 
 use crate::ui::components::dropdown::{Dropdown, DropdownOption};
 use crate::ui::components::icon::themed_icon;
 use crate::ui::components::input::{Input, InputEvent, InputSize, InputState};
 use crate::ui::state::theme::ThemeState;
-use crate::ui::theme::ThemeColors;
+use crate::ui::theme::{ThemeColors, tokens::{font, radius, space}};
 
 use bmcbl_plugin_runtime::{
     Align, BadgeNode, ButtonNode, CheckboxNode, ContainerNode, IconNode, ImageFit, ImageNode,
@@ -34,10 +35,12 @@ pub fn render_validated_view_tree(
         window,
         cx,
         colors,
+        &[],
+        None,
     )
 }
 
-fn render_node(
+pub(super) fn render_node(
     nodes: &[ViewNode],
     index: u32,
     plugin_id: &str,
@@ -45,6 +48,8 @@ fn render_node(
     window: &mut Window,
     cx: &mut App,
     colors: ThemeColors,
+    multiline_inputs: &[String],
+    select_width: Option<gpui::Pixels>,
 ) -> AnyElement {
     match &nodes[index as usize] {
         ViewNode::Container(ContainerNode { style, children }) => {
@@ -88,7 +93,7 @@ fn render_node(
                 }
             }
             for (position, &index) in children.iter().enumerate() {
-                let child = render_node(nodes, index, plugin_id, page_id, window, cx, colors);
+                let child = render_node(nodes, index, plugin_id, page_id, window, cx, colors, multiline_inputs, select_width);
                 if columns {
                     let child = div().min_w(px(0.)).child(child);
                     element = element.child(if compact {
@@ -122,13 +127,19 @@ fn render_node(
             let action_value = action_value.as_ref().map(|v| v.to_string());
             let plugin_id = plugin_id.to_string();
             let page_id = page_id.map(str::to_string);
-            let id = SharedString::from(format!("plugin-{plugin_id}-{index}"));
-            use crate::ui::components::button::{ghost_button, primary_button, secondary_button};
+            let id = SharedString::from(format!("plugin-button-{plugin_id}-{}-{action_id}-{index}", page_id.as_deref().unwrap_or_default()));
+            use crate::ui::components::button::{danger_button, ghost_button, primary_button, secondary_button};
+            if action_value.as_deref() == Some("bmcbl:disabled-command:v1") {
+                let secondary = matches!(style.color, Some(ThemeToken::SecondaryText | ThemeToken::MutedText));
+                let command = crate::ui::components::button::disabled_command(&colors, label.clone(), !secondary, secondary && style.text_size == TextSizeToken::Small);
+                return command.when(style.full_width, |s| s.w_full()).into_any_element();
+            }
             let mut button = match (style.color, style.text_size) {
-                (Some(ThemeToken::SecondaryText), TextSizeToken::Small) => {
+                (Some(ThemeToken::Danger), _) => danger_button(&colors, id, label.clone()),
+                (Some(ThemeToken::SecondaryText | ThemeToken::MutedText), TextSizeToken::Small) => {
                     ghost_button(&colors, id, label.clone())
                 }
-                (Some(ThemeToken::SecondaryText), _) => secondary_button(&colors, id, label.clone()),
+                (Some(ThemeToken::SecondaryText | ThemeToken::MutedText), _) => secondary_button(&colors, id, label.clone()),
                 (_, TextSizeToken::Small) => primary_button(&colors, id, label.clone())
                     .px(px(12.))
                     .py(px(6.)),
@@ -138,7 +149,8 @@ fn render_node(
                 button = button.w_full();
             }
             button
-                .on_mouse_up(MouseButton::Left, move |_event, _window, cx| {
+                .on_click(move |event, _window, cx| {
+                    if !event.standard_click() { return; }
                     crate::plugins::runtime::dispatch_plugin_action(
                         cx,
                         plugin_id.clone(),
@@ -149,7 +161,19 @@ fn render_node(
                 })
                 .into_any_element()
         }
-        ViewNode::Input(node) => render_input(node, index, plugin_id, page_id, window, cx),
+        ViewNode::Input(node) => {
+            if let Some(picker) = bmcbl_plugin_api::PathPicker::decode(node.action_value.as_deref()) {
+                // A tool can insert or remove status rows before this field
+                // while it reacts to a chosen file. Preserve the field's
+                // focus, viewport and undo state across unrelated tree edits.
+                let ordinal = path_picker_ordinal(nodes, index, &node.action_id);
+                render_input(node, index, plugin_id, page_id, window, cx, Some((picker, ordinal)))
+            } else if multiline_inputs.iter().any(|prefix| node.action_id.starts_with(prefix)) {
+                render_multiline_input(node, plugin_id, page_id, window, cx, &colors, false)
+            } else {
+                render_input(node, index, plugin_id, page_id, window, cx, None)
+            }
+        },
         ViewNode::Checkbox(CheckboxNode {
             label,
             checked,
@@ -164,32 +188,32 @@ fn render_node(
                 .as_ref()
                 .map(|v| v.to_string())
                 .or_else(|| Some((!*checked).to_string()));
-            let marker = if *checked { "✓" } else { "" };
-            styled_container(style, &colors)
+            let id = SharedString::from(format!("plugin-checkbox-{plugin_id}-{}-{action_id}-{index}", page_id.as_deref().unwrap_or_default()));
+            let mut checkbox = crate::ui::components::button::selectable(&colors, id)
                 .flex_row()
                 .items_center()
-                .gap(px(8.0))
-                .cursor_pointer()
+                .gap(px(space::SM))
+                .min_h(px(28.))
+                .p(px(f32::from(style.padding)))
+                .rounded(px(radius::SM))
                 .child(
                     div()
+                        .flex_none()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .size(px(18.0))
-                        .rounded(px(4.0))
+                        .size(px(18.))
+                        .rounded(px(radius::XS))
                         .border_1()
-                        .border_color(token_color(ThemeToken::Border, &colors))
-                        .bg(if *checked {
-                            token_color(ThemeToken::Accent, &colors)
-                        } else {
-                            token_color(ThemeToken::Surface, &colors)
-                        })
-                        .text_color(colors.btn_primary_text)
-                        .text_size(px(12.0))
-                        .child(marker),
+                        .border_color(if *checked { colors.accent } else { colors.border })
+                        .bg(if *checked { colors.accent } else { colors.surface })
+                        .children(checked.then(|| themed_icon(lucide_gpui::icon!(check), 12., colors.btn_primary_text))),
                 )
-                .child(styled_text(label.clone(), style, &colors).p_0())
-                .on_mouse_up(MouseButton::Left, move |_event, _window, cx| {
+                .child(styled_text(label.clone(), style, &colors).min_w(px(0.)).p_0());
+            if style.full_width { checkbox = checkbox.w_full(); }
+            checkbox
+                .on_click(move |event, _window, cx| {
+                    if !event.standard_click() { return; }
                     crate::plugins::runtime::dispatch_plugin_action(
                         cx,
                         plugin_id.clone(),
@@ -253,18 +277,13 @@ fn render_node(
                 .map(|option| DropdownOption::from(SharedString::from(option.label.clone())))
                 .collect();
             let values: Vec<String> = options.iter().map(|option| option.value.clone()).collect();
-            let trigger_label = if label.is_empty() {
-                label_text
-            } else {
-                label_text
-            };
+            let trigger_label = label_text;
             let plugin_id = plugin_id.to_string();
             let page_id = page_id.map(str::to_string);
             let action_id = action_id.to_string();
-            let mut element = styled_container(style, &colors)
-                .gap(px(6.0))
-                .child(styled_text(label.clone(), style, &colors).p_0());
-            element = element.child(Dropdown::new(
+            let mut element = styled_container(style, &colors).gap(px(space::SM));
+            if !label.is_empty() { element = element.child(styled_text(label.clone(), style, &colors).p_0()); }
+            let dropdown = Dropdown::new(
                 SharedString::from(format!(
                     "plugin-select-{}-{}-{}",
                     plugin_id,
@@ -272,7 +291,7 @@ fn render_node(
                     action_id
                 )),
                 &colors,
-                px(260.),
+                select_width.unwrap_or(px(260.)).min(px(260.)),
                 trigger_label,
                 menu_options,
                 selected_index,
@@ -289,7 +308,8 @@ fn render_node(
                         Some(value),
                     );
                 },
-            ));
+            );
+            element = element.child(if style.full_width { dropdown.fill_width() } else { dropdown });
             element.into_any_element()
         }
         ViewNode::Progress(ProgressNode {
@@ -302,16 +322,8 @@ fn render_node(
                 .filter(|total| *total > 0)
                 .map(|total| (*value as f64 / total as f64).clamp(0.0, 1.0))
                 .unwrap_or(0.0);
-            let track = div()
-                .w_full()
-                .h(px(7.0))
-                .rounded(px(999.0))
-                .bg(token_color(ThemeToken::Border, &colors))
-                .overflow_hidden();
-            let fill = div()
-                .h_full()
-                .w(relative(ratio as f32))
-                .bg(token_color(ThemeToken::Accent, &colors));
+            let track = crate::ui::components::progress::track(&colors, px(8.));
+            let fill = crate::ui::components::progress::fill(&colors, ratio as f32);
             #[cfg(test)]
             let track = track.debug_selector(|| format!("plugin-progress-track-{index}"));
             #[cfg(test)]
@@ -326,27 +338,36 @@ fn render_node(
         ViewNode::Link(LinkNode {
             label,
             url,
-            tooltip: _,
+            tooltip,
             style,
         }) => {
+            let id = SharedString::from(format!("plugin-link-{plugin_id}-{}-{index}", page_id.unwrap_or_default()));
             let plugin_id = plugin_id.to_string();
             let url = url.to_string();
-            styled_text(label.clone(), style, &colors)
+            let link = styled_text(label.clone(), style, &colors)
+                .id(id)
+                .tab_index(0)
                 .cursor_pointer()
-                .on_mouse_up(MouseButton::Left, move |_event, _window, cx| {
+                .focus_visible(|s| s.underline())
+                .on_click(move |event, _window, cx| {
+                    if !event.standard_click() { return; }
                     if let Err(error) =
                         crate::plugins::runtime::open_plugin_link(cx, &plugin_id, &url)
                     {
                         tracing::warn!(plugin_id, error = %error, "plugin link denied");
                     }
-                })
-                .into_any_element()
+                });
+            if let Some(tooltip) = tooltip.as_ref().filter(|text| !text.trim().is_empty()) {
+                crate::ui::components::tooltip::Tooltip::new(tooltip.clone()).attach(link).into_any_element()
+            } else {
+                link.into_any_element()
+            }
         }
         ViewNode::ItemList(ListNode { items, style }) => {
             let mut element = styled_container(style, &colors);
             for item in items {
                 element = element.child(render_node(
-                    nodes, *item, plugin_id, page_id, window, cx, colors,
+                    nodes, *item, plugin_id, page_id, window, cx, colors, multiline_inputs, select_width,
                 ));
             }
             element.into_any_element()
@@ -509,6 +530,14 @@ struct PluginInput {
     _events: gpui::Subscription,
 }
 
+fn path_picker_ordinal(nodes: &[ViewNode], index: u32, action: &str) -> usize {
+    nodes[..index as usize].iter().filter(|node| {
+        matches!(node, ViewNode::Input(input)
+            if input.action_id == action
+                && bmcbl_plugin_api::PathPicker::decode(input.action_value.as_deref()).is_some())
+    }).count()
+}
+
 fn render_input(
     node: &InputNode,
     index: u32,
@@ -516,13 +545,25 @@ fn render_input(
     page_id: Option<&str>,
     window: &mut Window,
     cx: &mut App,
+    picker: Option<(bmcbl_plugin_api::PathPicker, usize)>,
 ) -> AnyElement {
-    let key = SharedString::from(format!(
-        "plugin-input-{plugin_id}-{}-{}-{index}",
-        page_id.unwrap_or_default(),
-        node.action_id
-    ));
-    let state = window.use_keyed_state(key, cx, |window, cx| {
+    let generation = picker.as_ref().and_then(|_| page_id.and_then(|page|
+        crate::plugins::runtime::path_picker_generation(cx, plugin_id, page)));
+    let key = if let (Some((_, ordinal)), Some(generation), Some(page_id)) =
+        (&picker, generation, page_id)
+    {
+        SharedString::from(format!(
+            "plugin-path-input-{plugin_id:?}-{page_id:?}-{:?}-{ordinal}-{generation}",
+            node.action_id,
+        ))
+    } else {
+        SharedString::from(format!(
+            "plugin-input-{plugin_id}-{}-{}-{index}",
+            page_id.unwrap_or_default(),
+            node.action_id
+        ))
+    };
+    let state = window.use_keyed_state(key.clone(), cx, |window, cx| {
         let input = cx.new(|cx| {
             let mut input = InputState::new(window, cx);
             input.set_text(node.value.clone(), cx);
@@ -567,6 +608,25 @@ fn render_input(
         }
         state.input.clone()
     });
+    if let (Some((picker, _)), Some(page_id), Some(generation)) = (picker, page_id, generation)
+    {
+        let plugin = plugin_id.to_owned();
+        let page = page_id.to_owned();
+        let action = node.action_id.clone();
+        let colors = current_theme_colors(window.animation_time(), cx);
+        return crate::ui::components::path_picker::path_field(
+            key, &input, &node.placeholder, &picker, &colors, window, cx,
+            move |value, cx| {
+                if crate::plugins::runtime::path_picker_generation(cx, &plugin, &page) != Some(generation) {
+                    return false;
+                }
+                crate::plugins::runtime::dispatch_path_picker_action(
+                    cx, plugin.clone(), page.clone(), generation, action.clone(), value,
+                );
+                true
+            },
+        );
+    }
     let mut control = Input::new(&input).min_w(px(0.));
     if node.style.text_size == TextSizeToken::Small {
         // A definite height lets the input's full-height text area resolve inside a row.
@@ -583,12 +643,72 @@ fn render_input(
     }
 }
 
+/// Workspace input uses the launcher's shared multiline PlainText control.
+struct WorkspaceInput {
+    editor: gpui::Entity<crate::ui::components::code_editor::CodeEditorState>,
+    value: String,
+    _events: gpui::Subscription,
+}
+
+pub(super) fn render_multiline_input(
+    node: &InputNode,
+    plugin_id: &str,
+    page_id: Option<&str>,
+    window: &mut Window,
+    cx: &mut App,
+    colors: &ThemeColors,
+    fill: bool,
+) -> AnyElement {
+    use crate::ui::components::code_editor::{CodeEditor, CodeEditorEvent, CodeEditorState};
+    let key = SharedString::from(format!("workspace-input-{plugin_id}-{}-{}", page_id.unwrap_or_default(), node.action_id));
+    let state = window.use_keyed_state(key, cx, |window, cx| {
+        let editor = cx.new(|cx| {
+            let mut editor = CodeEditorState::plain_text(cx);
+            editor.set_value(node.value.clone(), cx);
+            editor
+        });
+        let plugin = plugin_id.to_owned();
+        let page = page_id.map(str::to_owned);
+        let action = node.action_id.clone();
+        let events = window.subscribe(&editor, cx, move |editor, event, _, cx| {
+            let id = match event {
+                CodeEditorEvent::Change => action.clone(),
+                CodeEditorEvent::SaveRequested => format!("{action}-submit"),
+                _ => return,
+            };
+            let value = editor.read(cx).value().to_string();
+            crate::plugins::runtime::dispatch_plugin_action(cx, plugin.clone(), page.clone(), id, Some(value));
+        });
+        WorkspaceInput { editor, value: node.value.clone(), _events: events }
+    });
+    let editor = state.update(cx, |state, cx| {
+        if state.value != node.value {
+            state.value = node.value.clone();
+            state.editor.update(cx, |editor, cx| {
+                if editor.value().as_ref() != state.value {
+                    editor.set_value(state.value.clone(), cx);
+                }
+            });
+        }
+        state.editor.clone()
+    });
+    let height = (window.viewport_size().height / px(1.) - 470.).clamp(80., 360.);
+    let frame = if fill { div().size_full().min_h(px(0.)).min_w(px(0.)) } else { div().w_full().h(px(height)) };
+    frame.child(
+        CodeEditor::new(&editor, colors).placeholder(node.placeholder.clone())
+            .size_full().rounded(px(8.)).bg(colors.canvas_field)
+            .text_size(px(14.)).line_height(px(23.))
+            .text_color(colors.text_primary)
+    ).into_any_element()
+}
+
 fn row_cell(node: &ViewNode, child: AnyElement) -> gpui::Div {
     let fills_row = match node {
         ViewNode::Container(node) => node.style.full_width,
         ViewNode::Text(node) => node.style.full_width,
         ViewNode::Input(node) => node.style.full_width,
         ViewNode::Button(node) => node.style.full_width,
+        ViewNode::Select(node) => node.style.full_width,
         _ => false,
     };
     let cell = div().min_w(px(0.)).child(child);
@@ -713,14 +833,16 @@ fn token_color(token: ThemeToken, colors: &ThemeColors) -> Hsla {
 
 fn text_size(size: TextSizeToken) -> gpui::Pixels {
     match size {
-        TextSizeToken::Small => px(12.0),
-        TextSizeToken::Body => px(14.0),
-        TextSizeToken::Title => px(19.0),
+        TextSizeToken::Small => px(font::FOOTNOTE),
+        TextSizeToken::Body => px(font::BODY),
+        TextSizeToken::Title => px(font::TITLE),
     }
 }
 
-pub(crate) fn icon_path(name: &str) -> &'static str {
-    match name {
+/// Resolve only host-owned icons. Guest-provided names can never select an
+/// arbitrary asset path; the toolbox and rendered page share this registry.
+pub(crate) fn registered_icon_path(name: &str) -> Option<&'static str> {
+    Some(match name {
         "settings" => lucide_gpui::icon!(settings),
         "alert" => lucide_gpui::icon!(circle_alert),
         "star" => lucide_gpui::icon!(star),
@@ -728,8 +850,16 @@ pub(crate) fn icon_path(name: &str) -> &'static str {
         "users" => lucide_gpui::icon!(users),
         "activity" => lucide_gpui::icon!(activity),
         "network" => lucide_gpui::icon!(network),
-        _ => lucide_gpui::icon!(info),
-    }
+        "arrow_left_right" | "arrow-left-right" => lucide_gpui::icon!(arrow_left_right),
+        "languages" => lucide_gpui::icon!(languages),
+        "puzzle" => lucide_gpui::icon!(puzzle),
+        "info" => lucide_gpui::icon!(info),
+        _ => return None,
+    })
+}
+
+pub(crate) fn icon_path(name: &str) -> &'static str {
+    registered_icon_path(name).unwrap_or(lucide_gpui::icon!(info))
 }
 
 pub fn fallback_panel(message: impl Into<SharedString>) -> gpui::Div {

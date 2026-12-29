@@ -119,6 +119,37 @@ impl Default for PluginLoadOrder {
     }
 }
 
+/// Opt-in desktop workspace presentation. This extension is package metadata,
+/// so older 1.0.0 component binaries retain their existing ABI and form layout.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceLayout {
+    /// Input action prefixes whose controls use the shared plain-text editor.
+    #[serde(default)]
+    pub multiline_inputs: Vec<String>,
+    /// Optional column descriptions enable a compact desktop table pane.
+    #[serde(default)]
+    pub table_columns: Vec<WorkspaceTableColumn>,
+    /// Center a single-pane document-open or empty state within available height.
+    #[serde(default)]
+    pub centered_when_empty: bool,
+    /// Stack a full-width results table above a two-column comparison editor.
+    #[serde(default)]
+    pub stacked_table: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceTableColumn {
+    pub title: String,
+    /// Fixed-width semantic columns (for example status); otherwise share remaining width.
+    #[serde(default)]
+    pub width: Option<u16>,
+    /// Optional minimum pane width before showing a nonessential column.
+    #[serde(default)]
+    pub hide_below: Option<u16>,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 struct RawPluginManifest {
     schema_version: u32,
@@ -164,6 +195,8 @@ struct RawPluginManifest {
     capabilities: Vec<String>,
     #[serde(default)]
     game_mods: Vec<super::game_mods::Declaration>,
+    #[serde(default)]
+    workspaces: BTreeMap<String, WorkspaceLayout>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -242,6 +275,7 @@ pub struct PluginManifest {
     pub limits: PluginLimits,
     pub dependencies: BTreeMap<String, String>,
     pub capabilities: BTreeSet<PluginCapability>,
+    pub workspaces: BTreeMap<String, WorkspaceLayout>,
     pub(crate) game_mods: Vec<super::game_mods::Declaration>,
     pub root_dir: PathBuf,
     pub pending_backup_dir: Option<PathBuf>,
@@ -343,6 +377,25 @@ impl PluginManifest {
             };
             capabilities.insert(parsed);
         }
+        if raw.workspaces.len() > 32 {
+            bail!("too many plugin workspace pages");
+        }
+        for (page, layout) in &raw.workspaces {
+            if page.is_empty() || page.len() > 128 ||
+                !page.bytes().all(|c| c.is_ascii_alphanumeric() || b"_-. ".contains(&c)) ||
+                layout.multiline_inputs.len() > 32 ||
+                layout.multiline_inputs.iter().any(|p| p.is_empty() || p.len() > 128 || p.chars().any(char::is_control)) {
+                bail!("invalid plugin workspace page or input prefix: {page}");
+            }
+            if layout.table_columns.len() > 8 || layout.table_columns.iter().any(|column|
+                column.title.trim().is_empty() || column.title.len() > 128 ||
+                column.title.chars().any(char::is_control) ||
+                column.width.is_some_and(|w| !(48..=400).contains(&w)) ||
+                column.hide_below.is_some_and(|w| !(200..=1200).contains(&w))
+            ) {
+                bail!("invalid workspace table columns: {page}");
+            }
+        }
         let mut tags = Vec::new();
         for tag in raw.tags {
             let tag = tag.trim();
@@ -384,6 +437,7 @@ impl PluginManifest {
             limits,
             dependencies: raw.dependencies,
             capabilities,
+            workspaces: raw.workspaces,
             game_mods,
             root_dir,
             pending_backup_dir,

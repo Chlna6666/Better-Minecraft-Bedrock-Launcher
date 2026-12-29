@@ -1,4 +1,5 @@
 pub(crate) mod elements;
+mod workspace;
 
 use std::{sync::Arc, time::Duration};
 
@@ -62,13 +63,24 @@ impl Render for PluginPageView {
             // Keep the input and visual track mounted during background re-renders.
             crate::plugins::runtime::request_page_render(cx, &self.plugin_id, &self.page_id);
         }
+        let layout = crate::plugins::runtime::plugin_manifest_snapshot(cx, &self.plugin_id)
+            .and_then(|manifest| manifest.workspaces.get(&self.page_id).cloned());
+        let workspace = tool && layout.is_some() && error.is_none()
+            && self.content.as_deref().is_some_and(workspace::valid_workspace);
+        let mut workspace_toolbar = None;
         let content = if let Some(error) = error {
             self.content = None;
             crate::ui::views::plugin::elements::fallback_panel(error.to_string()).into_any_element()
         } else if let Some(tree) = &self.content {
-            let body =
-                render_validated_view_tree(tree, &self.plugin_id, Some(&self.page_id), window, cx);
-            if tool && self.animate_content {
+            let body = if workspace {
+                let (toolbar, body) = workspace::render_workspace(
+                    tree, &self.plugin_id, &self.page_id, layout.as_ref().unwrap(), colors, window, cx);
+                workspace_toolbar = toolbar;
+                body
+            } else {
+                render_validated_view_tree(tree, &self.plugin_id, Some(&self.page_id), window, cx)
+            };
+            if tool && self.animate_content && !workspace {
                 let enter = Animation::from_spec(
                     AnimationSpec::new(Duration::from_millis(180))
                         .ease(Easing::OutCubic)
@@ -107,13 +119,12 @@ impl Render for PluginPageView {
             )
             .tab_stop(true)
             .on_click(|_, _, cx| navigation::navigate_target(cx, RouteTarget::Tools));
-            page_frame(
-                v_stack()
+            let shell = v_stack()
                     .size_full()
                     .min_h(px(0.))
                     .min_w(px(0.))
                     .px(inset)
-                    .gap(px(12.))
+                    .gap(px(if workspace { 8. } else { 12. }))
                     .on_key_down(|event: &gpui::KeyDownEvent, _, cx| {
                         if event.keystroke.key == "escape" {
                             cx.stop_propagation();
@@ -122,14 +133,17 @@ impl Render for PluginPageView {
                     })
                     .child(
                         h_stack()
-                            .w_full().h(px(40.)).border_b_1().border_color(colors.border)
+                            .w_full().h(px(if workspace { 46. } else { 40. })).border_b_1().border_color(colors.border)
                             .items_center()
                             .gap(px(8.))
                             .flex_none()
                             .child(back)
-                            .child(detail_title(title)),
+                            .child(detail_title(title).flex_none())
+                            .children(workspace_toolbar.map(|toolbar| div().flex_1().min_w(px(0.)).pl(px(12.)).child(toolbar))),
                     )
-                    .child(
+                    .child(if workspace {
+                        div().size_full().min_w(px(0.)).min_h(px(0.)).flex_1().child(content).into_any_element()
+                    } else {
                         div()
                             .id("plugin-tool-page-scroll")
                             .flex_1()
@@ -138,9 +152,13 @@ impl Render for PluginPageView {
                             .overflow_y_scrollbar()
                             .child(h_stack().w_full().justify_center().child(
                                 div().w_full().max_w(px(880.)).min_w(px(0.)).child(content),
-                            )),
-                    ),
-            )
+                            )).into_any_element()
+                    });
+            if workspace {
+                crate::ui::components::page_shell::workspace_frame(shell)
+            } else {
+                page_frame(shell)
+            }
         } else {
             page_frame(
                 page_panel(&colors).size_full().min_w(px(0.)).child(

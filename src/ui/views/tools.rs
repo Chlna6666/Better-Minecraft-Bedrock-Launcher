@@ -113,17 +113,13 @@ impl RenderOnce for ToolsPage {
                 continue;
             };
             has_tools = true;
-            let worldport = page.plugin_id.to_ascii_lowercase().contains("worldport");
+            let glyph = link.icon.as_deref().and_then(crate::ui::views::plugin::elements::registered_icon_path).unwrap_or(lucide_gpui::icon!(puzzle));
             let route = RouteTarget::Tool {
                 plugin_id: page.plugin_id,
                 page_id: page.page_id,
             };
             let id = SharedString::from(route.pathname().into_owned());
-            let name = if worldport {
-                t!("Tools.conversion")
-            } else {
-                link.label.into()
-            };
+            let name: SharedString = link.label.into();
             let description = if name.trim() == page.title.trim() {
                 SharedString::default()
             } else {
@@ -133,15 +129,11 @@ impl RenderOnce for ToolsPage {
                 tool_row(
                     &c,
                     id,
-                    if worldport {
-                        lucide_gpui::icon!(arrow_left_right)
-                    } else {
-                        lucide_gpui::icon!(puzzle)
-                    },
+                    glyph,
                     name,
                     description,
                 )
-                .on_click(move |_, _, cx| navigation::navigate_target(cx, route.clone())),
+                .on_click(move |event, _, cx| { if event.standard_click() { navigation::navigate_target(cx, route.clone()); } }),
             );
         }
         let discover = diag_link(&c, "tools-plugin-catalog", t!("PluginSettings.explore"))

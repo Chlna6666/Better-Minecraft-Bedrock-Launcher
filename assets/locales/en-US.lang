@@ -4713,3 +4713,8 @@ GameOptions.field.gfx_upscaling=Graphics upscaling
 GameOptions.field.gamma_calibration=Vibrant Visuals brightness calibration
 GameOptions.field.subtitle_duration=Caption display duration
 GameOptions.field.frame_pacing_enabled=Frame pacing (mobile)
+
+PluginPathPicker.path_encoding=This path cannot be represented. Choose a file with a valid Unicode name.
+PluginPathPicker.file_type=The selected file type does not match the filter. Choose another file.
+
+Common.input_clear=Clear input

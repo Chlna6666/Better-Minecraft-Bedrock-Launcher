@@ -30,6 +30,10 @@ pub use bmcbl_plugin_macros::{bmcbl_plugin, plugin_metadata};
 
 pub mod app;
 pub mod native;
+pub mod native_component_panel;
+pub use native_component_panel::{NativeComponentPanel, NativeComponentStatus};
+pub mod path_picker;
+pub use path_picker::{PathDialog, PathFilter, PathPicker, PathPickerMode};
 
 /// Calls native Bedrock DLLs installed once under BMCBL/plugins.
 ///
@@ -1178,6 +1182,17 @@ impl View {
         Self::node(node)
     }
 
+    /// A low-emphasis command, rendered as the application's native ghost button.
+    #[must_use]
+    pub fn ghost_button(label: impl Into<String>, action_id: impl Into<String>) -> Self {
+        let mut node = button(label, action_id);
+        if let ViewNode::Button(button) = &mut node {
+            button.style.color = Some(ThemeToken::SecondaryText);
+            button.style.text_size = TextSizeToken::Small;
+        }
+        Self::node(node)
+    }
+
     /// Dispatches the current text as the action value when the user edits the input.
     #[must_use]
     pub fn input(
@@ -1190,6 +1205,24 @@ impl View {
             placeholder: placeholder.into(),
             action_id: action_id.into(),
             action_value: None,
+            style: ViewStyle { full_width: true, ..default_style() },
+        }))
+    }
+
+    /// A native path field. Selection emits the same Change action as typing;
+    /// dismissal preserves the value. Older hosts render the editable input.
+    #[must_use]
+    pub fn path_picker(
+        value: impl Into<String>,
+        placeholder: impl Into<String>,
+        action_id: impl Into<String>,
+        picker: PathPicker,
+    ) -> Self {
+        Self::node(ViewNode::Input(InputNode {
+            value: value.into(),
+            placeholder: placeholder.into(),
+            action_id: action_id.into(),
+            action_value: picker.encode(),
             style: ViewStyle { full_width: true, ..default_style() },
         }))
     }
@@ -1229,6 +1262,28 @@ impl View {
         selected: Option<impl Into<String>>,
     ) -> Self {
         Self::node(select(label, action_id, options, selected))
+    }
+
+    /// A select field that fills its allocated layout cell.
+    #[must_use]
+    pub fn select_full(label: impl Into<String>, action_id: impl Into<String>, options: impl IntoIterator<Item = SelectOption>, selected: Option<impl Into<String>>) -> Self {
+        let mut node = select(label, action_id, options, selected);
+        if let ViewNode::Select(ref mut select) = node { select.style.full_width = true; }
+        Self::node(node)
+    }
+
+    /// Keep command positions stable when a prerequisite is unavailable.
+    #[must_use]
+    pub fn command_enabled(label: impl Into<String>, action_id: impl Into<String>, primary: bool, ghost: bool, enabled: bool) -> Self {
+        let label = label.into();
+        let action = action_id.into();
+        let mut node = button(label, action);
+        if let ViewNode::Button(ref mut button) = node {
+            if !primary { button.style.color = Some(ThemeToken::SecondaryText); }
+            if ghost { button.style.text_size = TextSizeToken::Small; }
+            if !enabled { button.action_value = Some("bmcbl:disabled-command:v1".into()); }
+        }
+        Self::node(node)
     }
 
     #[must_use]
@@ -1545,6 +1600,72 @@ impl ViewTreeBuilder {
 
         index
     }
+}
+
+/// Compose a package-declared desktop workspace. The host keeps the toolbar,
+/// sidebar header and footer, editor actions and status bar outside scroll regions.
+/// Declare \`[workspaces.<page-id>]\` in the plugin package metadata. A missing
+/// sidebar is represented by an empty pane while opening a resource.
+/// The wire representation is ordinary 1.0.0 containers.
+pub fn workspace_pane(header: View, content: View, footer: View) -> View {
+    View::column().padding(0).gap(0).full_width()
+        .child(header).child(content).child(footer).into()
+}
+
+/// Standard two-line selectable item for the workspace sidebar's list body.
+pub fn workspace_list_item(
+    title: impl Into<String>,
+    description: impl Into<String>,
+    action: impl Into<String>,
+    value: impl Into<String>,
+    selected: bool,
+) -> View {
+    let title = title.into().replace(['\n', '\r'], " ");
+    let description = description.into().replace(['\n', '\r'], " ");
+    View::node(ViewNode::Button(ButtonNode {
+        label: format!("{title}\n{description}"),
+        action_id: action.into(),
+        action_value: Some(value.into()),
+        style: ViewStyle {
+            background: selected.then_some(ThemeToken::Accent),
+            color: Some(ThemeToken::SecondaryText),
+            full_width: true,
+            text_size: TextSizeToken::Small,
+            ..default_style()
+        },
+    }))
+}
+
+
+/// Native compact table row for the workspace list pane. Declare the same
+/// number of table columns in workspace manifest metadata. Cells are snippets;
+/// control characters are flattened here, never in source storage or detail data.
+pub fn workspace_table_row(
+    cells: &[&str],
+    action: impl Into<String>,
+    value: impl Into<String>,
+    selected: bool,
+) -> View {
+    let label = cells.iter().map(|cell| cell.replace(['\r', '\n', '\t'], " "))
+        .collect::<Vec<_>>().join("\t");
+    View::node(ViewNode::Button(ButtonNode {
+        label,
+        action_id: action.into(),
+        action_value: Some(value.into()),
+        style: ViewStyle {
+            background: selected.then_some(ThemeToken::Accent),
+            color: Some(ThemeToken::SecondaryText),
+            full_width: true,
+            text_size: TextSizeToken::Small,
+            ..default_style()
+        },
+    }))
+}
+
+pub fn workspace_page(toolbar: View, sidebar: Option<View>, detail: View, status: View) -> ViewTree {
+    let sidebar = sidebar.unwrap_or_else(|| View::column().padding(0).gap(0).into());
+    View::column().padding(0).gap(0).full_width()
+        .child(toolbar).child(sidebar).child(detail).child(status).finish()
 }
 
 #[must_use]

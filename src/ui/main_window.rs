@@ -991,57 +991,34 @@ impl MainWindowView {
                     .into_any_element()
             }
         };
-        let title = modal.title.clone();
-        let content = crate::ui::components::dialog::container(&model.theme_colors, width)
+        // Plugin pages provide content only. Dialog chrome, sizing, close icon,
+        // hover/focus behavior and dismissal all come from the host design system.
+        let colors = &model.theme_colors;
+        let inset = if width < px(500.) { px(16.) } else { px(24.) };
+        let content = crate::ui::components::dialog::container(colors, width)
+            .w(width)
             .h(height)
-            .shadow_lg()
+            .max_h(height)
+            .child(crate::ui::components::dialog::title_bar(
+                colors, modal.title.clone(), move |cx| close_button.dismiss(cx),
+            ).pl(inset))
             .child(
                 div()
-                    .flex()
-                    .flex_none()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
-                    .px(px(22.0))
-                    .py(px(12.0))
-                    .border_b_1()
-                    .border_color(Hsla {
-                        a: 0.24,
-                        ..model.theme_colors.border
-                    })
-                    .child(
-                        div()
-                            .text_size(px(17.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(model.theme_colors.text_primary)
-                            .child(title),
-                    )
-                    .child(
-                        crate::ui::components::button::ghost_button(
-                            &model.theme_colors,
-                            "plugin-modal-close",
-                            t!("common.close"),
-                        )
-                        .on_click(move |_, _, cx| close_button.dismiss(cx)),
-                    ),
-            )
-            .child(
-                div()
+                    .id(SharedString::from(format!("plugin-dialog-scroll/{}/{}", modal.plugin_id, modal.page_id)))
                     .flex_1()
+                    .w_full()
+                    .min_w(px(0.))
                     .min_h(px(0.))
                     .overflow_y_scrollbar()
-                    .px(px(22.0))
-                    .py(px(18.0))
+                    .px(inset)
+                    .pt(px(4.))
+                    .pb(px(16.))
                     .child(page),
             );
 
         crate::ui::components::modal::dismissible_layer(
             content,
-            Hsla {
-                a: 0.28,
-                ..gpui::black()
-            },
+            colors.backdrop,
             close,
             crate::ui::components::modal::DismissOptions::default().with_handle(dismiss),
         )

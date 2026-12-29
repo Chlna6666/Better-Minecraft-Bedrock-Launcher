@@ -705,6 +705,7 @@ pub struct Dropdown {
     rounded: Option<Pixels>,
     menu_width_limit: Option<Pixels>,
     trigger_fit: Option<(Pixels, Pixels)>,
+    fill_width: bool,
     on_open: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
     align_end: bool,
     flat: bool,
@@ -736,6 +737,7 @@ impl Dropdown {
             rounded: None,
             menu_width_limit: None,
             trigger_fit: None,
+            fill_width: false,
             on_open: None,
             align_end: false,
             flat: false,
@@ -781,6 +783,7 @@ impl Dropdown {
             rounded: None,
             menu_width_limit: None,
             trigger_fit: None,
+            fill_width: false,
             on_open: None,
             align_end: false,
             flat: false,
@@ -837,6 +840,12 @@ impl Dropdown {
         self
     }
 
+    /// Fill the allocated field width and anchor the menu to actual trigger bounds.
+    pub fn fill_width(mut self) -> Self {
+        self.fill_width = true;
+        self
+    }
+
     pub(crate) fn on_open(mut self, handler: impl Fn(&mut Window, &mut App) + 'static) -> Self {
         self.on_open = Some(Rc::new(handler));
         self
@@ -864,6 +873,7 @@ impl RenderOnce for Dropdown {
             rounded,
             menu_width_limit,
             trigger_fit,
+            fill_width,
             on_open,
             align_end,
             flat,
@@ -998,6 +1008,7 @@ impl RenderOnce for Dropdown {
             .focus_visible(|s| s.border_color(colors.accent_text))
             .font_weight(FontWeight::NORMAL)
             .w(width)
+            .when(fill_width, |element| element.w_full().min_w(px(0.)))
             .h(trigger_height)
             .rounded(rounded.unwrap_or(px(10.)))
             .relative()
@@ -1223,7 +1234,7 @@ impl RenderOnce for Dropdown {
             });
             snapshot
         };
-        let menu_anchor_width = if trigger_fit.is_some() { px(0.) } else { width };
+        let menu_anchor_width = if trigger_fit.is_some() { px(0.) } else if fill_width { trigger_bounds.as_ref().map(|b| b.size.width).unwrap_or(width) } else { width };
         let menu_width =
             desired_dropdown_menu_width(widest_label, menu_anchor_width, window_size.width);
         let menu_width = menu_width_limit.map_or(menu_width, |limit| {

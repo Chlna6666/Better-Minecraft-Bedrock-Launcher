@@ -4713,3 +4713,8 @@ GameOptions.field.gfx_upscaling=图形升频
 GameOptions.field.gamma_calibration=灵动视效亮度校准
 GameOptions.field.subtitle_duration=字幕显示时长（原始数值）
 GameOptions.field.frame_pacing_enabled=帧节奏控制（移动端）
+
+PluginPathPicker.path_encoding=无法表示此路径，请选择使用有效 Unicode 文件名的文件。
+PluginPathPicker.file_type=所选文件类型与当前筛选条件不符，请重新选择。
+
+Common.input_clear=清空输入

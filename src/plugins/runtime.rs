@@ -4648,6 +4648,31 @@ pub fn dispatch_plugin_action(
     dispatch_app_event(cx, event);
 }
 
+/// Native picker results are scoped to the page and generation which opened
+/// the dialog. A reload/disable while the OS owns focus drops the stale result.
+pub(crate) fn path_picker_generation(cx: &App, plugin_id: &str, page_id: &str) -> Option<u64> {
+    let registry = cx.try_global::<PluginRegistry>()?;
+    let instance = registry.plugins.get(plugin_id)?;
+    (instance.enabled
+        && matches!(instance.state, PluginLoadState::Loaded { .. })
+        && instance.manifest.has_capability(&PluginCapability::UiPage)
+        && registry.page(plugin_id, page_id).is_some())
+        .then_some(instance.generation)
+}
+
+pub(crate) fn dispatch_path_picker_action(
+    cx: &mut App, plugin_id: String, page_id: String, generation: u64,
+    action_id: String, value: String,
+) {
+    if path_picker_generation(cx, &plugin_id, &page_id) != Some(generation) {
+        return;
+    }
+    enqueue_app_event(cx, PluginEvent {
+        plugin_id: Some(plugin_id), page_id: Some(page_id),
+        kind: PluginEventKind::Action { action_id, value: Some(value) },
+    }, Some(generation), Arc::new(Mutex::new(EventCascade::new())));
+}
+
 pub fn show_toast(cx: &mut App, plugin_id: &str, message: String) -> Result<()> {
     let manifest = cx
         .global::<PluginRegistry>()

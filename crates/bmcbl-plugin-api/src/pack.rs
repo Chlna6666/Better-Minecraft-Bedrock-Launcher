@@ -95,6 +95,8 @@ struct BmcblPluginMetadata {
     #[serde(default)]
     game_mods: Vec<toml::Value>,
     #[serde(default)]
+    workspaces: BTreeMap<String, toml::Value>,
+    #[serde(default)]
     limits: BmcblPluginLimits,
 }
 
@@ -284,6 +286,9 @@ fn generate_plugin_manifest(
         String::new(),
     ]
     .join("\n");
+    if !metadata.workspaces.is_empty() {
+        manifest.push_str(&toml::to_string(&BTreeMap::from([("workspaces", &metadata.workspaces)]))?);
+    }
     if !metadata.game_mods.is_empty() {
         manifest.push_str(&toml::to_string(&BTreeMap::from([("game_mods", &metadata.game_mods)]))?);
     }
@@ -1424,6 +1429,7 @@ mod tests {
                         config_default: Some("config/default.toml".to_string()),
                         config_schema: Some("config/schema.toml".to_string()),
                         game_mods: Vec::new(),
+                        workspaces: BTreeMap::new(),
                         permissions: BmcblPluginPermissions {
                             network: BmcblPluginAllowList {
                                 allow: vec![

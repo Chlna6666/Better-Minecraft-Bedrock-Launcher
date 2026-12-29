@@ -1,10 +1,10 @@
 use crate::ui::state::theme::ThemeState;
 use gpui::{
-    App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId,
+    App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, Element, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, Font,
     GlobalElementId, Hsla, InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, LayoutId,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, ParentElement, Pixels,
-    Point, Render, RenderOnce, ShapedLine, SharedString, Style, Styled, TextRun, UnderlineStyle,
+    Point, Render, RenderOnce, ShapedLine, SharedString, StatefulInteractiveElement, Style, Styled, TextRun, UnderlineStyle,
     Utf16Selection, Window, actions, div, fill, hsla, point, px, relative, size,
 };
 use std::ops::Range;
@@ -14,6 +14,7 @@ use unicode_segmentation::UnicodeSegmentation;
 const CURSOR_BLINK_HALF_PERIOD: Duration = Duration::from_millis(500);
 const INPUT_UNDO_LIMIT: usize = 128;
 const INPUT_UNDO_COALESCE_WINDOW: Duration = Duration::from_millis(650);
+const CARET_WIDTH: f32 = 1.5;
 
 actions!(
     input,
@@ -106,6 +107,15 @@ struct InputEditSnapshot {
     selection_reversed: bool,
 }
 
+/// Cached, display-only projection for a long unfocused field. The editable
+/// value and full shaped line remain authoritative for keyboard/IME/copy.
+#[derive(Clone)]
+struct IdleProjection {
+    width: Pixels,
+    prefix_len: usize,
+    line: ShapedLine,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum InputEditKind {
     Insert,
@@ -122,7 +132,7 @@ impl InputSize {
                 gap: 2.0,
                 padding_x: 11.0,
                 clear_slot: 24.0,
-                clear_icon: 15.0,
+                clear_icon: 14.0,
                 text_size: 13.0,
             },
             Self::Medium => InputMetrics {
@@ -131,7 +141,7 @@ impl InputSize {
                 gap: 3.0,
                 padding_x: 11.0,
                 clear_slot: 28.0,
-                clear_icon: 17.0,
+                clear_icon: 16.0,
                 text_size: 14.0,
             },
         }
@@ -154,6 +164,8 @@ pub struct InputState {
     last_layout_color: Option<Hsla>,
     last_layout_placeholder_active: bool,
     last_bounds: Option<Bounds<Pixels>>,
+    horizontal_offset: Pixels,
+    idle_projection: Option<IdleProjection>,
     is_selecting: bool,
     cursor_blink_generation: u64,
     cursor_blink_started: Instant,
@@ -203,6 +215,8 @@ impl InputState {
             last_layout_color: None,
             last_layout_placeholder_active: false,
             last_bounds: None,
+            horizontal_offset: px(0.),
+            idle_projection: None,
             is_selecting: false,
             cursor_blink_generation: 0,
             cursor_blink_started: Instant::now(),
@@ -261,6 +275,23 @@ impl InputState {
         self.selected_range = end..end;
         self.selection_reversed = false;
         self.marked_range = None;
+        cx.notify();
+    }
+
+    /// A value explicitly chosen by the user in a native picker. The caller
+    /// already publishes the selection event, so do not emit it a second
+    /// time. Keep the previous draft available to the usual Undo action.
+    pub(crate) fn accept_chosen_value(&mut self, value: impl Into<SharedString>, cx: &mut Context<Self>) {
+        let value = value.into();
+        let end = value.len();
+        if self.value != value {
+            self.push_edit_checkpoint(InputEditKind::Replace);
+            self.value = value;
+        }
+        self.selected_range = end..end;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        self.reset_cursor_blink();
         cx.notify();
     }
 
@@ -413,7 +444,17 @@ impl InputState {
         if position.y > bounds.bottom() {
             return self.value.len();
         }
-        line.closest_index_for_x(position.x - bounds.left())
+        let x = position.x - bounds.left();
+        if let Some(preview) = &self.idle_projection {
+            let index = preview.line.closest_index_for_x(x);
+            // Clicking the visible ellipsis navigates to the complete value's
+            // end, not the truncated projection's byte index.
+            if index >= preview.prefix_len {
+                return self.value.len();
+            }
+            return index.min(self.value.len());
+        }
+        line.closest_index_for_x(x + self.horizontal_offset)
     }
 
     fn previous_boundary(&self, offset: usize) -> usize {
@@ -796,9 +837,14 @@ impl EntityInputHandler for InputState {
     ) -> Option<Bounds<Pixels>> {
         let line = self.last_layout.as_ref()?;
         let range = self.range_from_utf16(&range_utf16);
+        let viewport = self.last_bounds.unwrap_or(bounds);
+        let x = |index| {
+            (viewport.left() + line.x_for_index(index) - self.horizontal_offset)
+                .clamp(viewport.left(), viewport.right())
+        };
         Some(Bounds::from_corners(
-            point(bounds.left() + line.x_for_index(range.start), bounds.top()),
-            point(bounds.left() + line.x_for_index(range.end), bounds.bottom()),
+            point(x(range.start), viewport.top()),
+            point(x(range.end), viewport.bottom()),
         ))
     }
 
@@ -810,7 +856,7 @@ impl EntityInputHandler for InputState {
     ) -> Option<usize> {
         let line_point = self.last_bounds?.localize(&point)?;
         let line = self.last_layout.as_ref()?;
-        let utf8_index = line.index_for_x(line_point.x)?;
+        let utf8_index = line.index_for_x(line_point.x + self.horizontal_offset)?;
         Some(self.offset_to_utf16(utf8_index))
     }
 }
@@ -944,6 +990,80 @@ struct PrepaintState {
     placeholder_active: bool,
     marked_range: Option<Range<usize>>,
     cursor_generation: u64,
+    horizontal_offset: Pixels,
+    idle_projection: Option<IdleProjection>,
+}
+
+/// Keep the active caret in the text viewport, never under an accessory.
+/// Reuse the old offset until the caret actually crosses the visible edge.
+fn caret_scroll_offset(
+    viewport: Pixels,
+    line_width: Pixels,
+    cursor: Pixels,
+    previous: Pixels,
+) -> Pixels {
+    let usable = (viewport - px(CARET_WIDTH)).max(px(0.));
+    let maximum = (line_width - usable).max(px(0.));
+    let previous = previous.clamp(px(0.), maximum);
+    if cursor < previous {
+        cursor.clamp(px(0.), maximum)
+    } else if cursor > previous + usable {
+        (cursor - usable).clamp(px(0.), maximum)
+    } else {
+        previous
+    }
+}
+
+/// Shape an ellipsized *display* string using Unicode grapheme boundaries.
+/// A real shaped-width check is important for CJK, fallback glyphs and
+/// ligatures. Start near the measured visible end and only search smaller
+/// prefixes if shaping the replacement suffix changes the width.
+fn idle_projection(
+    line: &ShapedLine,
+    viewport: Pixels,
+    font: &Font,
+    font_size: Pixels,
+    color: Hsla,
+    window: &mut Window,
+) -> IdleProjection {
+    let shape = |text: SharedString, window: &mut Window| {
+        let run = TextRun {
+            len: text.len(), font: font.clone(), color,
+            background_color: None, background_corner_radius: None, background_padding: None,
+            underline: None, strikethrough: None,
+        };
+        window.text_system().shape_line(text, font_size, &[run], None)
+    };
+    let suffix = shape("…".into(), window);
+    let budget = (viewport - suffix.width()).max(px(0.));
+    let estimate = line.closest_index_for_x(budget).min(line.text.len());
+    let boundaries = line.text.grapheme_indices(true)
+        .map(|(index, _)| index)
+        .take_while(|index| *index <= estimate)
+        .collect::<Vec<_>>();
+    let mut best = IdleProjection { width: viewport, prefix_len: 0, line: suffix };
+    let mut low = 0;
+    let mut high = boundaries.len();
+    // The likely fit is normally the last estimated grapheme boundary.
+    if let Some(&index) = boundaries.last() {
+        let candidate = shape(format!("{}…", &line.text[..index]).into(), window);
+        if candidate.width() <= viewport {
+            return IdleProjection { width: viewport, prefix_len: index, line: candidate };
+        }
+        high = high.saturating_sub(1);
+    }
+    while low < high {
+        let mid = low + (high - low) / 2;
+        let index = boundaries[mid];
+        let candidate = shape(format!("{}…", &line.text[..index]).into(), window);
+        if candidate.width() <= viewport {
+            best = IdleProjection { width: viewport, prefix_len: index, line: candidate };
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    best
 }
 
 fn centered_text_bounds(bounds: Bounds<Pixels>, line_height: Pixels) -> Bounds<Pixels> {
@@ -985,6 +1105,7 @@ impl Element for TextElement {
         let mut style = Style::default();
         style.size.width = relative(1.).into();
         style.size.height = relative(1.).into();
+        style.min_size.width = px(0.).into();
         (window.request_layout(style, [], cx), ())
     }
 
@@ -1074,13 +1195,27 @@ impl Element for TextElement {
             window.text_system().shape_line(display_text.clone(), font_size, &runs, None)
         };
 
-        let cursor_pos = line.x_for_index(cursor);
+        let cursor_pos = if content_is_empty { px(0.) } else { line.x_for_index(cursor) };
+        let horizontal_offset = if is_focused && !content_is_empty {
+            caret_scroll_offset(text_bounds.size.width, line.width(), cursor_pos, input.horizontal_offset)
+        } else {
+            px(0.)
+        };
+        let idle_projection = if !is_focused && line.width() > text_bounds.size.width {
+            (!layout_changed)
+                .then(|| input.idle_projection.as_ref().filter(|projection| projection.width == text_bounds.size.width).cloned())
+                .flatten()
+                .or_else(|| Some(idle_projection(&line, text_bounds.size.width, &font, font_size, text_color, window)))
+        } else { None };
+        let text_origin_x = text_bounds.left() - horizontal_offset;
         let cursor_generation = input.cursor_blink_generation;
-        let (selection, cursor) = if selected_range.is_empty() || content_is_empty {
+        let (selection, cursor) = if !is_focused || text_bounds.size.width <= px(0.) {
+            (None, None)
+        } else if selected_range.is_empty() || content_is_empty {
             let cursor = is_focused.then(|| fill(
                 Bounds::new(
-                    point(text_bounds.left() + cursor_pos, text_bounds.top()),
-                    size(px(1.5), text_bounds.size.height),
+                    point(text_origin_x + cursor_pos, text_bounds.top()),
+                    size(px(CARET_WIDTH), text_bounds.size.height),
                 ),
                 theme_colors.accent,
             ));
@@ -1090,11 +1225,11 @@ impl Element for TextElement {
                 Some(fill(
                     Bounds::from_corners(
                         point(
-                            text_bounds.left() + line.x_for_index(selected_range.start),
+                            text_origin_x + line.x_for_index(selected_range.start),
                             text_bounds.top(),
                         ),
                         point(
-                            text_bounds.left() + line.x_for_index(selected_range.end),
+                            text_origin_x + line.x_for_index(selected_range.end),
                             text_bounds.bottom(),
                         ),
                     ),
@@ -1122,6 +1257,8 @@ impl Element for TextElement {
             placeholder_active: content_is_empty,
             marked_range: input.marked_range.clone(),
             cursor_generation,
+            horizontal_offset,
+            idle_projection,
         }
     }
 
@@ -1160,9 +1297,6 @@ impl Element for TextElement {
                 gpui::BorderStyle::Solid,
             ));
         }
-        if let Some(selection) = prepaint.selection.take() {
-            window.paint_quad(selection);
-        }
         let text_bounds = prepaint.text_bounds;
         let line_height = prepaint.line_height;
         let line = prepaint
@@ -1170,48 +1304,64 @@ impl Element for TextElement {
             .take()
             .expect("input line layout should exist");
         let layout_changed = prepaint.layout_changed;
-        let bounds_changed = self.input.read(cx).last_bounds != Some(text_bounds);
-        let _ = line.paint(text_bounds.origin, line_height, window, cx);
-        if focus_handle.is_focused(window)
-            && let Some(cursor) = prepaint.cursor.take()
-        {
-            if window.supports_blinking_quad() {
-                if self.input.read(cx).cursor_blink_fallback.is_some() {
-                    self.input.update(cx, |state, _| state.cursor_blink_fallback = None);
-                }
-                window.with_global_id(ElementId::View(self.input.entity_id()), |_, window| {
-                    window.paint_blinking_quad(("input-caret", prepaint.cursor_generation),
-                        cursor, CURSOR_BLINK_HALF_PERIOD);
-                });
-            } else {
-                // Captured paints cannot carry a scene track. Wake only the
-                // focused input at a blink edge, not at the display rate.
-                let state = self.input.read(cx);
-                let elapsed_ms = state.cursor_blink_started.elapsed().as_millis();
-                let half_ms = CURSOR_BLINK_HALF_PERIOD.as_millis();
-                if (elapsed_ms / half_ms) % 2 == 0 {
-                    window.paint_quad(cursor);
-                }
-                if state.cursor_blink_fallback.is_none() {
-                    let delay = Duration::from_millis((half_ms - elapsed_ms % half_ms) as u64);
-                    let generation = prepaint.cursor_generation;
-                    let task = cx.spawn({
-                        let weak = self.input.downgrade();
-                        async move |cx| {
-                            cx.background_executor().timer(delay).await;
-                            let _ = weak.update(cx, |state, cx| {
-                                if state.cursor_blink_generation == generation {
-                                    state.cursor_blink_fallback = None;
-                                    cx.notify();
-                                }
-                            });
-                        }
+        let geometry_changed = {
+            let input = self.input.read(cx);
+            input.last_bounds != Some(text_bounds)
+                || input.horizontal_offset != prepaint.horizontal_offset
+                || input.idle_projection.as_ref().map(|projection| (projection.width, projection.prefix_len))
+                    != prepaint.idle_projection.as_ref().map(|projection| (projection.width, projection.prefix_len))
+        };
+        // The shell's clip includes its buttons; the editable region does not.
+        // Scope glyphs, selection and blinking caret to the measured text
+        // slot. The trailing control is a distinct sibling hitbox.
+        window.with_content_mask(Some(ContentMask::new(bounds)), |window| {
+            if let Some(selection) = prepaint.selection.take() {
+                window.paint_quad(selection);
+            }
+            let visual_line = prepaint.idle_projection.as_ref().map_or(&line, |projection| &projection.line);
+            let origin = point(text_bounds.left() - prepaint.horizontal_offset, text_bounds.top());
+            let _ = visual_line.paint(origin, line_height, window, cx);
+            if focus_handle.is_focused(window)
+                && let Some(cursor) = prepaint.cursor.take()
+            {
+                if window.supports_blinking_quad() {
+                    if self.input.read(cx).cursor_blink_fallback.is_some() {
+                        self.input.update(cx, |state, _| state.cursor_blink_fallback = None);
+                    }
+                    window.with_global_id(ElementId::View(self.input.entity_id()), |_, window| {
+                        window.paint_blinking_quad(("input-caret", prepaint.cursor_generation),
+                            cursor, CURSOR_BLINK_HALF_PERIOD);
                     });
-                    self.input.update(cx, |state, _| state.cursor_blink_fallback = Some(task));
+                } else {
+                    // Captured paints cannot carry a scene track. Wake only the
+                    // focused input at a blink edge, not at the display rate.
+                    let state = self.input.read(cx);
+                    let elapsed_ms = state.cursor_blink_started.elapsed().as_millis();
+                    let half_ms = CURSOR_BLINK_HALF_PERIOD.as_millis();
+                    if (elapsed_ms / half_ms) % 2 == 0 {
+                        window.paint_quad(cursor);
+                    }
+                    if state.cursor_blink_fallback.is_none() {
+                        let delay = Duration::from_millis((half_ms - elapsed_ms % half_ms) as u64);
+                        let generation = prepaint.cursor_generation;
+                        let task = cx.spawn({
+                            let weak = self.input.downgrade();
+                            async move |cx| {
+                                cx.background_executor().timer(delay).await;
+                                let _ = weak.update(cx, |state, cx| {
+                                    if state.cursor_blink_generation == generation {
+                                        state.cursor_blink_fallback = None;
+                                        cx.notify();
+                                    }
+                                });
+                            }
+                        });
+                        self.input.update(cx, |state, _| state.cursor_blink_fallback = Some(task));
+                    }
                 }
             }
-        }
-        if layout_changed || bounds_changed {
+        });
+        if layout_changed || geometry_changed {
             self.input.update(cx, |input, _cx| {
                 if layout_changed {
                     input.last_layout = Some(line);
@@ -1223,6 +1373,8 @@ impl Element for TextElement {
                     input.last_layout_placeholder_active = prepaint.placeholder_active;
                 }
                 input.last_bounds = Some(text_bounds);
+                input.horizontal_offset = prepaint.horizontal_offset;
+                input.idle_projection = prepaint.idle_projection.take();
             });
         }
     }
@@ -1264,6 +1416,7 @@ impl Render for InputState {
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .h_full()
             .w_full()
+            .min_w(px(0.))
             .child(TextElement { input: cx.entity() })
     }
 }
@@ -1278,6 +1431,7 @@ pub struct Input {
     bordered: bool,
     focus_bordered: bool,
     cleanable: bool,
+    value_tooltip: bool,
     size: InputSize,
 }
 
@@ -1292,6 +1446,7 @@ impl Input {
             bordered: true,
             focus_bordered: true,
             cleanable: false,
+            value_tooltip: false,
             size: InputSize::Medium,
         }
     }
@@ -1320,6 +1475,13 @@ impl Input {
 
     pub fn cleanable(mut self, cleanable: bool) -> Self {
         self.cleanable = cleanable;
+        self
+    }
+
+    /// Opt-in for non-secret paths and other long values. A hover reveals
+    /// the unabridged value without mutating or replacing the edit control.
+    pub(crate) fn value_tooltip(mut self, enabled: bool) -> Self {
+        self.value_tooltip = enabled;
         self
     }
 
@@ -1361,7 +1523,6 @@ impl RenderOnce for Input {
             a: 0.88,
             ..theme_colors.text_muted
         };
-        let clear_hover = theme_colors.surface_hover;
         let show_shell = self.appearance || self.bordered || (self.focus_bordered && is_focused);
         let state = self.state.clone();
         let neutral_focus = (self.neutral_shell
@@ -1432,7 +1593,16 @@ impl RenderOnce for Input {
             );
         }
 
-        input = input.child(div().flex_1().min_w(px(0.0)).h_full().child(self.state));
+        let text_slot = div()
+            .id(("input-text-viewport", state.entity_id()))
+            .flex_1().min_w(px(0.0)).h_full()
+            .child(self.state);
+        #[cfg(test)]
+        let text_slot = text_slot.debug_selector(|| "input-text-viewport".to_owned());
+        let text_slot = if self.value_tooltip && !is_focused && has_value {
+            crate::ui::components::tooltip::Tooltip::new(value).attach(text_slot)
+        } else { text_slot };
+        input = input.child(text_slot);
 
         // The clear affordance is an ordinary, fixed trailing layout slot, not
         // an overlay over the text/IME hitbox. Keeping the slot also when empty
@@ -1441,27 +1611,38 @@ impl RenderOnce for Input {
             let slot = div()
                 .flex_none()
                 .size(px(metrics.clear_slot))
-                .rounded_full()
                 .flex()
                 .items_center()
                 .justify_center();
+            #[cfg(test)]
+            let slot = slot.debug_selector(|| "input-clear-slot".to_owned());
             input = if has_value {
+                let clear = crate::ui::components::button::command(
+                    &theme_colors, ("input-clear", state.entity_id()), false,
+                )
+                    .size(px(metrics.clear_slot))
+                    .p_0()
+                    .rounded(px(6.))
+                    .bg(gpui::transparent_black())
+                    .child(crate::ui::components::icon::themed_icon(
+                        lucide_gpui::icon!(x), metrics.clear_icon, clear_color,
+                    ))
+                    .on_click(move |event, window, cx| {
+                        if !event.standard_click() { return; }
+                        state.update(cx, |input, cx| {
+                            let range = input.range_to_utf16(&(0..input.value.len()));
+                            // Treat clear as a real user edit, including undo.
+                            input.last_edit_kind = None;
+                            input.last_edit_checkpoint_at = None;
+                            input.replace_text_in_range(Some(range), "", window, cx);
+                            input.focus_handle.focus(window, cx);
+                        });
+                        cx.stop_propagation();
+                    });
                 input.child(
-                    slot.cursor_pointer()
-                        .hover(|style| style.bg(clear_hover))
-                        .child(crate::ui::components::icon::themed_icon(
-                            "icons/input-clear.svg",
-                            metrics.clear_icon,
-                            clear_color,
-                        ))
-                        .on_mouse_down(MouseButton::Left, move |_ev, window, cx| {
-                            state.update(cx, |input, cx| {
-                                input.set_value("", window, cx);
-                                input.focus_handle.focus(window, cx);
-                                cx.emit(InputEvent::Change);
-                            });
-                            cx.stop_propagation();
-                        }),
+                    slot.child(crate::ui::components::tooltip::Tooltip::new(
+                        crate::t!("Common.input_clear"),
+                    ).attach(clear)),
                 )
             } else {
                 input.child(slot)
@@ -1511,5 +1692,78 @@ mod tests {
             Some("one  two")
         );
         assert!(normalize_single_line_text("one two").is_none());
+    }
+
+    #[test]
+    fn long_input_keeps_caret_in_view_without_jumping_or_losing_suffix_space() {
+        let end = caret_scroll_offset(px(100.), px(240.), px(240.), px(0.));
+        assert_eq!(end, px(141.5));
+        assert_eq!(caret_scroll_offset(px(100.), px(240.), px(200.), end), end);
+        assert_eq!(caret_scroll_offset(px(100.), px(240.), px(0.), end), px(0.));
+        assert_eq!(caret_scroll_offset(px(300.), px(240.), px(240.), end), px(0.));
+        assert_eq!(caret_scroll_offset(px(50.), px(240.), px(240.), end), px(191.5));
+        assert_eq!(caret_scroll_offset(px(100.), px(10.), px(10.), end), px(0.));
+    }
+
+    struct InputViewportFixture {
+        input: Entity<InputState>,
+    }
+
+    impl Render for InputViewportFixture {
+        fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().w(window.bounds().size.width - px(20.)).child(
+                Input::new(&self.input).cleanable(true).value_tooltip(true).w_full(),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn editable_text_and_clear_are_separate_at_multiple_dpi_scales(cx: &mut gpui::TestAppContext) {
+        use gpui::{AppContext as _, Modifiers};
+        let value = "D:\\测试资源\\很长的目录\\🌏资源翻译\\WorldPort\\another-folder\\level.dat";
+        let expected = value.to_owned();
+        cx.update(|app| {
+            app.set_global(ThemeState::default());
+            init(app);
+        });
+        let (fixture, window) = cx.add_window_view(move |window, cx| {
+            let input = cx.new(|cx| {
+                let mut input = InputState::new(window, cx);
+                input.set_text(value, cx);
+                input
+            });
+            InputViewportFixture { input }
+        });
+        for (width, scale) in [(330., 1.), (260., 1.5), (210., 2.)] {
+            window.simulate_resize(size(px(width), px(130.)));
+            window.simulate_scale_factor_change(scale);
+            let text = window.debug_bounds("input-text-viewport").unwrap();
+            let clear = window.debug_bounds("input-clear-slot").unwrap();
+            assert!(text.right() + px(2.) <= clear.left());
+            assert_eq!(clear.size.width, px(28.));
+            window.update(|_, cx| {
+                let input = fixture.read(cx).input.read(cx);
+                let preview = input.idle_projection.as_ref().expect("long unfocused projection");
+                assert!(preview.line.width() <= text.size.width);
+                assert!(expected.is_char_boundary(preview.prefix_len));
+                assert!(expected.grapheme_indices(true).any(|(index, _)| index == preview.prefix_len));
+                assert_eq!(input.value().as_ref(), expected);
+            });
+        }
+        let text = window.debug_bounds("input-text-viewport").unwrap();
+        let clear = window.debug_bounds("input-clear-slot").unwrap();
+        window.simulate_click(text.center(), Modifiers::none());
+        window.simulate_keystrokes("end ctrl-a ctrl-c");
+        window.update(|_, cx| {
+            let state = fixture.read(cx).input.read(cx);
+            assert!(state.idle_projection.is_none());
+            assert!(state.horizontal_offset > px(0.));
+            assert_eq!(state.selected_range, 0..expected.len());
+            assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()).as_deref(), Some(expected.as_str()));
+        });
+        window.simulate_click(clear.center(), Modifiers::none());
+        window.update(|_, cx| assert!(fixture.read(cx).input.read(cx).value().is_empty()));
+        window.simulate_keystrokes("ctrl-z");
+        window.update(|_, cx| assert_eq!(fixture.read(cx).input.read(cx).value().as_ref(), expected));
     }
 }
