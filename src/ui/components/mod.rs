@@ -13,6 +13,7 @@ pub(crate) mod game_install;
 pub(crate) mod gdk_player;
 pub mod html_renderer;
 pub mod icon;
+pub(crate) mod plugin_catalog;
 pub(crate) mod plugin_icon;
 pub(crate) mod plugin_install;
 pub(crate) mod plugin_project;

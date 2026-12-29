@@ -1661,6 +1661,9 @@ impl MainWindowView {
                         s.page_index = 0;
                         s.curseforge_page_index = 0;
                     });
+                    if cx.global::<crate::old_ui::views::download::state::DownloadPageState>().tab == crate::old_ui::views::download::state::DownloadTab::Plugin {
+                        crate::old_ui::views::download::plugins::load(cx,false);
+                    }
                     this.notify_download_page(cx);
                     this.save_download_ui_prefs_throttled(cx);
                 }

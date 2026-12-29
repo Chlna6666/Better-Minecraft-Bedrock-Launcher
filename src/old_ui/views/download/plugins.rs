@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use crate::ui::components::plugin_catalog as shared;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -26,9 +27,7 @@ const PAGE_SIZE: usize = 20;
 
 #[derive(Default)]
 pub(super) struct State {
-    catalog: Option<registry::Catalog>,
-    pub(super) loading: bool,
-    error: Option<String>,
+    pub(super) listing: shared::Listing,
     installing: BTreeSet<String>,
     details: Option<Details>,
 }
@@ -96,62 +95,48 @@ impl Drop for Details {
     }
 }
 
-pub(crate) fn load(cx: &mut App, refresh: bool) {
-    let previous = cx.update_global(|state: &mut DownloadPageState, _| {
-        let state = &mut state.plugin_catalog;
-        if state.loading || (!refresh && (state.catalog.is_some() || state.error.is_some())) {
-            return None;
+impl shared::Host for DownloadPageState {
+    fn query(&self, cx: &App) -> registry::Query {
+        registry::Query {
+            page: self.page_index,
+            size: PAGE_SIZE,
+            text: self.search_query.trim().to_lowercase(),
+            locale: cx.global::<I18n>().locale().code().to_owned(),
+            ..Default::default()
         }
-        state.loading = true;
-        state.error = None;
-        Some(state.catalog.clone().unwrap_or_default())
-    });
-    let Some(previous) = previous else { return };
-    cx.spawn(async move |cx| {
-        let result = match crate::tasks::runtime::spawn_io(registry::catalog(previous)) {
-            Ok(job) => job
-                .await
-                .map_err(|error| error.to_string())
-                .and_then(|result| result),
-            Err(error) => Err(error),
-        };
-        let _ = cx.update_global(|state: &mut DownloadPageState, _| {
-            state.plugin_catalog.loading = false;
-            match result {
-                Ok(catalog) => state.plugin_catalog.catalog = Some(catalog),
-                Err(error) => state.plugin_catalog.error = Some(error),
-            }
-        });
-    })
-    .detach();
+    }
+    fn listing(&self) -> &shared::Listing {
+        &self.plugin_catalog.listing
+    }
+    fn listing_mut(&mut self) -> &mut shared::Listing {
+        &mut self.plugin_catalog.listing
+    }
+    fn active(&self) -> bool {
+        self.tab == DownloadTab::Plugin && self.plugin_catalog.details.is_none()
+    }
+    fn show_page(&mut self, page: usize) {
+        self.page_index = page;
+    }
+}
+pub(crate) fn load(cx: &mut App, refresh: bool) {
+    shared::load::<DownloadPageState>(cx, refresh)
+}
+pub(super) fn deactivate(state: &mut DownloadPageState) {
+    shared::cancel(&mut state.plugin_catalog.listing)
 }
 
 pub(super) fn render(
     colors: &ThemeColors,
-    cx: &App,
+    cx: &mut App,
     image_cache: &Entity<BoundedImageCache>,
 ) -> Div {
-    let state = cx.global::<DownloadPageState>();
-    let registry = &state.plugin_catalog;
-    let query = state.search_query.trim().to_lowercase();
-    let entries: Vec<_> = registry
-        .catalog
-        .iter()
-        .flat_map(|catalog| catalog.plugins.iter().map(Arc::as_ref))
-        .filter(|plugin| {
-            query.is_empty()
-                || [
-                    &plugin.name,
-                    &plugin.id,
-                    &plugin.publisher,
-                    &plugin.description,
-                ]
-                .into_iter()
-                .any(|value| value.to_lowercase().contains(&query))
-        })
-        .collect();
-    let pages = entries.len().div_ceil(PAGE_SIZE).max(1);
-    let page = state.page_index.min(pages - 1);
+    shared::sync::<DownloadPageState>(cx);
+    let state=cx.global::<DownloadPageState>();
+    let registry=&state.plugin_catalog;
+    let entries=registry.listing.catalog.iter().flat_map(|p|p.plugins.iter().map(Arc::as_ref));
+    let total=registry.listing.catalog.as_ref().map_or(0,|p|p.total);
+    let pages=total.div_ceil(PAGE_SIZE).max(1);
+    let page=registry.listing.catalog.as_ref().map_or(state.page_index,|p|p.page);
     let mut list = div()
         .id(("plugin-catalog", page))
         .overflow_y_scrollbar()
@@ -161,10 +146,10 @@ pub(super) fn render(
         .flex_col()
         .gap(px(8.))
         .p(px(12.));
-    if registry.catalog.is_none() && registry.loading {
+    if registry.listing.catalog.is_none() && registry.listing.loading {
         list = list.children((0..5).map(|_| crate::old_ui::components::skeleton::catalog_skeleton_row(colors)));
-    } else if entries.is_empty() {
-        let message = registry.error.as_ref().map_or_else(
+    } else if total==0 {
+        let message = registry.listing.error.as_ref().map_or_else(
             || t!("DownloadPage.plugins_empty"),
             |error| t!("DownloadPage.load_error", error = error),
         );
@@ -173,14 +158,13 @@ pub(super) fn render(
                 .items_center().justify_center().gap(px(10.))
                 .child(svg().path(lucide_gpui::icon!(plug)).size(px(28.)).text_color(colors.text_muted))
                 .child(div().text_size(px(13.)).text_color(colors.text_secondary).child(message))
-                .when(registry.error.is_some(), |this| this.child(
+                .when(registry.listing.error.is_some(), |this| this.child(
                     secondary_button(colors, "plugins-retry", t!("common.retry"))
                         .on_click(|_, _, cx| load(cx, true))
                 )),
         );
     }
-    let first = page * PAGE_SIZE;
-    list = list.children(entries[first..].iter().take(PAGE_SIZE).map(|plugin| {
+    list = list.children(entries.map(|plugin| {
         catalog_row(
             colors,
             cx,
@@ -195,7 +179,7 @@ pub(super) fn render(
         .flex()
         .flex_col()
         .child(list);
-    if !entries.is_empty() && let Some(error) = &registry.error {
+    if total!=0 && let Some(error) = &registry.listing.error {
         panel = panel.child(super::loading::refresh_error(colors, t!("DownloadPage.load_error", error = error)));
     }
     if pages > 1 {
@@ -373,10 +357,7 @@ fn icon(
     image_cache: &Entity<BoundedImageCache>,
     plugin: &registry::Plugin,
 ) -> AnyElement {
-    let icon = plugin
-        .icon
-        .as_ref()
-        .and_then(|icon| icon.url(&plugin.id))
+    let icon = plugin.icon_url().and_then(|url| crate::http::gpui_client::registry_icon_uri(&url))
         .map(|url| img(url).image_cache(image_cache));
     plugin_icon::render(colors, px(34.), icon)
 }
@@ -481,10 +462,7 @@ pub(super) fn render_details(
     let plugin = &details.plugin;
     let busy = state.plugin_catalog.installing.contains(&plugin.id);
     let image_cache = state.mod_image_cache.as_ref().and_then(|cache| cache.upgrade());
-    let image = plugin
-        .icon
-        .as_ref()
-        .and_then(|icon| icon.url(&plugin.id))
+    let image = plugin.icon_url().and_then(|url| crate::http::gpui_client::registry_icon_uri(&url))
         .map(|url| {
             let image = img(url);
             match &image_cache {
@@ -589,8 +567,9 @@ fn open_details(cx: &mut App, plugin: registry::Plugin) {
     let locale = cx.global::<I18n>().locale().code().to_owned();
     let id = plugin.id.clone();
     let version = plugin.version.clone();
+    let revision = plugin.revision.clone();
     let job = crate::tasks::runtime::spawn_io(async move {
-        registry::project(id, version, locale).await
+        registry::project(id, version, locale, revision).await
             .map_err(|error| match error {
                 registry::ProjectError::ApiVersion(message)
                 | registry::ProjectError::Unavailable(message) => message,
@@ -610,6 +589,7 @@ fn open_details(cx: &mut App, plugin: registry::Plugin) {
         Err(error) => (Readme::Error(error.clone()), None),
     };
     cx.update_global(|state: &mut DownloadPageState, _| {
+        deactivate(state);
         state.plugin_catalog.details = Some(Details {
             plugin,
             readme,
@@ -655,6 +635,7 @@ fn set_page(cx: &mut App, page: usize) {
             state.page_index = page;
         }
     });
+    load(cx,false);
 }
 
 fn install(cx: &mut App, plugin: registry::Plugin) {
@@ -667,8 +648,9 @@ fn install(cx: &mut App, plugin: registry::Plugin) {
         let result = async {
             let id = plugin.id.clone();
             let version = plugin.version.clone();
+            let revision = plugin.revision.clone();
             let package = crate::tasks::runtime::spawn_io(async move {
-                let request = registry::package(&id, &version).await?;
+                let request = registry::package(&id, &version, &revision).await?;
                 let task = verified::start(request)?;
                 let result = completed(&task).await?;
                 Ok::<_, String>(PathBuf::from(result))
@@ -743,7 +725,7 @@ mod tests {
             github_star_count: Some(15),
             category: Some("tools".into()),
             tags: vec!["tools".into(), "networking".into(), "p2p".into()],
-            icon: None,
+            icon_url: None, repository:"BMCBL/test".into(), release_tag:"v1.0.0".into(), revision:"0".repeat(64),
         }
     }
 
@@ -756,7 +738,10 @@ mod tests {
             state.tab = DownloadTab::Plugin;
             let mut catalog = registry::Catalog::default();
             catalog.plugins = vec![Arc::new(sample_plugin("first"))].into();
-            state.plugin_catalog.catalog = Some(catalog);
+            catalog.total=catalog.plugins.len();
+            use shared::Host as _;
+            let q=state.query(cx);
+            state.plugin_catalog.listing.seed(q,catalog);
             cx.set_global(state);
         });
         let (_, visual) = cx.add_window_view(|_, cx| {
@@ -777,7 +762,8 @@ mod tests {
 
         visual.update(|_, cx| {
             cx.update_global(|state: &mut DownloadPageState, _| {
-                state.plugin_catalog.catalog.as_mut().unwrap().plugins =
+                state.plugin_catalog.listing.catalog.as_mut().unwrap().total=2;
+                state.plugin_catalog.listing.catalog.as_mut().unwrap().plugins =
                     vec![Arc::new(sample_plugin("first")), Arc::new(sample_plugin("second"))].into();
             });
         });

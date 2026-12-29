@@ -218,6 +218,7 @@ fn render_tabs(colors: &ThemeColors, state: &DownloadPageState, i18n: &I18n) -> 
                         s.tab_anim_from = s.tab;
                         s.tab_anim_seq = s.tab_anim_seq.wrapping_add(1);
                     }
+                    if s.tab == DownloadTab::Plugin && tab != s.tab { super::plugins::deactivate(s); }
                     s.tab = tab;
 
                     if let Some(ref search_input) = s.search_input {
@@ -385,7 +386,7 @@ fn render_toolbar_controls(colors: &ThemeColors, state: &DownloadPageState, _i18
                 state.levilauncher_loading
             }
         }
-        DownloadTab::Plugin => state.plugin_catalog.loading,
+        DownloadTab::Plugin => state.plugin_catalog.listing.loading,
     };
 
     let _icon_btn = |id: &'static str, icon_path: &'static str, disabled: bool| {

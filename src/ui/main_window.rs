@@ -1635,6 +1635,9 @@ impl MainWindowView {
                         }
                         s.curseforge_page_index = 0;
                     });
+                    if cx.global::<crate::ui::views::download::state::DownloadPageState>().tab == crate::ui::views::download::state::DownloadTab::Plugin {
+                        crate::ui::views::download::plugins::load(cx,false);
+                    }
                     this.notify_download_page(cx);
                     this.save_download_ui_prefs_throttled(cx);
                 }

@@ -602,6 +602,7 @@ impl DownloadPageView {
         if !active {
             cx.update_global(|state: &mut DownloadPageState, _| {
                 state.tab_fade_started_at = None;
+                plugins::deactivate(state);
                 state.plugin_catalog.dismiss_details();
                 state.curseforge_share_import = None;
             });

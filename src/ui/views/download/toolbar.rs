@@ -240,6 +240,7 @@ fn switch_search(state: &mut DownloadPageState, tab: DownloadTab, draft: SharedS
         state.curseforge_search_commit_task.take();
         state.curseforge_search_commit_seq = state.curseforge_search_commit_seq.wrapping_add(1);
     }
+    if state.tab == DownloadTab::Plugin { super::plugins::deactivate(state); }
     state.tab = tab;
     state.mod_catalog_filters_open = false;
     state.search_query = state.catalog_searches[tab.index()].clone();
@@ -292,7 +293,7 @@ fn render_toolbar_controls(
                 state.levilauncher_loading
             }
         }
-        DownloadTab::Plugin => state.plugin_catalog.loading,
+        DownloadTab::Plugin => state.plugin_catalog.listing.loading,
     };
 
     let control_colors = ThemeColors {
@@ -748,6 +749,7 @@ fn sort_control(colors: &ThemeColors, state: &DownloadPageState) -> Dropdown {
                     state.game_rows_scroll.set_offset(point(px(0.), px(0.)));
                 }
             });
+            if plugins { super::plugins::load(cx,false); }
         },
     )
     .with_height(px(CONTROL_HEIGHT))
@@ -832,6 +834,7 @@ fn clear_button(c: &ThemeColors) -> Stateful<Div> {
                 if let Some(input) = input {
                     input.update(cx, |input, cx| input.set_text("", cx));
                 }
+                if tab == DownloadTab::Plugin { super::plugins::load(cx,false); }
                 if tab == DownloadTab::ResourcePack {
                     super::curseforge::ensure_results_loaded(cx);
                 }

@@ -608,6 +608,7 @@ impl DownloadPageView {
         if !active {
             cx.update_global(|state: &mut DownloadPageState, _| {
                 state.tab_anim_from = state.tab;
+                plugins::deactivate(state);
                 state.plugin_catalog.dismiss_details();
             });
         }

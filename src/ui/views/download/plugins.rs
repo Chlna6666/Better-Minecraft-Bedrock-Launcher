@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use crate::ui::components::plugin_catalog as shared;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -26,14 +27,11 @@ const LIST_PAGE_SIZE: usize = 7;
 
 #[derive(Default)]
 pub(super) struct State {
-    catalog: Option<registry::Catalog>,
-    clock: super::catalog::cache::RefreshClock,
-    pub(super) loading: bool,
+    pub(super) listing: shared::Listing,
     pub(super) sort_by_version: bool,
     pub(super) sort_by_name: bool,
     category: Option<&'static str>,
     publisher: Option<&'static str>,
-    error: Option<String>,
     installing: BTreeSet<String>,
     scroll: ScrollHandle,
     measured_page: Option<(ResourceViewMode, usize)>,
@@ -86,7 +84,7 @@ impl DownloadPageState {
 
 impl State {
     pub(super) fn has_error(&self) -> bool {
-        self.error.is_some()
+        self.listing.error.is_some()
     }
 
     pub(super) fn has_filters(&self) -> bool {
@@ -122,43 +120,64 @@ impl Drop for Details {
     }
 }
 
-pub(crate) fn load(cx: &mut App, refresh: bool) {
-    let previous = cx.update_global(|state: &mut DownloadPageState, _| {
-        let state = &mut state.plugin_catalog;
-        let now = std::time::Instant::now();
-        if state.loading || (!refresh && !state.clock.due(now)) {
-            return None;
+impl shared::Host for DownloadPageState {
+    fn query(&self, cx: &App) -> registry::Query {
+        registry::Query {
+            page: self.page_index,
+            size: self.plugin_catalog.page_size(),
+            text: self.search_query.trim().to_lowercase(),
+            locale: cx.global::<I18n>().locale().code().to_owned(),
+            category: self.plugin_catalog.category,
+            status: self.plugin_catalog.publisher,
+            sort: if self.plugin_catalog.sort_by_version {
+                registry::Sort::Version
+            } else if self.plugin_catalog.sort_by_name {
+                registry::Sort::Name
+            } else {
+                registry::Sort::Downloads
+            },
         }
-        state.loading = true;
-        state.error = None;
-        Some((state.catalog.clone().unwrap_or_default(), state.clock.begin(now)))
-    });
-    let Some((previous, generation)) = previous else { return };
-    cx.spawn(async move |cx| {
-        let result = match crate::tasks::runtime::spawn_io(registry::catalog(previous)) {
-            Ok(job) => job
-                .await
-                .map_err(|error| error.to_string())
-                .and_then(|result| result),
-            Err(error) => Err(error),
-        };
-        let _ = cx.update_global(|state: &mut DownloadPageState, _| {
-            if !state.plugin_catalog.clock.accepts(generation) { return; }
-            state.plugin_catalog.clock.complete(generation, std::time::Instant::now());
-            state.plugin_catalog.loading = false;
-            match result {
-                Ok(catalog) => state.plugin_catalog.catalog = Some(catalog),
-                Err(error) => state.plugin_catalog.error = Some(error),
-            }
-        });
-    })
-    .detach();
+    }
+    fn listing(&self) -> &shared::Listing {
+        &self.plugin_catalog.listing
+    }
+    fn listing_mut(&mut self) -> &mut shared::Listing {
+        &mut self.plugin_catalog.listing
+    }
+    fn active(&self) -> bool {
+        self.tab == DownloadTab::Plugin && self.plugin_catalog.details.is_none()
+    }
+    fn show_page(&mut self, page: usize) {
+        self.set_page_index(page);
+    }
+}
+pub(crate) fn load(cx: &mut App, refresh: bool) {
+    shared::load::<DownloadPageState>(cx, refresh)
+}
+pub(super) fn deactivate(state: &mut DownloadPageState) {
+    shared::cancel(&mut state.plugin_catalog.listing)
+}
+
+fn category_label(key: &str) -> SharedString {
+    match key {
+        "multiplayer" => t!("Catalog.multiplayer"),
+        "worlds" => t!("Catalog.worlds"),
+        "utilities" => t!("Catalog.tools"),
+        "server" => t!("Catalog.plugin_server"),
+        "performance" => t!("Catalog.plugin_performance"),
+        "visuals" => t!("Catalog.plugin_visuals"),
+        "integration" => t!("Catalog.plugin_integration"),
+        "developer" => t!("Catalog.plugin_developer"),
+        "other" => t!("Catalog.plugin_other"),
+        _ => key.to_owned().into(),
+    }
 }
 
 pub(super) fn category_picker(c: &ThemeColors, s: &DownloadPageState) -> crate::ui::components::dropdown::Dropdown {
     use crate::ui::components::dropdown::{Dropdown, DropdownOption};
-    let categories = [None, Some("multiplayer"), Some("worlds"), Some("tools")];
-    let labels = [t!("common.all"), t!("Catalog.multiplayer"), t!("Catalog.worlds"), t!("Catalog.tools")];
+    let categories=[None, Some("multiplayer"), Some("server"), Some("worlds"), Some("performance"),
+        Some("visuals"), Some("integration"), Some("developer"), Some("utilities"), Some("other")];
+    let labels=categories.map(|key|key.map_or_else(||t!("common.all"),category_label));
     let selected = categories.iter().position(|id| *id == s.plugin_catalog.category).unwrap_or(0);
     Dropdown::new("plugin-category", c, px(96.), labels[selected].clone(),
         labels.into_iter().map(DropdownOption::from).collect(), selected, true,
@@ -170,6 +189,7 @@ pub(super) fn category_picker(c: &ThemeColors, s: &DownloadPageState) -> crate::
                     s.set_page_index(0);
                 }
             });
+            load(cx,false);
         }).with_height(px(super::toolbar::CONTROL_HEIGHT)).flat_trigger()
 }
 
@@ -191,36 +211,8 @@ pub(super) fn publisher_picker(c: &ThemeColors, s: &DownloadPageState) -> crate:
                     s.set_page_index(0);
                 }
             });
+            load(cx,false);
         }).with_height(px(super::toolbar::CONTROL_HEIGHT)).flat_trigger()
-}
-
-fn filtered_catalog(state: &DownloadPageState) -> impl Iterator<Item = &registry::Plugin> {
-    let query = state.search_query.trim().to_lowercase();
-    state.plugin_catalog
-        .catalog
-        .iter()
-        .flat_map(|catalog| catalog.plugins.iter().map(Arc::as_ref))
-        .filter(move |plugin| state.plugin_catalog.category.is_none_or(|category| plugin.category.as_deref() == Some(category)))
-        .filter(move |plugin| state.plugin_catalog.publisher.is_none_or(|publisher| {
-            let status = match plugin.status.as_str() {
-                "official" => "official",
-                "verified" => "verified",
-                _ => "community",
-            };
-            publisher == status
-        }))
-        .filter(move |plugin| {
-            query.is_empty()
-                || [
-                    &plugin.name,
-                    &plugin.id,
-                    &plugin.publisher,
-                    &plugin.description,
-                    &plugin.version,
-                ]
-                .into_iter()
-                .any(|value| value.to_lowercase().contains(&query))
-        })
 }
 
 impl State {
@@ -241,14 +233,14 @@ impl State {
     }
 }
 
-// The registry is already local. Resize by whole rows, without refetching, and
+// Resize by whole rows, reuse immutable page shards from the shared cache, and
 // retain the item at the start of the old page when the column count changes.
 fn observe_capacity(mode: ResourceViewMode) -> BoundsObserver {
     bounds_observer(move |bounds, window, cx| {
         if bounds.size.height <= px(0.) || bounds.size.width <= px(0.) { return; }
         let size = match mode {
             ResourceViewMode::List => LIST_PAGE_SIZE,
-            ResourceViewMode::Grid => catalog::grid_capacity(window.viewport_size().width, bounds.size.height),
+            ResourceViewMode::Grid => catalog::grid_capacity(window.viewport_size().width, bounds.size.height).clamp(1,60),
         };
         let measured = Some((mode, size));
         if cx.global::<DownloadPageState>().plugin_catalog.measured_page == measured { return; }
@@ -293,6 +285,7 @@ pub(super) fn render_panel(
     image_cache: &Entity<BoundedImageCache>,
     cache: &mut RenderCache,
 ) -> AnyElement {
+    shared::sync::<DownloadPageState>(cx);
     let details = cx.global::<DownloadPageState>().plugin_details_open();
     let enter = crate::ui::animation::section_entrance(
         window, "plugin-catalog-route", usize::from(details),
@@ -315,17 +308,10 @@ fn render(
     let state = cx.global::<DownloadPageState>();
     let width = window.viewport_size().width;
     let registry = &state.plugin_catalog;
-    let mut entries: Vec<_> = filtered_catalog(state).collect();
-    if registry.sort_by_version {
-        entries.sort_by_cached_key(|p| std::cmp::Reverse(semver::Version::parse(&p.version).ok()));
-    } else if registry.sort_by_name {
-        entries.sort_by_cached_key(|p| p.name.to_lowercase());
-    } else {
-        entries.sort_by_key(|p| std::cmp::Reverse(p.package_download_count));
-    }
-    let capacity = registry.page_size();
-    let pages = entries.len().div_ceil(capacity).max(1);
-    let page = state.page_index.min(pages - 1);
+    let entries=registry.listing.catalog.iter().flat_map(|p|p.plugins.iter().map(Arc::as_ref));
+    let capacity=registry.page_size();
+    let total=registry.listing.catalog.as_ref().map_or(0,|p|p.total);
+    let page=registry.listing.catalog.as_ref().map_or(state.page_index,|p|p.page);
     let mode = state.catalog_view_modes[DownloadTab::Plugin.index()];
     let mut list = div()
         .id(("plugin-catalog", page * 2 + mode as usize))
@@ -336,11 +322,11 @@ fn render(
         .flex()
         .flex_col()
         .scrollbar_width(px(0.));
-    if registry.catalog.is_none() && registry.error.is_none() {
+    if registry.listing.catalog.is_none() && registry.listing.error.is_none() {
         return catalog::loading_catalog("plugins-loading", colors, mode, width, capacity);
     }
-    if entries.is_empty() {
-        let message = registry.error.as_ref().map_or_else(
+    if total==0 {
+        let message = registry.listing.error.as_ref().map_or_else(
             || t!("DownloadPage.plugins_empty"),
             |error| t!("DownloadPage.load_error", error = error),
         );
@@ -365,7 +351,7 @@ fn render(
                         .text_color(colors.text_secondary)
                         .child(message),
                 )
-                .when(registry.error.is_some(), |this| {
+                .when(registry.listing.error.is_some(), |this| {
                     this.child(
                         secondary_button(colors, "plugins-retry", t!("common.retry"))
                             .on_click(|_, _, cx| load(cx, true)),
@@ -373,10 +359,8 @@ fn render(
                 }),
         );
     }
-    let first = page * capacity;
-    let total = entries.len();
-    let props = entries[first..].iter().take(capacity).map(|plugin| PluginRow {
-        entry: (*plugin).clone(), mode, compact: width <= px(760.), colors: *colors,
+    let props = entries.map(|plugin| PluginRow {
+        entry: plugin.clone(), mode, compact: width <= px(760.), colors: *colors,
         images: image_cache.clone(), language: cx.global::<I18n>().revision(),
     }).collect();
     let rows = cache.rows.update(props, |row| row.entry.id.clone(), plugin_row, cx);
@@ -390,7 +374,7 @@ fn render(
             .child(catalog::present_page_turn(list, state, window, page))
             .child(observe_capacity(mode)));
     if total != 0
-        && let Some(error) = &registry.error
+        && let Some(error) = &registry.listing.error
     {
         panel = panel.child(super::loading::refresh_error(
             colors,
@@ -409,13 +393,7 @@ fn catalog_row(
     plugin: &registry::Plugin,
 ) -> Stateful<Div> {
     let entry = plugin.clone();
-    let kind = match plugin.category.as_deref() {
-        Some("multiplayer") => t!("Catalog.multiplayer"),
-        Some("worlds") => t!("Catalog.worlds"),
-        Some("tools") => t!("Catalog.tools"),
-        Some(category) if !category.is_empty() => SharedString::from(category.to_owned()),
-        _ => t!("DownloadPage.tab_plugins"),
-    };
+    let kind=plugin.category.as_deref().map_or_else(||t!("DownloadPage.tab_plugins"),category_label);
     let verified = matches!(plugin.status.as_str(), "official" | "verified");
     let metadata = format!("{} · {} · v{}", plugin.publisher, kind, plugin.version);
     if mode == ResourceViewMode::Grid {
@@ -544,7 +522,7 @@ fn icon(
     let edge = px(34.);
     let palette = *colors;
     let placeholder = move || plugin_icon::render(&palette, edge, None);
-    match plugin.icon.as_ref().and_then(|icon| icon.url(&plugin.id)) {
+    match plugin.icon_url().and_then(|url| crate::http::gpui_client::registry_icon_uri(&url)) {
         Some(url) => catalog::Thumbnail {
             cache: image_cache.clone(),
             source: AssetLocation::Uri(url.into()),
@@ -624,7 +602,7 @@ fn render_project(
             } else { review_install(cx, install_target.clone()); }
         });
     let image_cache = state.mod_image_cache.as_ref().and_then(|cache| cache.upgrade());
-    let image = plugin.icon.as_ref().and_then(|icon| icon.url(&plugin.id)).map(|url| {
+    let image = plugin.icon_url().and_then(|url| crate::http::gpui_client::registry_icon_uri(&url)).map(|url| {
         let image = img(url);
         match &image_cache { Some(cache) => image.image_cache(cache), None => image }
     });
@@ -791,9 +769,10 @@ fn load_details(cx: &mut App, plugin: registry::Plugin, section: ProjectSection)
     let locale = cx.global::<I18n>().locale().code().to_owned();
     let id = plugin.id.clone();
     let version = plugin.version.clone();
+    let revision = plugin.revision.clone();
     let name = plugin.name.clone();
     let job = crate::tasks::runtime::spawn_io(async move {
-        registry::project(id, version, locale).await.map(|data| {
+        registry::project(id, version, locale, revision).await.map(|data| {
             let readme = data.readme.as_deref().filter(|text| !text.trim().is_empty())
                 .map_or(Readme::Empty, |text| project_document(&name, text));
             (data, readme)
@@ -804,6 +783,7 @@ fn load_details(cx: &mut App, plugin: registry::Plugin, section: ProjectSection)
         Err(error) => (Readme::Error(error.clone()), None),
     };
     cx.update_global(|state: &mut DownloadPageState, _| {
+        deactivate(state);
         state.plugin_catalog.details = Some(Details { section, plugin, readme, load, package: None });
     });
     let Ok(job) = job else { return; };
@@ -846,13 +826,15 @@ pub(super) fn set_page(page: usize, cx: &mut App) {
             state.plugin_catalog.scroll.set_offset(point(px(0.), px(0.)));
         }
     });
+    load(cx,false);
 }
 
 fn review_install(cx: &mut App, plugin: registry::Plugin) {
     let id = plugin.id.clone();
     let version = plugin.version.clone();
+    let revision = plugin.revision.clone();
     let job = crate::tasks::runtime::spawn_io(async move {
-        let request = registry::package(&id, &version).await?;
+        let request = registry::package(&id, &version, &revision).await?;
         let sha256 = request.sha256.clone();
         let path = verified::fetch(request).await?;
         crate::tasks::runtime::blocking::run_io(move || {
@@ -924,7 +906,7 @@ pub(super) fn render_install_review(colors: &ThemeColors, viewport: Size<Pixels>
     let cancel = handle.clone();
     let actions = colors.system_actions();
     let image_cache = state.mod_image_cache.as_ref().and_then(|cache| cache.upgrade());
-    let image = plugin.icon.as_ref().and_then(|icon| icon.url(&plugin.id)).map(|url| {
+    let image = plugin.icon_url().and_then(|url| crate::http::gpui_client::registry_icon_uri(&url)).map(|url| {
         let image = img(url);
         match &image_cache { Some(cache) => image.image_cache(cache), None => image }
     });
@@ -1077,7 +1059,7 @@ mod tests {
             package_download_count: Some(42),
             github_star_count: Some(15),
             tags: vec!["tools".into(), "networking".into(), "p2p".into()],
-            icon: None,
+            icon_url: None, repository:"BMCBL/test".into(), release_tag:"v1.0.0".into(), revision:"0".repeat(64),
         }
     }
 
@@ -1090,7 +1072,10 @@ mod tests {
             state.tab = DownloadTab::Plugin;
             let mut catalog = registry::Catalog::default();
             catalog.plugins = vec![Arc::new(sample_plugin("first"))].into();
-            state.plugin_catalog.catalog = Some(catalog);
+            catalog.total=catalog.plugins.len();
+            use shared::Host as _;
+            let q=state.query(cx);
+            state.plugin_catalog.listing.seed(q,catalog);
             cx.set_global(state);
         });
         let (_, visual) = cx.add_window_view(|_, cx| {
@@ -1117,7 +1102,8 @@ mod tests {
 
         visual.update(|_, cx| {
             cx.update_global(|state: &mut DownloadPageState, _| {
-                state.plugin_catalog.catalog.as_mut().unwrap().plugins =
+                state.plugin_catalog.listing.catalog.as_mut().unwrap().total=2;
+                state.plugin_catalog.listing.catalog.as_mut().unwrap().plugins =
                     vec![Arc::new(sample_plugin("first")), Arc::new(sample_plugin("second"))].into();
             });
         });
