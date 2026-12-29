@@ -327,16 +327,8 @@ cargo build --manifest-path examples/plugins/bedrock-notes/Cargo.toml --release 
 
 ### 本地化
 
-本地化文件位于 `assets/locales/*.lang`，用户协议文本位于
-`assets/locales/agreement/*.md`。新增 UI 文案时需要同步补齐对应语言键值，并可运行：
-
-```powershell
-pwsh -File scripts/check_i18n_lang.ps1
-```
-
-脚本以 `assets/locales/en-US.lang` 为基准，报告其他语言缺失或多余的键；加
-`-Strict` 可将键漂移作为验证失败。UI 中新增文案仍需要人工确认不会把元素 ID、协议值、
-路径、日志或字体名当作可翻译文本。
+本地化文件位于 `assets/locales/*.lang`，用户协议文本位于 `assets/locales/agreement/*.md`。
+占位符语法、Rust 入口、新增文案流程与校验方式见 [docs/I18N.md](docs/I18N.md)。
 
 ## 开发注意事项
 

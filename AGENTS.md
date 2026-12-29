@@ -16,6 +16,7 @@ BMCBL 是基于 Rust + GPUI 的 Minecraft Bedrock 原生桌面启动器。Window
   审查 `use ... as ...` 是否解决真实冲突或有意建立公开入口，不保留仅重复路径、掩盖旧名或兼容过渡的别名；细则见命名规范。
   query/load/fingerprint/collect 等动词按真实核心操作选择，不因返回值类型或名称长短机械替换。
 - 构建、feature、后端、测试或排障：阅读 [构建与测试](docs/BUILD_AND_TEST.md)。
+- UI 文案、多语言键值或 `assets/locales` 改动：阅读 [i18n 指南](docs/I18N.md)。
 - 非局部变更、提交或文档流程：按需阅读 [贡献指南](docs/CONTRIBUTING.md)。
 - 文档修改：查阅 [文档地图与规范](docs/README.md) 及对应主题文档。
 

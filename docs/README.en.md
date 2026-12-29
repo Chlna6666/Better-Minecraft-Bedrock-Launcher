@@ -15,12 +15,13 @@ English mirrors. Crate `README.md` files are English with a Chinese `README.zh-C
 | [CLI](cli/README.en.md) | Terminal subcommands, output format and exit codes |
 | [STARTUP_ARGUMENTS](STARTUP_ARGUMENTS.en.md) | Startup arguments for shortcuts, file associations and the updater, plus legacy aliases |
 | [CAPE_PACK_FORMAT](CAPE_PACK_FORMAT.en.md) | Cape pack manifests, textures, icons, localization and import formats |
+| [I18N](I18N.en.md) | Runtime localization: file layout, placeholder syntax, Rust entry points and validation |
 | [NAMING](NAMING.md) | Naming rules (Chinese; API responsibility, parameters, module paths and files) |
 
 Chinese originals: [README.md](README.md) · [ARCHITECTURE.md](ARCHITECTURE.md) ·
 [BUILD_AND_TEST.md](BUILD_AND_TEST.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [CRATES.md](CRATES.md) ·
 [CLI 中文](cli/README.md) ·
-[STARTUP_ARGUMENTS.md](STARTUP_ARGUMENTS.md) · [CAPE_PACK_FORMAT.md](CAPE_PACK_FORMAT.md)
+[STARTUP_ARGUMENTS.md](STARTUP_ARGUMENTS.md) · [CAPE_PACK_FORMAT.md](CAPE_PACK_FORMAT.md) · [I18N.md](I18N.md)
 
 ## Reading paths
 
