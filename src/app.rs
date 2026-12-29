@@ -594,6 +594,13 @@ fn open_main_window(
     let window_options = main_window_options(#[cfg(windows)] &window_title, cx);
     let main_window = cx.open_window(window_options, move |window, cx| {
         window.set_title(&window_title);
+        // Keep startup, launch animations and dirty UI updating while another app is
+        // foreground, capped at 24 FPS and only while there is work to render.
+        window.set_inactive_animation_engine_enabled(true);
+        window.set_inactive_dirty_redraw_enabled(true);
+        window.set_inactive_frame_clock(Some(
+            FrameClock::fixed_fps(24).expect("24 FPS is non-zero"),
+        ));
         #[cfg(windows)]
         if custom_intro {
             windows_entrance::prepare(window, cx);
