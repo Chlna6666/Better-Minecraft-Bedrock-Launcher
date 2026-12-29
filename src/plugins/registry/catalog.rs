@@ -153,11 +153,45 @@ struct Matches {
     next: Option<usize>,
 }
 
+enum Failure {
+    Missing,
+    Conflict,
+    SearchAbsent,
+    Invalid(String),
+}
+
+impl Failure {
+    fn stale(&self) -> bool {
+        matches!(self, Self::Missing | Self::Conflict | Self::SearchAbsent)
+    }
+
+    fn message(self) -> String {
+        match self {
+            Self::Missing => "插件目录文件不存在，请刷新后重试".into(),
+            Self::Conflict => "插件目录正在更新，请刷新后重试".into(),
+            Self::SearchAbsent => "插件目录搜索索引不存在".into(),
+            Self::Invalid(message) => message,
+        }
+    }
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Self::Invalid(message)
+    }
+}
+impl From<&str> for Failure {
+    fn from(message: &str) -> Self {
+        Self::Invalid(message.into())
+    }
+}
+
 type Bytes = Arc<[u8]>;
-type Object = Arc<OnceCell<Option<Bytes>>>;
+type Object = Arc<OnceCell<Bytes>>;
 struct Origin {
     url: String,
-    #[cfg(test)] fixture_client:Option<reqwest::Client>,
+    #[cfg(test)]
+    fixture_client: Option<reqwest::Client>,
     index: AsyncMutex<Option<(Instant, Arc<Index>)>>,
     objects: Mutex<VecDeque<(String, Object)>>,
 }
@@ -165,29 +199,38 @@ impl Origin {
     fn new(url: &str) -> Self {
         Self {
             url: url.into(),
-            #[cfg(test)] fixture_client:None,
+            #[cfg(test)]
+            fixture_client: None,
             index: AsyncMutex::new(None),
             objects: Mutex::new(VecDeque::new()),
         }
     }
 
-    async fn read(&self, path: &str, bytes: usize) -> Result<Option<Bytes>, String> {
+    async fn read(&self, path: &str, bytes: usize) -> Result<Bytes, Failure> {
         #[cfg(test)]
-        let provided=self.fixture_client.clone();
+        let provided = self.fixture_client.clone();
         #[cfg(not(test))]
-        let provided:Option<reqwest::Client>=None;
-        let client=match provided{Some(client)=>client,None=>crate::http::proxy::clients::document_image_client().map_err(|e|e.to_string())?};
-        let mut res = client
+        let provided: Option<reqwest::Client> = None;
+        let client = match provided {
+            Some(client) => client,
+            None => {
+                crate::http::proxy::clients::document_image_client().map_err(|e| e.to_string())?
+            }
+        };
+        let mut request = client
             .get(format!("{}{path}", self.url))
-            .timeout(Duration::from_secs(15))
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
-        if res.status() == reqwest::StatusCode::NOT_FOUND {
-            return Ok(None);
+            .timeout(Duration::from_secs(15));
+        if path == "/v1/index.json" {
+            request = request.header(reqwest::header::CACHE_CONTROL, "no-cache");
         }
-        if !res.status().is_success() {
-            return Err(format!("插件目录请求失败：HTTP {}", res.status()));
+        let mut res = request.send().await.map_err(|e| e.to_string())?;
+        match res.status() {
+            reqwest::StatusCode::NOT_FOUND => return Err(Failure::Missing),
+            reqwest::StatusCode::CONFLICT => return Err(Failure::Conflict),
+            status if !status.is_success() => {
+                return Err(format!("插件目录请求失败：HTTP {status}").into());
+            }
+            _ => {}
         }
         if res.content_length().is_some_and(|n| n > bytes as u64) {
             return Err("插件目录响应过大".into());
@@ -199,20 +242,30 @@ impl Origin {
             }
             out.extend_from_slice(&chunk);
         }
-        Ok(Some(out.into()))
+        Ok(out.into())
     }
     async fn index(&self, force: bool) -> Result<Arc<Index>, String> {
+        self.index_after(force, None).await
+    }
+
+    // Coalesce revalidation across foreground queries and adjacent prefetch:
+    // if another waiter already replaced the snapshot, it has done the check.
+    async fn index_after(
+        &self,
+        force: bool,
+        previous: Option<&Arc<Index>>,
+    ) -> Result<Arc<Index>, String> {
         let mut slot = self.index.lock().await;
-        if !force
-            && let Some((at, index)) = &*slot
+        if let Some((at, index)) = &*slot
             && at.elapsed() < FRESH
+            && (!force || previous.is_some_and(|old| !Arc::ptr_eq(old, index)))
         {
             return Ok(index.clone());
         }
         let body = self
             .read("/v1/index.json", INDEX_BYTES)
-            .await?
-            .ok_or("插件目录尚未发布")?;
+            .await
+            .map_err(Failure::message)?;
         let index: Index = decode(&body)?;
         if index.schema_version != 1
             || !valid_sha256(&index.revision)
@@ -227,12 +280,7 @@ impl Origin {
         *slot = Some((Instant::now(), index.clone()));
         Ok(index)
     }
-    async fn object(
-        &self,
-        path: String,
-        limit: usize,
-        missing_ok: bool,
-    ) -> Result<Option<Bytes>, String> {
+    async fn object(&self, path: String, limit: usize) -> Result<Bytes, Failure> {
         // Same immutable resource coalesces even when foreground navigation
         // races neighboring prefetch. A cancelled initializer does not poison it.
         let cell = {
@@ -249,29 +297,21 @@ impl Origin {
             cache.push_back((path.clone(), entry.clone()));
             entry
         };
-        cell.get_or_try_init(|| async {
-            let value = self.read(&path, limit).await?;
-            if value.is_none() && !missing_ok {
-                return Err("插件目录文件不存在，请刷新后重试".to_owned());
-            }
-            Ok(value)
-        })
-        .await
-        .cloned()
+        // Never memoize a negative response from a possibly retired revision.
+        cell.get_or_try_init(|| self.read(&path, limit))
+            .await
+            .cloned()
     }
+
     async fn json<T: serde::de::DeserializeOwned>(
         &self,
         path: String,
         limit: usize,
-    ) -> Result<T, String> {
-        decode(
-            &self
-                .object(path, limit, false)
-                .await?
-                .ok_or("插件目录文件不存在，请刷新后重试")?,
-        )
+    ) -> Result<T, Failure> {
+        Ok(decode(&self.object(path, limit).await?)?)
     }
-    async fn ids(&self, path: String, total: usize) -> Result<Vec<String>, String> {
+
+    async fn ids(&self, path: String, total: usize) -> Result<Vec<String>, Failure> {
         let ids: Vec<String> = self.json(path, INDEX_BYTES).await?;
         if ids.len() > total || !unique_ids(ids.iter().map(String::as_str)) {
             return Err("插件目录筛选索引无效".into());
@@ -283,7 +323,8 @@ impl Origin {
         root: &str,
         text: &str,
         total: usize,
-    ) -> Result<BTreeSet<String>, String> {
+        allow_empty_search: bool,
+    ) -> Result<BTreeSet<String>, Failure> {
         let stem = hex::encode(Sha256::digest(
             text.chars().take(2).collect::<String>().as_bytes(),
         ));
@@ -296,18 +337,14 @@ impl Origin {
             } else {
                 format!(".{n}")
             };
-            let bytes = self
-                .object(
-                    format!("{root}/search/{stem}{suffix}.json"),
-                    CHUNK_BYTES,
-                    n == 1,
-                )
-                .await?;
-            let Some(bytes) = bytes else {
-                if n == 1 {
-                    return Ok(out);
-                }
-                return Err("插件目录搜索索引不完整".into());
+            let bytes = match self
+                .object(format!("{root}/search/{stem}{suffix}.json"), CHUNK_BYTES)
+                .await
+            {
+                Ok(bytes) => bytes,
+                Err(Failure::Missing) if n == 1 && allow_empty_search => return Ok(out),
+                Err(Failure::Missing) if n == 1 => return Err(Failure::SearchAbsent),
+                Err(error) => return Err(error),
             };
             let part: Matches = decode(&bytes)?;
             for (id, terms) in part.matches {
@@ -330,6 +367,24 @@ impl Origin {
             return Err("插件目录查询超出限制".into());
         }
         let index = self.index(force).await?;
+        match self.list_revision(q, previous, &index, false).await {
+            Err(error) if error.stale() => {
+                let latest = self.index_after(true, Some(&index)).await?;
+                self.list_revision(q, previous, &latest, true)
+                    .await
+                    .map_err(Failure::message)
+            }
+            result => result.map_err(Failure::message),
+        }
+    }
+
+    async fn list_revision(
+        &self,
+        q: &Query,
+        previous: &Catalog,
+        index: &Index,
+        allow_empty_search: bool,
+    ) -> Result<Catalog, Failure> {
         let root = format!("/v1/r/{}", index.revision);
         let localized = resolve_locale(&q.locale, &index.locales)
             .map(|tag| format!("{root}/locales/{tag}"))
@@ -386,7 +441,9 @@ impl Origin {
                 }
             }
             if !q.text.is_empty() && !order.is_empty() {
-                let set = self.search(&root, &q.text, index.total).await?;
+                let set = self
+                    .search(&root, &q.text, index.total, allow_empty_search)
+                    .await?;
                 order.retain(|id| set.contains(id));
             }
             total = order.len();
@@ -400,7 +457,7 @@ impl Origin {
                         if plugin.id != id {
                             return Err("插件目录条目不匹配".into());
                         }
-                        Ok::<_, String>(plugin)
+                        Ok::<_, Failure>(plugin)
                     }
                 })
                 .buffered(4)
@@ -431,6 +488,20 @@ impl Origin {
             total,
             plugins,
         })
+    }
+
+    async fn detail(&self, id: &str, revision: &str) -> Result<(Bytes, String), Failure> {
+        let path = |revision: &str| format!("/v1/r/{revision}/plugins/{id}.json");
+        match self.read(&path(revision), super::MAX_DETAIL_BYTES).await {
+            Err(error) if error.stale() => {
+                let latest = self.index(true).await?;
+                let bytes = self
+                    .read(&path(&latest.revision), super::MAX_DETAIL_BYTES)
+                    .await?;
+                Ok((bytes, latest.revision.clone()))
+            }
+            result => Ok((result?, revision.to_owned())),
+        }
     }
 }
 fn safe_tag(tag: &str) -> bool {
@@ -517,6 +588,13 @@ fn unique_ids<'a>(items: impl Iterator<Item = &'a str>) -> bool {
 static ORIGIN_CACHE: LazyLock<Origin> = LazyLock::new(|| Origin::new(ORIGIN));
 pub(crate) async fn catalog(q: Query, previous: Catalog, force: bool) -> Result<Catalog, String> {
     ORIGIN_CACHE.list(&q, &previous, force).await
+}
+
+pub(super) async fn detail(id: &str, revision: &str) -> Result<(Bytes, String), String> {
+    ORIGIN_CACHE
+        .detail(id, revision)
+        .await
+        .map_err(Failure::message)
 }
 
 #[cfg(test)]

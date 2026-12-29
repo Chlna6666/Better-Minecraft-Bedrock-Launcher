@@ -17,6 +17,12 @@ struct Fixture {
 }
 impl Fixture {
     fn new(read: impl Fn(&str) -> Option<Vec<u8>> + Send + 'static) -> Self {
+        Self::with_status(move |path| match read(path) {
+            Some(body) => ("200 OK", body),
+            None => ("404 Not Found", Vec::new()),
+        })
+    }
+    fn with_status(read: impl Fn(&str) -> (&'static str, Vec<u8>) + Send + 'static) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
@@ -43,13 +49,7 @@ impl Fixture {
                         break;
                     }
                 }
-                let body = read(path);
-                let status = if body.is_some() {
-                    "200 OK"
-                } else {
-                    "404 Not Found"
-                };
-                let body = body.unwrap_or_default();
+                let (status, body) = read(path);
                 let _ = write!(
                     stream,
                     "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -58,8 +58,8 @@ impl Fixture {
                 let _ = stream.write_all(&body);
             }
         });
-        let mut origin=Origin::new(&format!("http://{address}"));
-        origin.fixture_client=Some(reqwest::Client::builder().no_proxy().build().unwrap());
+        let mut origin = Origin::new(&format!("http://{address}"));
+        origin.fixture_client = Some(reqwest::Client::builder().no_proxy().build().unwrap());
         Self {
             origin,
             requests,
@@ -264,9 +264,10 @@ async fn sorted_filtered_search_reads_only_intersection_and_handles_missing_shar
     };
     let empty = fixture.origin.list(&q, &p, false).await.unwrap();
     assert_eq!((empty.total, empty.page), (0, 0));
-    assert_eq!(fixture.paths().len(), paths.len() + 1);
+    // A missing first shard isn't trusted until a fresh index and one retry.
+    assert_eq!(fixture.paths().len(), paths.len() + 3);
     fixture.origin.list(&q, &p, false).await.unwrap();
-    assert_eq!(fixture.paths().len(), paths.len() + 1);
+    assert_eq!(fixture.paths().len(), paths.len() + 6);
 }
 #[tokio::test]
 async fn missing_continuation_is_error_not_empty_and_oversize_rejected() {
@@ -374,4 +375,208 @@ async fn published_tree_over_real_http() {
             .iter()
             .any(|p| p.ends_with(".png") || p.ends_with(".bmcblx"))
     );
+}
+
+fn switched_revision(
+    n: usize,
+) -> (
+    String,
+    String,
+    BTreeMap<String, Value>,
+    BTreeMap<String, Value>,
+) {
+    let (old_root, old) = mock(n);
+    let next = "a".repeat(64);
+    let next_root = format!("/v1/r/{next}");
+    let mut newest: BTreeMap<_, _> = old
+        .iter()
+        .map(|(path, value)| (path.replace(&old_root, &next_root), value.clone()))
+        .collect();
+    newest.get_mut("/v1/index.json").unwrap()["revision"] = json!(next);
+    (old_root, next_root, old, newest)
+}
+
+#[tokio::test]
+async fn missing_first_search_shard_during_publication_restarts_original_query() {
+    let (old_root, next_root, old, newest) = switched_revision(20);
+    let old_prefix = old_root.clone();
+    let idx_reads = std::cell::Cell::new(0);
+    let fixture = Fixture::new(move |path| {
+        if path == "/v1/index.json" {
+            let previous = idx_reads.get();
+            idx_reads.set(previous + 1);
+            let index = if previous == 0 {
+                &old[path]
+            } else {
+                &newest[path]
+            };
+            return Some(serde_json::to_vec(index).unwrap());
+        }
+        let row = if path.starts_with(&old_prefix) && path.contains("/search/") {
+            None
+        } else {
+            old.get(path).or_else(|| newest.get(path))
+        };
+        row.map(|value| serde_json::to_vec(value).unwrap())
+    });
+    let q = Query {
+        size: 3,
+        page: 1,
+        locale: "zh-HK".into(),
+        sort: Sort::Name,
+        category: Some("worlds"),
+        status: Some("official"),
+        text: "中日".into(),
+    };
+    let result = fixture
+        .origin
+        .list(&q, &Catalog::default(), false)
+        .await
+        .unwrap();
+    assert_eq!(result.total, 7);
+    assert_eq!(result.page, 1);
+    assert!(
+        result
+            .plugins
+            .iter()
+            .all(|p| p.description == "工具說明" && next_root.ends_with(&p.revision))
+    );
+    let paths = fixture.paths();
+    assert_eq!(
+        paths
+            .iter()
+            .filter(|path| path.as_str() == "/v1/index.json")
+            .count(),
+        2
+    );
+    assert_eq!(
+        paths.iter().filter(|path| path.contains("/items/")).count(),
+        3
+    );
+    assert!(
+        paths
+            .iter()
+            .any(|path| path.starts_with(&old_root) && path.contains("/search/"))
+    );
+    assert!(
+        !paths
+            .iter()
+            .any(|path| path.starts_with(&old_root) && path.contains("/items/"))
+    );
+}
+
+#[tokio::test]
+async fn page_conflict_and_retired_detail_retry_once_and_do_not_keep_retrying() {
+    let (old_root, next_root, old, mut newest) = switched_revision(20);
+    let id = "tool-001";
+    let old_path = format!("{old_root}/plugins/{id}.json");
+    let new_path = format!("{next_root}/plugins/{id}.json");
+    newest.insert(new_path.clone(), json!({"id":id,"version":"1.0.0"}));
+    let prior = old_root.clone();
+    let reads = std::cell::Cell::new(0);
+    let fixture = Fixture::with_status(move |path| {
+        if path == "/v1/index.json" {
+            let first = reads.get() == 0;
+            reads.set(reads.get() + 1);
+            return (
+                "200 OK",
+                serde_json::to_vec(if first { &old[path] } else { &newest[path] }).unwrap(),
+            );
+        }
+        if path.starts_with(&prior) && path.contains("/pages/") {
+            return ("409 Conflict", vec![]);
+        }
+        newest
+            .get(path)
+            .map(|v| ("200 OK", serde_json::to_vec(v).unwrap()))
+            .unwrap_or(("404 Not Found", vec![]))
+    });
+    let old_revision = old_root.rsplit('/').next().unwrap();
+    let q = Query {
+        page: 1,
+        ..key("en-US")
+    };
+    let result = fixture
+        .origin
+        .list(&q, &Catalog::default(), false)
+        .await
+        .unwrap();
+    assert_eq!(result.page, 1);
+    assert_eq!(result.plugins[0].id, "tool-007");
+    assert!(
+        result
+            .plugins
+            .iter()
+            .all(|p| next_root.ends_with(&p.revision))
+    );
+    let (data, revision) = fixture
+        .origin
+        .detail(id, old_revision)
+        .await
+        .map_err(Failure::message)
+        .unwrap();
+    assert!(next_root.ends_with(&revision));
+    assert_eq!(serde_json::from_slice::<Value>(&data).unwrap()["id"], id);
+    let paths = fixture.paths();
+    assert!(paths.contains(&old_path) && paths.contains(&new_path));
+
+    let (r, fs) = mock(20);
+    let fixture = Fixture::with_status(move |path| {
+        if path == "/v1/index.json" {
+            ("200 OK", serde_json::to_vec(&fs[path]).unwrap())
+        } else {
+            ("409 Conflict", vec![])
+        }
+    });
+    assert!(
+        fixture
+            .origin
+            .list(&key("en-US"), &Catalog::default(), false)
+            .await
+            .is_err()
+    );
+    let paths = fixture.paths();
+    let page = format!("{r}/locales/en-US/pages/downloads/1.json");
+    assert_eq!(
+        paths,
+        [
+            "/v1/index.json",
+            page.as_str(),
+            "/v1/index.json",
+            page.as_str()
+        ]
+    );
+}
+
+#[tokio::test]
+#[ignore = "Explicit opt-in to read the public production registry"]
+async fn production_catalog_over_https() {
+    let q = key("zh-CN");
+    let origin = Origin::new(ORIGIN);
+    let p = origin.list(&q, &Catalog::default(), true).await.unwrap();
+    assert!(
+        p.plugins
+            .iter()
+            .any(|p| p.id == "worldport" && p.description.contains("地图"))
+    );
+    assert!(p.plugins.iter().any(|p| p.id == "paperconnect"));
+    assert!(p.plugins.iter().any(|p| p.id == "bedrock-l10n"));
+    let q = Query {
+        sort: Sort::Name,
+        status: Some("official"),
+        text: "bmcbl".into(),
+        ..q
+    };
+    let p = origin.list(&q, &p, false).await.unwrap();
+    assert!(p.plugins.iter().any(|p| p.id == "worldport"));
+    let row = p.plugins.iter().find(|p| p.id == "worldport").unwrap();
+    let (data, revision) = origin
+        .detail(&row.id, &row.revision)
+        .await
+        .map_err(Failure::message)
+        .unwrap();
+    let detail: Value = serde_json::from_slice(&data).unwrap();
+    assert_eq!(detail["id"], row.id);
+    assert_eq!(detail["version"], row.version);
+    assert!(valid_sha256(&revision));
 }

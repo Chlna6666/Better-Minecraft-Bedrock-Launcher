@@ -132,7 +132,7 @@ pub(crate) async fn project(
     locale: String,
     revision: String,
 ) -> Result<Arc<ProjectPackage>, ProjectError> {
-    let key = (
+    let mut key = (
         id.clone(),
         version.clone(),
         locale.clone(),
@@ -145,7 +145,8 @@ pub(crate) async fn project(
             return Ok(document.clone());
         }
     }
-    let request = checked_package(&id, &version, &revision).await?;
+    let (request, resolved_revision) = checked_package(&id, &version, &revision).await?;
+    key.3 = resolved_revision;
     let filename = request.filename.clone();
     let size = request.size;
     let path = crate::downloads::verified::fetch(request).await?;
@@ -172,27 +173,27 @@ pub(crate) async fn project(
 pub(crate) async fn package(id: &str, version: &str, revision: &str) -> Result<Request, String> {
     checked_package(id, version, revision)
         .await
+        .map(|(request, _)| request)
         .map_err(|error| match error {
             ProjectError::ApiVersion(version) => format!("插件 API {version} 不兼容"),
             ProjectError::Unavailable(error) => error,
         })
 }
 
-async fn checked_package(id: &str, version: &str, revision: &str) -> Result<Request, ProjectError> {
+async fn checked_package(
+    id: &str,
+    version: &str,
+    revision: &str,
+) -> Result<(Request, String), ProjectError> {
     super::manifest::validate_plugin_id(id).map_err(|error| error.to_string())?;
-    let client =
-        crate::http::proxy::clients::document_image_client().map_err(|error| error.to_string())?;
     if !crate::downloads::verified::valid_sha256(revision) {
         return Err("插件目录修订号无效".to_owned().into());
     }
-    let detail: Detail = decode(
-        &fetch(
-            &client,
-            &format!("/v1/r/{revision}/plugins/{id}.json"),
-            MAX_DETAIL_BYTES,
-        )
-        .await?,
-    )?;
+    let (bytes, revision) = catalog::detail(id, revision).await?;
+    Ok((request_for_detail(id, version, decode(&bytes)?)?, revision))
+}
+
+fn request_for_detail(id: &str, version: &str, detail: Detail) -> Result<Request, ProjectError> {
     if detail.schema_version != 1 || detail.id != id || detail.version != version {
         return Err(ProjectError::Unavailable("目录已更新，请刷新后重试".into()));
     }
@@ -254,30 +255,9 @@ fn decode<T: serde::de::DeserializeOwned>(data: &[u8]) -> Result<T, String> {
     serde_json::from_slice(data).map_err(|error| format!("插件目录 JSON 无效：{error}"))
 }
 
-async fn fetch(client: &reqwest::Client, path: &str, limit: usize) -> Result<Vec<u8>, String> {
-    let mut response = client
-        .get(format!("{ORIGIN}{path}"))
-        .timeout(std::time::Duration::from_secs(20))
-        .send()
-        .await
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(|error| error.to_string())?;
-    if !response.status().is_success() {
-        return Err(format!("插件详情请求失败：HTTP {}", response.status()));
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
-        if bytes.len() + chunk.len() > limit {
-            return Err("插件目录响应超过大小限制".into());
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::Plugin;
+    use super::{Detail, Plugin, request_for_detail};
 
     #[test]
     fn registry_summary_accepts_optional_tags_and_package_downloads() {
@@ -335,5 +315,27 @@ mod tests {
             plugin.icon_url = Some(url.into());
             assert_eq!(plugin.icon_url().is_some(), valid, "{url}");
         }
+    }
+
+    #[test]
+    fn refreshed_detail_cannot_select_another_version_or_plugin() {
+        let data = serde_json::json!({
+            "id":"a","version":"1.0.1","api_version":crate::plugins::manifest::CURRENT_API_VERSION,
+            "schema_version":1,"repository":"BMCBL/Example","release_tag":"v1.0.1","assets":[
+                {"filename":"test.bmcblx","sha256":"b".repeat(64),"size":123,
+                 "sources":[{"type":"github","url":"https://github.com/BMCBL/Example/releases/download/v1.0.1/test.bmcblx"}]}
+            ]
+        });
+        for (id, version) in [("a", "1.0.0"), ("b", "1.0.1")] {
+            assert!(
+                request_for_detail(
+                    id,
+                    version,
+                    serde_json::from_value::<Detail>(data.clone()).unwrap()
+                )
+                .is_err()
+            );
+        }
+        assert!(request_for_detail("a", "1.0.1", serde_json::from_value(data).unwrap()).is_ok());
     }
 }
