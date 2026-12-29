@@ -348,6 +348,134 @@ impl VisibilityIndex {
             .map(|(&pos, value)| (pos, value.probe(pos)))
     }
 
+    /// A straight sight line from above a section cannot turn back towards
+    /// the camera column or climb. Propagate exits in that order. Each cell
+    /// still counts the first solid section it hits. Unknown columns are open.
+    pub(super) fn read_floors(
+        &self,
+        view: super::ViewState,
+    ) -> rustc_hash::FxHashMap<ChunkPos, i8> {
+        let mut floors = rustc_hash::FxHashMap::default();
+        if view.dimension != Dimension::Overworld
+            || self.entries.is_empty()
+            || super::portal_culling_disabled()
+            || view.camera[1] < 64.0
+        {
+            return floors;
+        }
+        let cx = (view.camera[0] / 16.).floor() as i32;
+        let cz = (view.camera[2] / 16.).floor() as i32;
+        let cy = (view.camera[1] / 16.).floor() as i32;
+        let radius = view.radius;
+        let width = (radius * 2 + 3) as usize;
+        let at = |x: i32, z: i32| (z + radius + 1) as usize * width + (x + radius + 1) as usize;
+        // Eight terrain sections, from -64 through 63. Every column is open
+        // from above, including those not yet visited by the streaming cursor.
+        let mut exits = vec![[0x3fu8; 8]; width * width];
+        let mut lowest = vec![-4i8; width * width];
+        let order =
+            || (0..=radius).flat_map(|i| [i, -i].into_iter().take(if i == 0 { 1 } else { 2 }));
+        for dz in order() {
+            for dx in order() {
+                let pos = ChunkPos {
+                    dimension: view.dimension,
+                    x: cx + dx,
+                    z: cz + dz,
+                };
+                if dx * dx + dz * dz > radius * radius {
+                    continue;
+                }
+                let Some(column) = self.entries.get(&pos) else {
+                    continue;
+                };
+                let probe = column.probe(pos);
+                let index = at(dx, dz);
+                let from_x = at(dx - dx.signum(), dz);
+                let from_z = at(dx, dz - dz.signum());
+                let x_face = usize::from(dx < 0);
+                let z_face = 4 + usize::from(dz < 0);
+                let mut down = true;
+                for i in (0..8).rev() {
+                    let y = i as i8 - 4;
+                    let graph = probe
+                        .visibility
+                        .get(&y)
+                        .map_or(&SectionVisibility::OPEN, Arc::as_ref);
+                    let x = dx != 0 && exits[from_x][i] & (1 << (x_face ^ 1)) != 0;
+                    let z = dz != 0 && exits[from_z][i] & (1 << (z_face ^ 1)) != 0;
+                    if down || x || z {
+                        lowest[index] = y;
+                    }
+                    let mut mask = if down { graph.exits(3) } else { 0 };
+                    if x {
+                        mask |= graph.exits(x_face);
+                    }
+                    if z {
+                        mask |= graph.exits(z_face);
+                    }
+                    exits[index][i] = mask;
+                    down = mask & (1 << 2) != 0;
+                }
+            }
+        }
+        // One full section below every visible neighbor for faces, AO, and
+        // the 15-block light solver. Keep the near editing area complete.
+        for dz in -radius..=radius {
+            for dx in -radius..=radius {
+                if dx.abs().max(dz.abs()) <= 5 || dx * dx + dz * dz > radius * radius {
+                    continue;
+                }
+                let pos = ChunkPos {
+                    dimension: view.dimension,
+                    x: cx + dx,
+                    z: cz + dz,
+                };
+                let mut floor = lowest[at(dx, dz)] - 1;
+                if floor > -4 {
+                    for z in dz - 1..=dz + 1 {
+                        for x in dx - 1..=dx + 1 {
+                            floor = floor.min(lowest[at(x, z)] - 1);
+                        }
+                    }
+                } else if !self.entries.contains_key(&pos) && cy <= 19 {
+                    // Cold frontier: project the entire camera cell to each
+                    // target section (including its 3x3 halo). At t=(cy-k)/
+                    // (cy-y) every such ray lies in section k. Only skip if
+                    // the entire projected rectangle is already unreachable.
+                    for y in -4..=1 {
+                        let den = cy - y;
+                        let blocked = (y + 1..=2).any(|k| {
+                            let num = cy - k;
+                            let span = |delta: i32| {
+                                let lo = (num * (delta - 1)).div_euclid(den);
+                                let hi = (num * (delta + 1) + den - 1).div_euclid(den);
+                                lo..=hi
+                            };
+                            span(dz).all(|z| span(dx).all(|x| lowest[at(x, z)] > k as i8))
+                        });
+                        if !blocked {
+                            break;
+                        }
+                        floor = y as i8;
+                    }
+                }
+                if floor > -4 {
+                    floors.insert(pos, floor);
+                }
+            }
+        }
+        floors
+    }
+
+    pub(super) fn sections(&self, pos: ChunkPos, floor: i8) -> Option<Vec<i8>> {
+        let Some(column) = self.entries.get(&pos) else {
+            return Some((floor..=19).collect());
+        };
+        let masks = &column.masks;
+        let indices = masks.range(floor..).map(|(&y, _)| y).collect::<Vec<_>>();
+        (!indices.is_empty()).then_some(indices)
+    }
+
     pub(super) fn candidate_bands(&self) -> impl Iterator<Item = (ChunkPos, i32)> + '_ {
         self.entries.iter().flat_map(|(&pos, value)| {
             value
@@ -436,6 +564,51 @@ mod tests {
         fs::write(path.join("db/CURRENT"), b"MANIFEST-000001\n").unwrap();
         fs::write(path.join("db/MANIFEST-000001"), b"manifest").unwrap();
         path
+    }
+
+    #[test]
+    fn terrain_reads_keep_exposed_walls_and_expand_on_descent_or_opening() {
+        let world = fixture();
+        let mut index = VisibilityIndex::open(&world);
+        let mut view = super::super::ViewState {
+            dimension: Dimension::Overworld,
+            generation: 1,
+            camera: [0., 104., -144.],
+            forward_xz: [1., 0.],
+            forward_y: -0.5,
+            radius: 12,
+            view_distance: 192.,
+        };
+        for x in -10..=10 {
+            for z in -11..=-7 {
+                index.upsert(
+                    ChunkPos { z, ..pos(x) },
+                    BTreeMap::from([
+                        (-4, [0; 64]),
+                        (1, [u64::MAX; 64]),
+                        (2, [u64::MAX; 64]),
+                        (4, [0; 64]),
+                    ]),
+                );
+            }
+        }
+        let plan = index.read_floors(view);
+        assert_eq!(plan.get(&pos(8)), Some(&1));
+        assert_eq!(plan.get(&pos(-8)), Some(&1));
+        assert_eq!(index.sections(pos(8), 1), Some(vec![1, 2, 4]));
+        assert!(!plan.contains_key(&pos(1)));
+        assert!(
+            plan.contains_key(&pos(11)),
+            "near terrain screens the unknown frontier"
+        );
+        assert_eq!(index.sections(pos(11), 0).unwrap().len(), 20);
+        view.camera[1] = 42.;
+        assert!(index.read_floors(view).is_empty());
+        view.camera[1] = 104.;
+        index.invalidate(pos(7));
+        assert!(!index.read_floors(view).contains_key(&pos(8)));
+        index.dirty = false;
+        fs::remove_dir_all(world).unwrap();
     }
 
     #[test]

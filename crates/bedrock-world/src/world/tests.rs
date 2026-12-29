@@ -2591,6 +2591,12 @@ fn full_render_read_reuses_checked_heights_and_loads_unrequested_ones() {
     assert!(present.contains_key(&6));
     assert!(!present.contains_key(&8));
     let (expected, cold) = world.load_render_chunks_with_stats([pos], full.clone()).unwrap();
+    let (selected, sparse) = world.load_render_chunk_sections(
+        [pos], full.clone(), BTreeMap::new(), &BTreeMap::from([(pos, vec![6, 8])]),
+    ).unwrap();
+    assert_eq!(selected[0].subchunks.keys().copied().collect::<Vec<_>>(), [6, 8]);
+    assert_eq!(sparse.keys_requested + 22, cold.keys_requested);
+    assert_eq!(sparse.subchunks_decoded + 1, cold.subchunks_decoded);
     let (actual, warm) = world.load_render_chunks_reusing_subchunks(
         [pos], full,
         BTreeMap::from([(pos, crate::surface::ReadSubchunks {

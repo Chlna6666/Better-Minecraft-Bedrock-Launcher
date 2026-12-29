@@ -197,7 +197,6 @@ impl SectionVisibility {
         test_bit(&self.solid, index)
     }
 
-    #[cfg(test)]
     pub(super) fn exits(&self, entry_face: usize) -> u8 {
         self.portals[entry_face]
     }

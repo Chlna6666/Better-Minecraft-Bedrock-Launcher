@@ -997,7 +997,7 @@ fn take_renderable_dirty_meshes(
     dirty: &mut BTreeSet<ChunkPos>,
     view: ViewState,
     limit: usize,
-    needs_first_mesh: impl Fn(ChunkPos) -> bool,
+    first_mesh_if_ready: impl Fn(ChunkPos) -> Option<bool>,
 ) -> Vec<ChunkPos> {
     if limit == 0 {
         return Vec::new();
@@ -1015,7 +1015,7 @@ fn take_renderable_dirty_meshes(
             continue;
         }
         let (near, ring, heading, distance, _) = renderable_dirty_priority(pos, view);
-        let first = needs_first_mesh(pos);
+        let Some(first) = first_mesh_if_ready(pos) else { continue };
         let mut key = (near + 2, ring, !first, heading, distance, pos);
         if first {
             if pos.x == center_x && pos.z == center_z {
@@ -1338,7 +1338,13 @@ mod view_tests {
                 < super::renderable_dirty_priority(at(15, 0), view)
         );
         let mut dirty = BTreeSet::from([at(-3, 0), at(0, 7), at(7, 0)]);
-        let waves = super::take_renderable_dirty_meshes(&mut dirty, view, 2, |_| true);
+        let mut waiting = dirty.clone();
+        let ready = super::take_renderable_dirty_meshes(&mut waiting, view, 3, |pos| {
+            (pos != at(-3, 0)).then_some(true)
+        });
+        assert_eq!(ready, [at(7, 0), at(0, 7)]);
+        assert_eq!(waiting, BTreeSet::from([at(-3, 0)]));
+        let waves = super::take_renderable_dirty_meshes(&mut dirty, view, 2, |_| Some(true));
         assert_eq!(waves, [at(-3, 0), at(7, 0)]);
         assert_eq!(dirty, BTreeSet::from([at(0, 7)]));
     }
@@ -1397,7 +1403,7 @@ mod view_tests {
             view_distance: 512.0,
         };
         let mut queued = BTreeSet::from([at(0), at(3), at(6)]);
-        let needs_first_mesh = |pos| pos != at(0);
+        let needs_first_mesh = |pos| Some(pos != at(0));
         assert_eq!(
             super::take_renderable_dirty_meshes(&mut queued, view, 1, needs_first_mesh),
             [at(3)],
@@ -1429,7 +1435,7 @@ mod view_tests {
         let prior_camera = pos(0, 0);
         let mut queued = BTreeSet::from([focus, near, camera, prior_camera]);
         assert_eq!(
-            super::take_renderable_dirty_meshes(&mut queued, view, 4, |_| true),
+            super::take_renderable_dirty_meshes(&mut queued, view, 4, |_| Some(true)),
             [camera, focus, near, prior_camera],
         );
     }
@@ -1663,7 +1669,7 @@ mod view_tests {
             radius: 10,
             view_distance: 320.0,
         };
-        let visible = super::take_renderable_dirty_meshes(&mut dirty, view, 8, |_| true);
+        let visible = super::take_renderable_dirty_meshes(&mut dirty, view, 8, |_| Some(true));
         assert!(visible.contains(&pos(-1)) && visible.contains(&pos(2)));
         if std::env::var_os("BMCBL_WORLD3D_DISABLE_LAZY_MESH").is_none() {
             assert_eq!(dirty, BTreeSet::from([pos(-8)]));
@@ -3101,6 +3107,7 @@ fn load_batch_from_world(
     lazy_view: Option<ViewState>,
     cached_probes: Option<BTreeMap<ChunkPos, Arc<World3dChunkProbe>>>,
     predecoded: BTreeMap<ChunkPos, ReadSubchunks>,
+    sections: &BTreeMap<ChunkPos, Vec<i8>>,
 ) -> LoadedChunkBatch {
     if positions.is_empty() {
         return LoadedChunkBatch {
@@ -3115,7 +3122,7 @@ fn load_batch_from_world(
     let options = request_for_stream_batch(options, positions, lazy_view);
     let cancel = options.cancel.clone();
     let (chunks, stats) =
-        match world.load_render_chunks_reusing_subchunks(positions.iter().copied(), options, predecoded) {
+        match world.load_render_chunk_sections(positions.iter().copied(), options, predecoded, sections) {
             Ok(result) => result,
             Err(error) => {
                 let message = format!("批量读取区块失败：{error}");
@@ -3372,6 +3379,9 @@ struct Worker {
     last_material_index_flush_at: Option<Instant>,
     visibility_index: VisibilityIndex,
     index_hidden_columns: HashSet<ChunkPos>,
+    read_floors: FxHashMap<ChunkPos, i8>,
+    planned_columns: usize,
+    partial_columns: FxHashMap<ChunkPos, i8>,
     index_plan_key: Option<(Dimension, i32, i32, i32, i32, [i8; 3])>,
     index_plan_epoch: u64,
     index_plan_at: Instant,
@@ -3472,6 +3482,9 @@ impl Worker {
             last_material_index_flush_at: None,
             visibility_index,
             index_hidden_columns: HashSet::new(),
+            read_floors: FxHashMap::default(),
+            planned_columns: 0,
+            partial_columns: FxHashMap::default(),
             index_plan_key: None,
             index_plan_epoch: 0,
             index_plan_at: Instant::now(),
@@ -3643,6 +3656,7 @@ impl Worker {
             );
         }
         for pos in stale {
+            self.partial_columns.remove(&pos);
             self.cache.remove(&pos);
             self.light_fields.remove(&pos);
             self.light_columns.remove(&pos);
@@ -3702,6 +3716,9 @@ impl Worker {
         if let Ok(command) = commands.try_recv() {
             return Some(command);
         }
+        self.partial_columns.retain(|pos, _| {
+            inside_cache_hysteresis(*pos, self.view.dimension, center_x, center_z, self.view.radius)
+        });
         self.missing.retain(|pos| {
             inside_cache_hysteresis(
                 *pos,
@@ -3722,11 +3739,11 @@ impl Worker {
             if self.last_status_at.is_none_or(|at| at.elapsed() >= Duration::from_millis(250)) {
                 self.publish_status(tx);
             }
-            let needs_first_mesh = |pos| !self.lod_modes.contains_key(&pos);
             let queued = self.dirty_meshes.iter().copied().filter(|&pos| {
-                needs_first_mesh(pos)
+                !self.lod_modes.contains_key(&pos)
                     && inside_view(pos, self.view.dimension, center_x, center_z, self.view.radius)
                     && !lazy_mesh_column(pos, self.view)
+                    && self.mesh_halo_ready(pos, center_x, center_z)
             }).take(LOAD_BATCH_CHUNKS + 1).count();
             let schedule_started = Instant::now();
             // One outstanding read can overlap the ready wave. Stop
@@ -3752,12 +3769,17 @@ impl Worker {
             // A finished read may already contain the missing halo of
             // this wave. Install it before building, without blocking on I/O.
             let decoded = pending_batch.as_ref().and_then(|batch| batch.receiver.try_recv().ok());
+            let mut dirty = std::mem::take(&mut self.dirty_meshes);
             let ready = take_renderable_dirty_meshes(
-                &mut self.dirty_meshes,
+                &mut dirty,
                 self.view,
                 if decoded.is_some() { 0 } else { wave_size },
-                |pos| !self.lod_modes.contains_key(&pos),
+                |pos| {
+                    (reads_exhausted || self.mesh_halo_ready(pos, center_x, center_z))
+                        .then(|| !self.lod_modes.contains_key(&pos))
+                },
             );
+            self.dirty_meshes = dirty;
             let meshed = !ready.is_empty();
             if meshed {
                 self.mesh_targets(tx, &ready, MeshTargetScope::ChangedOnly);
@@ -3781,10 +3803,10 @@ impl Worker {
                 Err(TryRecvError::Empty) => pending.wait(commands),
                 Err(TryRecvError::Disconnected) => BatchWait::Disconnected,
             };
-            let (loaded, load_time) = match result {
+            let (loaded, load_time, floors) = match result {
                 BatchWait::Loaded(loaded, load_time) => {
-                    pending_batch.take();
-                    (loaded, load_time)
+                    let mut batch = pending_batch.take().unwrap();
+                    (loaded, load_time, std::mem::take(&mut batch.floors))
                 }
                 BatchWait::Command(command) => return Some(command),
                 BatchWait::Disconnected => {
@@ -3826,7 +3848,15 @@ impl Worker {
                 }
                 match result {
                     Ok(Some(chunk)) => {
-                        if self.visibility_index.enabled() {
+                        if let Some(&floor) = floors.get(&pos) {
+                            // Never replace a complete persistent mask with a partial probe.
+                            self.partial_columns.insert(pos, floor);
+                            if self.needs_deeper_read(pos) {
+                                self.urgent_chunks.insert(pos);
+                                reads_exhausted = false;
+                            }
+                        } else if self.visibility_index.enabled() {
+                            self.partial_columns.remove(&pos);
                             let masks = match preflight_masks.remove(&pos) {
                                 Some(masks) => {
                                     reused_index_masks += 1;
@@ -3835,6 +3865,12 @@ impl Worker {
                                 None => premesh_visibility_masks_from_probe(&chunk.probe),
                             };
                             self.visibility_index.upsert(pos, masks);
+                        }
+                        if self.cache.contains_key(&pos) {
+                            self.light_columns.remove(&pos);
+                            self.light_fields.remove(&pos);
+                            self.deferred_bands.retain(|(column, _)| *column != pos);
+                            forget_boundary_pairs(&mut self.boundary_pairs, pos);
                         }
                         let deferred = chunk.blocks.is_none() && lazy_mesh_column(pos, self.view);
                         self.deferred_bands
@@ -3851,9 +3887,23 @@ impl Worker {
                         }
                     }
                     Ok(None) => {
-                        self.visibility_index.invalidate(pos);
+                        // No records above the cutoff does not prove the
+                        // entire column is empty. Recheck it on descent.
+                        if let Some(&floor) = floors.get(&pos) {
+                            self.partial_columns.insert(pos, floor);
+                            if self.needs_deeper_read(pos) {
+                                self.urgent_chunks.insert(pos);
+                                reads_exhausted = false;
+                                continue;
+                            }
+                        } else {
+                            self.partial_columns.remove(&pos);
+                            self.visibility_index.invalidate(pos);
+                        }
                         self.failed_positions.remove(&pos);
-                        self.missing.insert(pos);
+                        if self.missing.insert(pos) && self.lighting.is_lit() && !floors.contains_key(&pos) {
+                            self.refresh_published_neighbors(pos);
+                        }
                         self.light_fields.remove(&pos);
                         self.lod_modes.remove(&pos);
                         if self.retained_invalidated.remove(&pos) {
@@ -3935,12 +3985,15 @@ impl Worker {
             VisibilityRefresh::IfDue => self.visibility_index.refresh_if_due(),
         };
         if changed {
+            self.read_floors.clear();
+            self.planned_columns = 0;
+            self.missing.retain(|pos| !self.partial_columns.contains_key(pos));
             self.index_hidden_columns.clear();
             self.index_plan_key = None;
             self.idle_reads.clear();
             // External writers may change any column without issuing editor
             // invalidations. Rebuild stale resident data on the next mesh wave.
-            let stale = self.cache.keys().copied().collect::<Vec<_>>();
+            let stale = self.cache.keys().chain(self.partial_columns.keys()).copied().collect::<Vec<_>>();
             if !stale.is_empty() {
                 self.invalidate(&stale);
             }
@@ -4078,11 +4131,32 @@ impl Worker {
             .collect::<Vec<_>>();
         for pos in newly_visible {
             self.deferred_db_reads.remove(&pos);
-            if !self.cache.contains_key(&pos)
+            if (!self.cache.contains_key(&pos) || self.needs_deeper_read(pos))
                 && !self.missing.contains(&pos)
                 && !self.failed_positions.contains(&pos)
             {
                 self.urgent_chunks.insert(pos);
+            }
+        }
+    }
+
+    fn needs_deeper_read(&self, pos: ChunkPos) -> bool {
+        self.partial_columns
+            .get(&pos)
+            .is_some_and(|floor| *floor > self.read_floors.get(&pos).copied().unwrap_or(-4))
+    }
+
+    fn plan_section_reads(&mut self) {
+        self.read_floors = self.visibility_index.read_floors(self.view);
+        self.planned_columns = self.visibility_index.len();
+        for (&pos, &floor) in &self.partial_columns {
+            if floor > self.read_floors.get(&pos).copied().unwrap_or(-4) {
+                self.missing.remove(&pos);
+                if lazy_mesh_column(pos, self.view) || self.index_hidden_columns.contains(&pos) {
+                    self.deferred_db_reads.insert(pos);
+                } else {
+                    self.urgent_chunks.insert(pos);
+                }
             }
         }
     }
@@ -4093,6 +4167,11 @@ impl Worker {
         } else {
             VisibilityRefresh::IfDue
         });
+        // Reuse the nearer rings as occluders on a first visit. Bound
+        // replanning independently of the number of 16-column read waves.
+        if self.visibility_index.len() >= self.planned_columns + 256 {
+            self.plan_section_reads();
+        }
         let mut batch = Vec::with_capacity(LOAD_BATCH_CHUNKS);
         // Read the camera column first. Nearby rings use the remaining
         // capacity after the projected terrain, which can be much farther
@@ -4113,7 +4192,11 @@ impl Worker {
             // Edit/invalidation requests bypass the ordinary rear-view
             // suppression and are never lost behind a completed ring cursor.
             self.deferred_db_reads.remove(&pos);
-            if !self.cache.contains_key(&pos)
+            if self.partial_columns.contains_key(&pos) && lazy_mesh_column(pos, self.view) {
+                self.deferred_db_reads.insert(pos);
+                continue;
+            }
+            if (!self.cache.contains_key(&pos) || self.needs_deeper_read(pos))
                 && !self.missing.contains(&pos)
                 && !self.failed_positions.contains(&pos)
                 && !batch.contains(&pos)
@@ -4217,16 +4300,36 @@ impl Worker {
         options.cancel = Some(cancel.clone());
         let (sender, receiver) = sync_channel(1);
         let requested = positions.clone();
+        let mut floors = FxHashMap::default();
+        let mut sections = BTreeMap::new();
+        for &pos in &positions {
+            let Some(&floor) = self.read_floors.get(&pos) else {
+                continue;
+            };
+            if let Some(indices) = self.visibility_index.sections(pos, floor) {
+                floors.insert(pos, floor);
+                sections.insert(pos, indices);
+            }
+        }
+        if trace_timings() && !sections.is_empty() {
+            let selected = sections.values().map(Vec::len).sum::<usize>();
+            eprintln!(
+                "world3d section_reads partial={} selected={} omitted_keys={}",
+                sections.len(),
+                selected,
+                sections.len() * 24 - selected
+            );
+        }
         let view = self.view;
         let probes = self.portal_probe_snapshot();
         let predecoded = positions.iter().filter_map(|&pos| {
-            self.idle_reads.take(pos).map(|read| (pos, read))
+            self.resident_sections(pos).or_else(|| self.idle_reads.take(pos)).map(|read| (pos, read))
         }).collect::<BTreeMap<_, _>>();
         if trace_timings() && !predecoded.is_empty() {
             let reused_keys = predecoded.values().map(|read| read.requested.len()).sum::<usize>();
             let decoded_subchunks = predecoded.values().map(|read| read.present.len()).sum::<usize>();
             eprintln!(
-                "world3d idle_read_hit gen={} columns={} keys={} decoded_subchunks={}",
+                "world3d retained_read_hit gen={} columns={} keys={} decoded_subchunks={}",
                 view.generation, predecoded.len(), reused_keys, decoded_subchunks,
             );
         }
@@ -4240,6 +4343,7 @@ impl Worker {
                 Some(view),
                 Some(probes),
                 predecoded,
+                &sections,
             );
             let _ = sender.send((loaded, started.elapsed()));
         });
@@ -4247,7 +4351,29 @@ impl Worker {
             receiver,
             cancel,
             positions: requested,
+            floors,
         }
+    }
+
+    // Do not publish a dark temporary wall on every moving read frontier.
+    // Only wait for inputs the current cursor can actually supply. Keep the
+    // camera column immediate and drain remaining work when reads finish.
+    fn mesh_halo_ready(&self, pos: ChunkPos, cx: i32, cz: i32) -> bool {
+        if (pos.x, pos.z) == (cx, cz) || self.retained_invalidated.contains(&pos) {
+            return true;
+        }
+        CHUNK_NEIGHBOR_OFFSETS.iter().all(|&(dx, dz)| {
+            if dx != 0 && dz != 0 && !self.lighting.is_lit() {
+                return true;
+            }
+            let neighbor = ChunkPos { x: pos.x + dx, z: pos.z + dz, ..pos };
+            self.cache.contains_key(&neighbor)
+                || self.missing.contains(&neighbor)
+                || self.failed_positions.contains(&neighbor)
+                || !inside_view(neighbor, pos.dimension, cx, cz, self.view.radius)
+                || lazy_mesh_column(neighbor, self.view)
+                || self.index_hidden_columns.contains(&neighbor)
+        })
     }
 
     // The boundary and light solver read cached columns, including those
@@ -4255,6 +4381,10 @@ impl Worker {
     // input need repair. The dirty set coalesces a whole arriving wave.
     fn install_column(&mut self, pos: ChunkPos, chunk: CachedChunk) {
         self.cache.insert(pos, chunk);
+        self.refresh_published_neighbors(pos);
+    }
+
+    fn refresh_published_neighbors(&mut self, pos: ChunkPos) {
         for (dx, dz) in CHUNK_NEIGHBOR_OFFSETS {
             let adjacent = ChunkPos { x: pos.x + dx, z: pos.z + dz, ..pos };
             if !self.lod_modes.contains_key(&adjacent) || self.deferred_columns.contains(&adjacent) {
@@ -5215,7 +5345,32 @@ impl Worker {
         options
     }
 
+    // The packed index words are shared Bytes. On promotion, only fetch
+    // heights below the previous cutoff, retaining the published mesh until
+    // the replacement has been built.
+    fn resident_sections(&self, pos: ChunkPos) -> Option<ReadSubchunks> {
+        let &floor = self.partial_columns.get(&pos)?;
+        let probe = &self.cache.get(&pos)?.probe;
+        Some(ReadSubchunks {
+            requested: (floor..=19).collect(),
+            present: probe
+                .subchunks
+                .iter()
+                .map(|(&y, entry)| (y, entry.subchunk.clone()))
+                .collect(),
+        })
+    }
+
     fn load_batch(&mut self, positions: &[ChunkPos]) -> LoadedChunkBatch {
+        let sections = positions
+            .iter()
+            .filter_map(|&pos| {
+                let floor = *self.partial_columns.get(&pos)?;
+                self.visibility_index
+                    .sections(pos, floor)
+                    .map(|ys| (pos, ys))
+            })
+            .collect();
         load_batch_from_world(
             &self.world,
             &self.models,
@@ -5223,7 +5378,11 @@ impl Worker {
             self.batch_load_options(positions.len()),
             None,
             None,
-            BTreeMap::new(),
+            positions
+                .iter()
+                .filter_map(|&pos| self.resident_sections(pos).map(|read| (pos, read)))
+                .collect(),
+            &sections,
         )
     }
 
@@ -6073,7 +6232,8 @@ impl Worker {
         if self.lighting.is_lit() || self.view.dimension != pos.dimension { return false; }
         let Some(targets) = edit_cube_targets(pos, min, max) else { return false; };
         if targets.iter().any(|p| {
-            self.dirty_meshes.contains(p) || self.retained_invalidated.contains(p)
+            self.partial_columns.contains_key(p)
+                || self.dirty_meshes.contains(p) || self.retained_invalidated.contains(p)
                 || self.deferred_columns.contains(p) || self.lod_modes.get(p) != Some(&false)
                 || coarse_lod_for_view(*p, self.view)
                 || self.deferred_bands.range((*p, i32::MIN)..=(*p, i32::MAX)).next().is_some()
@@ -6104,6 +6264,7 @@ impl Worker {
     fn invalidate(&mut self, chunks: &[ChunkPos]) {
         for pos in chunks {
             self.idle_reads.take(*pos);
+            self.partial_columns.remove(pos);
             self.visibility_index.invalidate(*pos);
             self.index_hidden_columns.remove(pos);
             self.index_plan_key = None;
@@ -7054,6 +7215,7 @@ fn run_worker(
                 let old_radius = worker.view.radius;
                 let old_dimension = worker.view.dimension;
                 let old_forward = worker.view.forward_xz;
+                let old_section_y = (worker.view.camera[1] / 16.).floor();
                 let first_view = worker.view.generation == 0;
                 let new_center = (
                     (camera[0] / 16.0).floor() as i32,
@@ -7093,6 +7255,7 @@ fn run_worker(
                         let _ = events.send(ChunkServiceEvent::Unloaded { generation, pos });
                     }
                     worker.dirty_meshes.clear();
+                    worker.partial_columns.clear();
                     worker.deferred_columns.clear();
                     worker.deferred_db_reads.clear();
                     worker.deferred_bands.clear();
@@ -7132,6 +7295,11 @@ fn run_worker(
                     worker.dirty_meshes.insert(pos);
                 }
                 worker.promote_deferred_db_reads();
+                if first_view || old_center != new_center || old_radius != worker.view.radius
+                    || old_dimension != dimension || old_section_y != (camera[1] / 16.).floor()
+                {
+                    worker.plan_section_reads();
+                }
                 worker.promote_visible_bands();
                 if old_center != new_center || old_radius != worker.view.radius {
                     worker.failed_positions.clear();
@@ -7192,7 +7360,10 @@ fn run_worker(
                 } else {
                     let local = matches!((chunks.as_slice(), extent), ([pos], Some((min, max)))
                         if worker.try_local_edit(&events, *pos, min, max));
-                    if !local { worker.invalidate(&chunks); }
+                    if !local {
+                        worker.invalidate(&chunks);
+                        worker.plan_section_reads();
+                    }
                     true
                 }
             }

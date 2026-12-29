@@ -7,6 +7,7 @@ mod sources;
 pub(super) struct ChunkLighting {
     pub(super) sources: Arc<[super::super::types::World3dLocalLight]>,
     inputs: [Option<Weak<World3dChunkProbe>>; 9],
+    pending: [bool; 9],
     origin: [i32; 3],
     size: [u32; 3],
     levels: Box<[u8]>,
@@ -15,8 +16,8 @@ pub(super) struct ChunkLighting {
 }
 
 /// Decoded light input for one immutable column. Neighboring center columns
-/// share the same palette/classification work while keeping independent 48x
-/// full-height propagation, so no lighting result changes at Section seams.
+/// share palette work. Air above and below stored sections is implicit.
+#[derive(Clone)]
 pub(super) struct CachedLightColumn {
     probe: Weak<World3dChunkProbe>,
     min_y: i32,
@@ -32,7 +33,8 @@ struct LightJob {
     height: u32,
     probe: Arc<World3dChunkProbe>,
     inputs: [Option<Weak<World3dChunkProbe>>; 9],
-    columns: [Option<Arc<[LightCell]>>; 9],
+    pending: [bool; 9],
+    columns: [Option<CachedLightColumn>; 9],
 }
 
 impl LightJob {
@@ -48,7 +50,7 @@ impl LightJob {
         let mut cells = vec![LightCell::OPAQUE; (48 * height * 48) as usize];
         for (index, column) in self.columns.iter().enumerate() {
             if let Some(column) = column {
-                copy_light_column(column, &mut cells, height as usize, index % 3, index / 3);
+                copy_light_column(column, &mut cells, min_y, height as usize, index % 3, index / 3);
             }
         }
         let has_sky = pos.dimension == Dimension::Overworld;
@@ -58,13 +60,11 @@ impl LightJob {
             Arc::from([])
         };
         let solved = LightVolume::solve(size, &cells, has_sky).map_err(|e| e.to_string())?;
-        let mut levels = Vec::with_capacity((18 * height * 18) as usize);
-        for row in solved.levels().chunks_exact(48).skip(15 * height as usize).take(18 * height as usize) {
-            levels.extend_from_slice(&row[15..33]);
-        }
+        let levels = center_levels(solved.levels(), height, self.pending);
         Ok(Arc::new(ChunkLighting {
             sources,
             inputs: self.inputs,
+            pending: self.pending,
             origin: [origin[0] + 15, min_y, origin[2] + 15],
             size: [18, height, 18],
             levels: levels.into_boxed_slice(),
@@ -76,6 +76,33 @@ impl LightJob {
             has_sky,
         }))
     }
+}
+
+fn center_levels(samples: &[u8], height: u32, pending: [bool; 9]) -> Vec<u8> {
+    let mut levels = Vec::with_capacity((18 * height * 18) as usize);
+    // No sky may leak through an unread cave wall. Extend the nearest
+    // solved value for interpolation only, until the neighbor is known.
+    // Confirmed world edges and real neighbors use their exact samples.
+    let h = height as usize;
+    for z in 15usize..33 {
+        let group = z / 16 * 3;
+        let offset = |x: usize| {
+            let (sx, sz) = if pending[group + x / 16] {
+                (x.clamp(16, 31), z.clamp(16, 31))
+            } else {
+                (x, z)
+            };
+            sz * h * 48 + sx
+        };
+        let (left, middle, right) = (offset(15), offset(16), offset(32));
+        for y in 0..h {
+            let row = y * 48;
+            levels.push(samples[left + row]);
+            levels.extend_from_slice(&samples[middle + row..middle + row + 16]);
+            levels.push(samples[right + row]);
+        }
+    }
+    levels
 }
 
 impl Worker {
@@ -109,16 +136,20 @@ impl Worker {
     }
 
     fn prepare_light_job(&mut self, pos: ChunkPos) -> Result<Option<LightJob>, String> {
-        let probes: [Option<Arc<World3dChunkProbe>>; 9] = std::array::from_fn(|i| {
-            self.light_probe_arc(ChunkPos {
-                x: pos.x + (i % 3) as i32 - 1,
-                z: pos.z + (i / 3) as i32 - 1,
-                dimension: pos.dimension,
-            })
-            .cloned()
+        let neighbor = |i: usize| ChunkPos {
+            x: pos.x + (i % 3) as i32 - 1,
+            z: pos.z + (i / 3) as i32 - 1,
+            dimension: pos.dimension,
+        };
+        let probes: [Option<Arc<World3dChunkProbe>>; 9] =
+            std::array::from_fn(|i| self.light_probe_arc(neighbor(i)).cloned());
+        let pending = std::array::from_fn(|i| {
+            probes[i].is_none() && (!self.missing.contains(&neighbor(i))
+                || self.partial_columns.contains_key(&neighbor(i)))
         });
         let inputs = std::array::from_fn(|i| probes[i].as_ref().map(Arc::downgrade));
         if let Some(old) = self.light_fields.get(&pos)
+            && old.pending == pending
             && inputs.iter().zip(&old.inputs).all(|(a, b)| match (a, b) {
                 (Some(a), Some(b)) => Weak::ptr_eq(a, b),
                 (None, None) => true,
@@ -135,18 +166,13 @@ impl Worker {
         } else {
             ChunkVersion::Old
         };
-        let (min_y, max_y) = pos.y_range(version);
-        let height = u32::try_from(max_y - min_y + 1).map_err(|_| "光照高度无效")?;
+        let bounds = pos.y_range(version);
         let columns = std::array::from_fn(|i| {
-            let neighbor = ChunkPos {
-                x: pos.x + (i % 3) as i32 - 1,
-                z: pos.z + (i / 3) as i32 - 1,
-                dimension: pos.dimension,
-            };
-            Some(self.cached_light_column(neighbor, probes[i].as_ref()?, min_y, height))
+            Some(self.cached_light_column(neighbor(i), probes[i].as_ref()?, bounds))
         });
+        let (min_y, height) = light_range(&columns, bounds);
         Ok(Some(LightJob {
-            pos, min_y, height, probe: probe.clone(), inputs, columns,
+            pos, min_y, height, probe: probe.clone(), inputs, pending, columns,
         }))
     }
 
@@ -154,29 +180,36 @@ impl Worker {
         &mut self,
         pos: ChunkPos,
         probe: &Arc<World3dChunkProbe>,
-        min_y: i32,
-        height: u32,
-    ) -> Arc<[LightCell]> {
+        bounds: (i32, i32),
+    ) -> CachedLightColumn {
         if let Some(cached) = self.light_columns.get(&pos)
-            && cached.min_y == min_y
-            && cached.height == height
             && Weak::ptr_eq(&cached.probe, &Arc::downgrade(probe))
         {
-            return Arc::clone(&cached.cells);
+            return cached.clone();
         }
+        let (min_y, height) = match (
+            probe.subchunks.first_key_value(),
+            probe.subchunks.last_key_value(),
+        ) {
+            (Some((&lo, _)), Some((&hi, _))) => {
+                let min = (i32::from(lo) * 16).max(bounds.0);
+                let max = (i32::from(hi) * 16 + 15).min(bounds.1);
+                (min, (max - min + 1).max(0) as u32)
+            }
+            _ => (bounds.0, 0),
+        };
         let mut cells = vec![LightCell::AIR; 16 * height as usize * 16];
-        write_probe_cells(&self.models, probe, &mut cells, [0, min_y, 0], 16);
-        let cells: Arc<[LightCell]> = cells.into();
-        self.light_columns.insert(
-            pos,
-            CachedLightColumn {
-                probe: Arc::downgrade(probe),
-                min_y,
-                height,
-                cells: Arc::clone(&cells),
-            },
-        );
-        cells
+        if height != 0 {
+            write_probe_cells(&self.models, probe, &mut cells, [0, min_y, 0], 16);
+        }
+        let column = CachedLightColumn {
+            probe: Arc::downgrade(probe),
+            min_y,
+            height,
+            cells: cells.into(),
+        };
+        self.light_columns.insert(pos, column.clone());
+        column
     }
 
     fn light_probe_arc(&self, pos: ChunkPos) -> Option<&Arc<World3dChunkProbe>> {
@@ -189,19 +222,47 @@ impl Worker {
 
 /// Copy a predecoded 16xH light column into a 48xH neighbor halo. Rows are
 /// contiguous so the hot path is memcpy rather than palette/BlockState lookups.
+// Skylight reaches the first occupied row unattenuated. All other light
+// loses at least one level per step, so an extra section covers propagation
+// through adjacent air as well as samples one cell outside the mesh.
+fn light_range(columns: &[Option<CachedLightColumn>; 9], bounds: (i32, i32)) -> (i32, u32) {
+    let (mut lo, mut hi) = (bounds.1, bounds.0);
+    for column in columns.iter().flatten().filter(|c| c.height != 0) {
+        lo = lo.min(column.min_y);
+        hi = hi.max(column.min_y + column.height as i32 - 1);
+    }
+    if lo > hi {
+        return (bounds.0, 1);
+    }
+    let min = (lo - 16).max(bounds.0);
+    let max = (hi + 16).min(bounds.1);
+    (min, (max - min + 1) as u32)
+}
+
 fn copy_light_column(
-    source: &[LightCell],
+    column: &CachedLightColumn,
     destination: &mut [LightCell],
+    min_y: i32,
     height: usize,
     dx: usize,
     dz: usize,
 ) {
-    debug_assert_eq!(source.len(), 16 * height * 16);
+    let rows = column.height as usize;
+    let start = if rows == 0 {
+        0
+    } else {
+        (column.min_y - min_y) as usize
+    };
     for z in 0..16 {
+        let base = (dz * 16 + z) * height * 48 + dx * 16;
         for y in 0..height {
-            let src = (z * height + y) * 16;
-            let dst = ((dz * 16 + z) * height + y) * 48 + dx * 16;
-            destination[dst..dst + 16].copy_from_slice(&source[src..src + 16]);
+            let dst = base + y * 48;
+            if (start..start + rows).contains(&y) {
+                let src = (z * rows + y - start) * 16;
+                destination[dst..dst + 16].copy_from_slice(&column.cells[src..src + 16]);
+            } else {
+                destination[dst..dst + 16].fill(LightCell::AIR);
+            }
         }
     }
 }
@@ -351,6 +412,7 @@ mod tests {
         ChunkLighting {
             sources: Arc::from([]),
             inputs: std::array::from_fn(|_| None),
+            pending: [false; 9],
             origin: [-1, -64, -1],
             size: [18, 384, 18],
             levels: vec![0xf0; 18 * 384 * 18].into_boxed_slice(),
@@ -415,10 +477,13 @@ mod tests {
         let source = (0..16 * height * 16)
             .map(|index| LightCell::new((index % 16) as u8, (index / 16 % 16) as u8).unwrap())
             .collect::<Vec<_>>();
+        let column = CachedLightColumn {
+            probe: Weak::new(), min_y: -32, height: height as u32, cells: source.clone().into(),
+        };
         let mut halo = vec![LightCell::OPAQUE; 48 * height * 48];
         for dz in 0..3 {
             for dx in 0..3 {
-                copy_light_column(&source, &mut halo, height, dx, dz);
+                copy_light_column(&column, &mut halo, -32, height, dx, dz);
                 for z in 0..16 {
                     for y in 0..height {
                         let a = ((dz * 16 + z) * height + y) * 48 + dx * 16;
@@ -426,6 +491,63 @@ mod tests {
                         assert_eq!(&halo[a..a + 16], &source[b..b + 16]);
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn pending_halo_extends_only_unread_edges_and_never_overwrites_diagonals() {
+        let mut samples = vec![0; 48 * 48];
+        for z in 16..32 {
+            samples[z * 48 + 16..z * 48 + 32].fill(0xf0);
+        }
+        samples[15 * 48 + 15] = 0x72;
+        let mut pending = [false; 9];
+        pending[1] = true;
+        pending[5] = true;
+        let provisional = center_levels(&samples, 1, pending);
+        assert_eq!(provisional[0], 0x72);
+        assert_eq!(&provisional[1..17], &[0xf0; 16]);
+        assert_eq!(provisional[18 + 17], 0xf0);
+        assert_eq!(provisional[18], 0);
+        assert_eq!(center_levels(&samples, 1, [false; 9])[1], 0);
+        samples[15 * 48 + 16] = 0xb2;
+        assert_eq!(center_levels(&samples, 1, [false; 9])[1], 0xb2);
+    }
+
+    #[test]
+    fn compact_light_solve_matches_full_height_with_sky_and_border_emitters() {
+        let mut source = vec![LightCell::AIR; 16 * 16 * 16];
+        source[0..256].fill(LightCell::OPAQUE);
+        source[16 * 15 + 15] = LightCell::new(15, 0).unwrap();
+        source[16 * 16 * 8] = LightCell::new(13, 2).unwrap();
+        let columns = std::array::from_fn(|i| {
+            (i != 0).then(|| CachedLightColumn {
+                probe: Weak::new(),
+                min_y: if i == 3 { -16 } else { 0 },
+                height: 16,
+                cells: source.clone().into(),
+            })
+        });
+        let (lo, height) = light_range(&columns, (-64, 319));
+        assert_eq!((lo, height), (-32, 64));
+        let solve = |min, h: usize, sky| {
+            let mut cells = vec![LightCell::OPAQUE; 48 * h * 48];
+            for (i, column) in columns.iter().enumerate() {
+                if let Some(column) = column {
+                    copy_light_column(column, &mut cells, min, h, i % 3, i / 3);
+                }
+            }
+            LightVolume::solve([48, h as u32, 48], &cells, sky).unwrap()
+        };
+        for sky in [false, true] {
+            let full = solve(-64, 384, sky);
+            let compact = solve(lo, height as usize, sky);
+            for z in 0..48 {
+                let a = (z * 384 + (lo + 64) as usize) * 48;
+                let b = z * height as usize * 48;
+                let n = height as usize * 48;
+                assert_eq!(&full.levels()[a..a + n], &compact.levels()[b..b + n]);
             }
         }
     }

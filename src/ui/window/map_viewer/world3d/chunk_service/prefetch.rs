@@ -180,6 +180,7 @@ pub(super) struct PendingChunkBatch {
     pub(super) receiver: Receiver<(LoadedChunkBatch, Duration)>,
     pub(super) cancel: CancelFlag,
     pub(super) positions: Vec<ChunkPos>,
+    pub(super) floors: rustc_hash::FxHashMap<ChunkPos, i8>,
 }
 
 pub(super) enum BatchWait {
@@ -283,6 +284,7 @@ mod tests {
             receiver,
             cancel: cancel.clone(),
             positions: Vec::new(),
+            floors: Default::default(),
         };
         let (started_tx, started_rx) = channel();
         let (done_tx, done_rx) = channel();
@@ -322,6 +324,7 @@ mod tests {
             receiver,
             cancel: CancelFlag::new(),
             positions: Vec::new(),
+            floors: Default::default(),
         };
         assert!(
             matches!(pending.wait(&commands), BatchWait::Loaded(_, elapsed) if elapsed == Duration::from_millis(7))
@@ -337,6 +340,7 @@ mod tests {
             receiver,
             cancel: cancel.clone(),
             positions: Vec::new(),
+            floors: Default::default(),
         };
         command_tx.send(ChunkServiceCommand::ViewUpdated).unwrap();
         assert!(matches!(

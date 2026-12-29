@@ -1059,7 +1059,21 @@ where
         &self,
         positions: impl IntoIterator<Item = ChunkPos>,
         options: ChunkLoadOptions,
+        predecoded: BTreeMap<ChunkPos, crate::surface::ReadSubchunks>,
+    ) -> Result<(Vec<ChunkData>, ChunkLoadStats)> {
+        self.load_render_chunk_sections(positions, options, predecoded, &BTreeMap::new())
+    }
+
+    /// Restricts full 3D reads to selected section indices per column, before
+    /// constructing storage keys. Unlisted columns use the normal full range.
+    /// Omitted sections are unknown, not evidence of an empty section.
+    /// Prior reads must match the source revision and decode mode.
+    pub fn load_render_chunk_sections(
+        &self,
+        positions: impl IntoIterator<Item = ChunkPos>,
+        options: ChunkLoadOptions,
         mut predecoded: BTreeMap<ChunkPos, crate::surface::ReadSubchunks>,
+        sections: &BTreeMap<ChunkPos, Vec<i8>>,
     ) -> Result<(Vec<ChunkData>, ChunkLoadStats)> {
         let started = Instant::now();
         let positions = positions.into_iter().collect::<Vec<_>>();
@@ -1080,10 +1094,16 @@ where
                 .resolve_queue_depth(worker_count, positions.len()),
             options.priority
         );
-        if options.data_request.subchunks.as_slice()
-            != [crate::surface::SubchunkDataRequirement::Full3dIndices]
-        {
+        let full = options.data_request.subchunks.as_slice()
+            == [crate::surface::SubchunkDataRequirement::Full3dIndices];
+        if !full {
             predecoded.clear();
+        } else {
+            for (pos, read) in &mut predecoded {
+                if let Some(indices) = sections.get(pos) {
+                    read.present.retain(|y, _| indices.contains(y));
+                }
+            }
         }
         let storage = self.storage();
         let can_window = positions.len() >= 16
@@ -1100,7 +1120,7 @@ where
             self.load_surface_storage_windows(positions, &options, worker_count, started, &mut reads)
         } else {
             self.load_render_chunks_exact_batch_sorted(
-                positions, options, worker_count, started, predecoded, &mut reads,
+                positions, options, worker_count, started, predecoded, full.then_some(sections), &mut reads,
             )
         }
     }
@@ -1137,6 +1157,7 @@ where
                 worker_count.min(group.len()),
                 started,
                 BTreeMap::new(),
+                None,
                 reads,
             )?;
             if reads.window.as_ref().is_some_and(|window| window.reused_blocks() == 0) {
@@ -1190,6 +1211,7 @@ where
         worker_count: usize,
         started: Instant,
         mut predecoded: BTreeMap<ChunkPos, crate::surface::ReadSubchunks>,
+        sections: Option<&BTreeMap<ChunkPos, Vec<i8>>>,
         reads: &mut ExactRenderReads<'_>,
     ) -> Result<(Vec<ChunkData>, ChunkLoadStats)> {
         check_render_load_cancelled(&options)?;
@@ -1242,7 +1264,11 @@ where
                 );
             }
             if !uses_hint_surface_subchunks(&options) {
+                let selected = sections.and_then(|map| map.get(&pos));
                 for y in planned_render_subchunk_ys(pos, &options, None)? {
+                    if selected.is_some_and(|indices| !indices.contains(&y)) {
+                        continue;
+                    }
                     if raw_chunks[chunk_index].predecoded.requested.contains(&y) {
                         continue;
                     }
