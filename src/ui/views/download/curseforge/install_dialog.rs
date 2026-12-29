@@ -34,11 +34,15 @@ pub(super) fn render(
         .and_then(|entry| entry.logo_url.clone())
         .zip(image_cache)
     {
-        Some((url, cache)) => img(url)
-            .size_full()
-            .object_fit(ObjectFit::Cover)
-            .image_cache(cache)
-            .into_any_element(),
+        Some((url, cache)) => {
+            let colors = *c;
+            crate::ui::components::curseforge_thumbnail::Thumbnail {
+                cache: cache.clone(),
+                url,
+                edge: px(44.),
+                placeholder: move || ui::placeholder(&colors).into_any_element(),
+            }.into_any_element()
+        },
         None => ui::placeholder(c).into_any_element(),
     };
     let summary = ui::summary(

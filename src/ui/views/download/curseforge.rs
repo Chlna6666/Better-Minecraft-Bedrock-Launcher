@@ -940,16 +940,17 @@ fn render_result_card(
     let id = props.mod_id;
     let key = id as usize;
     let placeholder = move || catalog::logo(&c, lucide_gpui::icon!(image)).into_any_element();
-    let logo = props.logo_url.clone().map_or_else(placeholder, |url| {
-        catalog::Thumbnail {
-            cache: cache.clone(),
-            source: AssetLocation::Uri(url.to_string().into()),
-            edge: px(if mode == ResourceViewMode::Grid { 40. } else { 38. }),
-            radius: px(8.),
-            fit: ObjectFit::Cover,
-            placeholder,
-        }.into_any_element()
-    });
+    let edge = px(if mode == ResourceViewMode::Grid { 40. } else { 38. });
+    let logo = div().size(edge).flex_none().rounded(px(8.)).overflow_hidden().child(
+        props.logo_url.clone().map_or_else(placeholder, |url| {
+            crate::ui::components::curseforge_thumbnail::Thumbnail {
+                cache: cache.clone(),
+                url,
+                edge,
+                placeholder,
+            }.into_any_element()
+        }),
+    );
     let byline = props.primary_tag_label.as_ref().map_or_else(
         || props.authors.clone(),
         |kind| format!("{kind} · {}", props.authors).into(),

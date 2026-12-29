@@ -1789,22 +1789,13 @@ fn render_result_card(
                                     ..colors.surface
                                 })
                                 .child(
-                                    img(logo_url)
-                                        .image_cache(result_logo_cache)
-                                        .w_full()
-                                        .h_full()
-                                        .rounded(px(crate::old_ui::theme::tokens::radius::MD))
-                                        .bg(gpui::transparent_black())
-                                        .object_fit(ObjectFit::Cover)
-                                        .with_loading({
-                                            let colors = colors;
-                                            move || render_result_logo_placeholder(colors)
-                                        })
-                                        .with_fallback({
-                                            let colors = colors;
-                                            move || render_result_logo_placeholder(colors)
-                                        })
-                                        .into_any_element(),
+                                    crate::ui::components::curseforge_thumbnail::Thumbnail {
+                                        cache: result_logo_cache.clone(),
+                                        url: logo_url,
+                                        edge: px(42.),
+                                        placeholder: move || render_result_logo_placeholder(colors),
+                                    },
+
                                 )
                                 .into_any_element()
                         } else {

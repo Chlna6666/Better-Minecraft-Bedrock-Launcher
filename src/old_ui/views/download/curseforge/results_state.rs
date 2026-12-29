@@ -213,7 +213,7 @@ fn load(page_index_override: Option<usize>, cx: &mut App) {
                             .collect(),
                         logo_url: mod_entry
                             .logo
-                            .map(|logo| SharedString::from(logo.thumbnail_url.unwrap_or(logo.url))),
+                            .and_then(|logo| logo.display_url().map(SharedString::from)),
                         download_count: mod_entry.download_count,
                         date_modified: SharedString::from(mod_entry.date_modified),
                         class_id: mod_entry.class_id,

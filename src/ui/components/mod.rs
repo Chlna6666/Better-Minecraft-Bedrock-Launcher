@@ -24,6 +24,7 @@ pub(crate) mod instance;
 pub mod numeric_field;
 pub mod markdown;
 pub(crate) mod remote_image;
+pub(crate) mod curseforge_thumbnail;
 pub(crate) mod resource_install;
 pub mod minecraft_text;
 pub mod modal;
