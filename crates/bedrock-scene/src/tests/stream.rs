@@ -51,6 +51,63 @@ fn full_cube_detail_states_emit_faces_in_cpu_and_gpu_streams() {
 }
 
 #[test]
+fn snow_layer_hides_internal_faces_across_stream_boundaries() {
+    let make = |xs: &[u8]| {
+        let mut indices = vec![0u16; 4096];
+        for &x in xs {
+            indices[bedrock_world::block::block_storage_index(x, 1, 1)] = 1;
+        }
+        test_render_chunk_with_subchunks(BTreeMap::from([(
+            0,
+            bedrock_world::SubChunk {
+                y: 0,
+                format: bedrock_world::SubChunkFormat::Paletted {
+                    version: 9,
+                    storages: vec![bedrock_world::BlockPalette::with_unpacked_indices(
+                        vec![
+                            test_block_state("minecraft:air"),
+                            test_block_state("minecraft:snow_layer"),
+                        ],
+                        indices,
+                        None,
+                    )],
+                },
+            },
+        )]))
+    };
+    let data = make(&[14, 15]);
+    let mut east = make(&[0]);
+    east.pos.x += 1;
+    let mut builder = SceneBuilder::new_stream(SlimeChunkBounds {
+        dimension: data.pos.dimension,
+        min_chunk_x: data.pos.x,
+        max_chunk_x: east.pos.x,
+        min_chunk_z: data.pos.z,
+        max_chunk_z: data.pos.z,
+    });
+    builder.insert_stream_chunk(
+        data.pos,
+        collect::collect(&data, None, None, |_| true).unwrap(),
+    );
+    for expected in [10, 9] {
+        if expected == 9 {
+            let mut neighbor = collect::collect(&east, None, None, |_| true).unwrap();
+            builder.insert_stream_boundary(east.pos, Arc::new(neighbor.boundary_snapshot()));
+        }
+        let cpu = builder.build_stream_faces(&[data.pos], StreamFaceOptions::default());
+        assert_eq!(
+            cpu.iter().map(|chunk| chunk.faces.len()).sum::<usize>(),
+            expected
+        );
+        let gpu = builder.gpu_cube_bands(data.pos, None).unwrap();
+        assert_eq!(
+            gpu.iter().map(|band| band.faces.len()).sum::<usize>(),
+            expected
+        );
+    }
+}
+
+#[test]
 fn streaming_face_generation_skips_only_retained_unaffected_bands() {
     let dimension = bedrock_world::Dimension::Overworld;
     let target = ChunkPos {

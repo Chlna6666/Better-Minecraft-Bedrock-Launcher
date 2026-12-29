@@ -148,7 +148,6 @@ impl ChunkBoundary {
     /// Returns the approximate size of the retained CPU data.
     pub fn estimated_cpu_bytes(&self) -> usize {
         let keys = self.coarse_opaque.len()
-            + self.snow_heights.len()
             + self.coarse_glass.len()
             + self.coarse_water.len()
             + self.coarse_lava.len()
@@ -157,6 +156,7 @@ impl ChunkBoundary {
             + self.foliage.len();
         std::mem::size_of::<Self>()
             .saturating_add(self.classes.len().saturating_mul(2048))
+            .saturating_add(self.snow_heights.capacity() * std::mem::size_of::<(BlockKey, u8)>() * 2)
             .saturating_add(
                 self.partial_fluid_heights
                     .len()
@@ -511,6 +511,7 @@ impl ChunkBlocks {
                     .capacity()
                     .saturating_mul(std::mem::size_of::<BlockKey>() * 2),
             )
+            .saturating_add(self.snow_heights.capacity() * std::mem::size_of::<(BlockKey, u8)>() * 2)
             .saturating_add(
                 self.ao_exclusions
                     .capacity()
