@@ -364,6 +364,18 @@ pub(crate) fn system_player_identity() -> Option<(u64, String)> {
     Some((local.xbox_id?, local.profile.gamertag.clone()))
 }
 
+pub(crate) fn local_account_identity_pending() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        let local = local_account_snapshot();
+        LOCAL_PROBE_STARTED.load(Ordering::Acquire) && local.verifying && local.xbox_id.is_none()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
 fn local_account_snapshot() -> LocalAccountState {
     LOCAL_ACCOUNT
         .lock()

@@ -29,13 +29,57 @@ fn system_matches(xuid: u64) -> bool {
     local.signed_in && !local.verifying && !local.cached_identity && local.xbox_id == Some(xuid)
 }
 
-pub(crate) fn provider(xuid: u64, snapshot: &AuthSnapshot) -> Option<Provider> {
-    if xuid == 0
-        || !matches!(
-            snapshot.phase,
-            AuthPhase::SignedOut | AuthPhase::SignedIn | AuthPhase::Error
-        )
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ProviderStatus {
+    Ready(Provider),
+    Pending,
+    Unavailable,
+}
+
+fn auth_phase_settled(phase: AuthPhase) -> bool {
+    matches!(phase, AuthPhase::SignedOut | AuthPhase::SignedIn | AuthPhase::Error)
+}
+
+/// Whether the account snapshot may still change into a launchable state
+/// without waiting for an in-flight verification to complete.
+pub(crate) fn auth_is_pending(snapshot: &AuthSnapshot) -> bool {
+    (!auth_phase_settled(snapshot.phase) && snapshot.accounts.is_empty())
+        || local_account_identity_pending()
+}
+
+/// Resolve a known launch provider for the dialog. This deliberately does not
+/// probe keyrings or verify live identities; the launch flow performs those
+/// checks when the user starts the game.
+pub(crate) fn provider_status(xuid: u64, snapshot: &AuthSnapshot) -> ProviderStatus {
+    if xuid == 0 {
+        return ProviderStatus::Unavailable;
+    }
+    let id = xuid.to_string();
+    let saved = snapshot.accounts.iter().any(|profile| profile.xuid == id);
+    #[cfg(windows)]
+    if system_candidate(xuid)
+        && (!saved || snapshot.active_account_id.as_deref() == Some(SYSTEM_LOCAL_ACCOUNT_ID))
     {
+        return ProviderStatus::Ready(Provider::System);
+    }
+    if saved {
+        return ProviderStatus::Ready(Provider::Saved);
+    }
+    if auth_is_pending(snapshot) {
+        ProviderStatus::Pending
+    } else {
+        ProviderStatus::Unavailable
+    }
+}
+
+#[cfg(windows)]
+fn system_candidate(xuid: u64) -> bool {
+    local_account_snapshot().xbox_id == Some(xuid)
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn provider(xuid: u64, snapshot: &AuthSnapshot) -> Option<Provider> {
+    if xuid == 0 || !auth_phase_settled(snapshot.phase) {
         return None;
     }
     let id = xuid.to_string();
@@ -64,6 +108,7 @@ pub(crate) async fn still_present(xuid: u64, provider: Provider) -> bool {
     }
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) async fn available(xuid: u64, provider: Provider) -> bool {
     #[cfg(target_os = "linux")]
     if !crate::tasks::runtime::blocking::run_io(
@@ -213,6 +258,7 @@ pub(crate) async fn prepare(account: Account) -> Result<Option<PreparedLaunchAut
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::bedrock_auth::{AuthPhase, AuthSnapshot, XboxProfile};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 
     #[derive(Default)]
@@ -290,5 +336,31 @@ mod tests {
         f.revoke.store(true, SeqCst);
         assert!(resolve(&f, account(Selection::Once)).await.is_err());
         assert_eq!(f.selected.load(SeqCst), 9);
+    }
+
+    #[test]
+    fn provider_status_uses_known_accounts_without_waiting_for_verification() {
+        let mut snapshot = AuthSnapshot::signed_out();
+        snapshot.accounts.push(XboxProfile {
+            xuid: "42".into(),
+            gamertag: "Owner".into(),
+            display_name: "Owner".into(),
+            gamerscore: None,
+            avatar_url: None,
+        });
+        snapshot.phase = AuthPhase::Restoring;
+        assert_eq!(
+            provider_status(42, &snapshot),
+            ProviderStatus::Ready(Provider::Saved)
+        );
+        let mut loading = AuthSnapshot::signed_out();
+        loading.phase = AuthPhase::Restoring;
+        assert_eq!(provider_status(42, &loading), ProviderStatus::Pending);
+        snapshot.phase = AuthPhase::SignedIn;
+        assert_eq!(
+            provider_status(42, &snapshot),
+            ProviderStatus::Ready(Provider::Saved)
+        );
+        assert_eq!(provider_status(0, &snapshot), ProviderStatus::Unavailable);
     }
 }

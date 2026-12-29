@@ -1,9 +1,10 @@
 //! Account choices are resolved from current identities, not the directory label.
 use super::*;
 use crate::core::bedrock_auth::{
-    self, AuthPhase,
-    world_launch::{Account, Provider, Selection},
+    self, AuthPhase, AuthSnapshot,
+    world_launch::{Account, Provider, ProviderStatus, Selection},
 };
+use crate::core::minecraft::player_directory::{self, Identity};
 use crate::ui::{
     components::{button, dialog, gdk_player},
     state::bedrock_auth::BedrockAuthState,
@@ -17,10 +18,21 @@ pub(super) struct Prompt {
     path: SharedString,
     folder: SharedString,
     name: SharedString,
-    owner: Option<u64>,
-    candidate: Option<Provider>,
-    usable: Option<bool>,
     handle: modal::DismissHandle,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TargetState {
+    Pending,
+    Unavailable,
+    Ready { xuid: u64, provider: Provider },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PromptStatus {
+    Checking,
+    Available,
+    Unavailable,
 }
 
 pub(super) fn active(cx: &App) -> Option<u64> {
@@ -42,18 +54,125 @@ pub(super) fn active(cx: &App) -> Option<u64> {
     Some(xuid)
 }
 
-fn owner(folder: &str, cx: &App) -> Option<u64> {
-    let user = cx
-        .global::<ManagePageState>()
-        .gdk_users
-        .iter()
-        .find(|u| u.folder_name.as_ref() == folder)?;
-    let evidence = user.directory_evidence;
-    gdk_player::index(cx)
-        .map_or_else(|| evidence.identity(), |idx| idx.resolve(evidence))
-        .xuid()
+fn auth_snapshot(cx: &App) -> Option<&AuthSnapshot> {
+    cx.try_global::<BedrockAuthState>()
+        .map(|state| &state.snapshot)
 }
 
+fn known_xuids(cx: &App) -> Vec<u64> {
+    let mut ids = Vec::new();
+    if let Some(state) = cx.try_global::<BedrockAuthState>() {
+        for profile in state
+            .snapshot
+            .profile
+            .iter()
+            .chain(state.snapshot.accounts.iter())
+        {
+            if let Ok(xuid) = profile.xuid.parse::<u64>()
+                && xuid != 0
+                && !ids.contains(&xuid)
+            {
+                ids.push(xuid);
+            }
+        }
+    }
+    if let Some((xuid, _)) = bedrock_auth::system_player_identity()
+        && xuid != 0
+        && !ids.contains(&xuid)
+    {
+        ids.push(xuid);
+    }
+    ids
+}
+
+fn resolve_owner(evidence: player_directory::Evidence, cx: &App) -> Option<u64> {
+    match evidence.identity() {
+        Identity::Shared | Identity::Conflict => return None,
+        Identity::Xbox(xuid) => return Some(xuid),
+        Identity::Unknown => {}
+    }
+    let mut matched = None;
+    for xuid in known_xuids(cx) {
+        if evidence.matches(xuid) {
+            if matched.is_some_and(|previous| previous != xuid) {
+                return None;
+            }
+            matched = Some(xuid);
+        }
+    }
+    matched
+}
+
+fn directory_evidence(folder: &str, cx: &App) -> Option<player_directory::Evidence> {
+    cx.try_global::<ManagePageState>()?
+        .gdk_users
+        .iter()
+        .find(|user| user.folder_name.as_ref() == folder)
+        .map(|user| user.directory_evidence)
+}
+
+fn owner(folder: &str, cx: &App) -> Option<u64> {
+    let evidence = directory_evidence(folder, cx)?;
+    resolve_owner(evidence, cx)
+}
+
+fn account_name(xuid: u64, cx: &App) -> Option<SharedString> {
+    if let Some(state) = cx.try_global::<BedrockAuthState>() {
+        let profile = state
+            .snapshot
+            .profile
+            .iter()
+            .chain(state.snapshot.accounts.iter())
+            .find(|profile| profile.xuid.parse::<u64>().ok() == Some(xuid));
+        if let Some(profile) = profile {
+            let name = profile.gamertag.trim();
+            if !name.is_empty() {
+                return Some(SharedString::from(name.to_owned()));
+            }
+        }
+    }
+    if let Some((id, name)) = bedrock_auth::system_player_identity()
+        && id == xuid
+        && !name.trim().is_empty()
+    {
+        return Some(SharedString::from(name));
+    }
+    gdk_player::index(cx).and_then(|index| index.name(xuid)).cloned()
+}
+
+fn target(folder: &str, cx: &App) -> TargetState {
+    let Some(snapshot) = auth_snapshot(cx) else {
+        return TargetState::Unavailable;
+    };
+    let Some(evidence) = directory_evidence(folder, cx) else {
+        return TargetState::Unavailable;
+    };
+    if matches!(evidence.identity(), Identity::Shared | Identity::Conflict) {
+        return TargetState::Unavailable;
+    }
+    let Some(xuid) = resolve_owner(evidence, cx) else {
+        return if bedrock_auth::world_launch::auth_is_pending(snapshot) {
+            TargetState::Pending
+        } else {
+            TargetState::Unavailable
+        };
+    };
+    match bedrock_auth::world_launch::provider_status(xuid, snapshot) {
+        ProviderStatus::Ready(provider) => TargetState::Ready { xuid, provider },
+        ProviderStatus::Pending => TargetState::Pending,
+        ProviderStatus::Unavailable => TargetState::Unavailable,
+    }
+}
+
+fn status(p: &Prompt, cx: &App) -> PromptStatus {
+    match target(p.folder.as_ref(), cx) {
+        TargetState::Pending => PromptStatus::Checking,
+        TargetState::Unavailable => PromptStatus::Unavailable,
+        TargetState::Ready { .. } => PromptStatus::Available,
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn candidate(id: u64, cx: &App) -> Option<Provider> {
     let auth = cx.try_global::<BedrockAuthState>()?;
     if auth
@@ -93,9 +212,7 @@ pub(super) fn request(
         toast::error(cx, t!("AccountTransfer.changed"));
         return;
     }
-    let id = owner(&folder, cx);
-    let provider = id.and_then(|id| candidate(id, cx));
-    if let (Some(xuid), Some(provider)) = (id, provider)
+    if let TargetState::Ready { xuid, provider } = target(folder.as_ref(), cx)
         && active(cx) == Some(xuid)
     {
         return launch(
@@ -111,41 +228,16 @@ pub(super) fn request(
     }
     static REQUESTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let serial = REQUESTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let key = asset.key.clone();
     this.world_account = Some(Prompt {
         serial,
         instance: version.path.clone(),
-        key: key.clone(),
+        key: asset.key.clone(),
         path: asset.file_path.clone(),
         folder,
         name: asset.display_name.clone(),
-        owner: id,
-        candidate: provider,
-        usable: provider.is_none().then_some(false),
         handle: modal::DismissHandle::new(),
     });
     cx.notify();
-    if let (Some(xuid), Some(provider)) = (id, provider) {
-        let task = gpui_tokio::Tokio::spawn_result(cx, async move {
-            Ok(bedrock_auth::world_launch::available(xuid, provider).await)
-        });
-        cx.spawn(async move |view, cx| {
-            let usable = task.await.unwrap_or(false);
-            let _ = view.update(cx, |this, cx| {
-                if let Some(p) = &mut this.world_account
-                    && p.serial == serial
-                    && p.key == key
-                    && p.owner == Some(xuid)
-                    && p.candidate == Some(provider)
-                {
-                    p.usable = Some(usable);
-                    cx.notify();
-                }
-            });
-            Ok::<(), anyhow::Error>(())
-        })
-        .detach();
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -167,7 +259,8 @@ fn choose(view: &mut ManagePageView, choice: Choice, cx: &mut Context<ManagePage
     let Some(p) = view.world_account.clone() else {
         return;
     };
-    let Some((_, asset)) = context(&p, cx) else {
+    let Some((version, asset)) = context(&p, cx).map(|(version, asset)| (version.clone(), asset.clone()))
+    else {
         view.world_account = None;
         cx.notify();
         toast::error(cx, t!("AccountTransfer.changed"));
@@ -175,60 +268,26 @@ fn choose(view: &mut ManagePageView, choice: Choice, cx: &mut Context<ManagePage
     };
     match choice {
         Choice::Launch(selection) => {
-            let who = owner(&p.folder, cx);
-            if let (Some(xuid), Some(provider)) = (who, p.candidate)
-                && who == p.owner
-                && p.usable == Some(true)
-                && candidate(xuid, cx) == Some(provider)
-            {
-                view.world_account.as_mut().unwrap().usable = None;
+            let TargetState::Ready { xuid, provider } = target(&p.folder, cx) else {
                 cx.notify();
-                let task = gpui_tokio::Tokio::spawn_result(cx, async move {
-                    Ok(bedrock_auth::world_launch::still_present(xuid, provider).await)
-                });
-                cx.spawn(async move |view, cx| {
-                    let usable = task.await.unwrap_or(false);
-                    let _ = view.update(cx, |view, cx| {
-                        if view
-                            .world_account
-                            .as_ref()
-                            .is_none_or(|open| open.serial != p.serial)
-                        {
-                            return;
-                        }
-                        let valid = usable
-                            && owner(&p.folder, cx) == Some(xuid)
-                            && candidate(xuid, cx) == Some(provider);
-                        if let Some((version, asset)) = context(&p, cx)
-                            && valid
-                        {
-                            let (version, asset) = (version.clone(), asset.clone());
-                            view.world_account = None;
-                            launch(
-                                &version,
-                                &asset,
-                                Account {
-                                    xuid,
-                                    provider,
-                                    selection,
-                                },
-                                cx,
-                            );
-                        } else if let Some(open) = &mut view.world_account {
-                            open.usable = Some(false);
-                        }
-                        cx.notify();
-                    });
-                    Ok::<(), anyhow::Error>(())
-                })
-                .detach();
-            } else {
-                cx.notify();
-            }
+                return;
+            };
+            view.world_account = None;
+            launch(
+                &version,
+                &asset,
+                Account {
+                    xuid,
+                    provider,
+                    selection,
+                },
+                cx,
+            );
+            cx.notify();
         }
         Choice::Transfer => {
             if let Some(xuid) = active(cx)
-                && transfer::can_transfer_to(cx.global::<ManagePageState>(), asset, xuid, cx)
+                && transfer::can_transfer_to(cx.global::<ManagePageState>(), &asset, xuid, cx)
             {
                 view.world_account = None;
                 view.request_transfer_to(Some(p.key), Some(xuid), cx);
@@ -246,12 +305,9 @@ pub(super) fn render(
     viewport: Size<Pixels>,
     cx: &App,
 ) -> AnyElement {
-    let can_launch = p.usable == Some(true)
-        && context(p, cx).is_some()
-        && p.owner.is_some_and(|xuid| {
-            owner(&p.folder, cx) == Some(xuid)
-                && candidate(xuid, cx).is_some_and(|provider| Some(provider) == p.candidate)
-        });
+    let status = status(p, cx);
+    let checking = matches!(status, PromptStatus::Checking);
+    let can_launch = matches!(status, PromptStatus::Available) && context(p, cx).is_some();
     let can_transfer = context(p, cx)
         .zip(active(cx))
         .is_some_and(|((_, asset), xuid)| {
@@ -277,10 +333,8 @@ pub(super) fn render(
                 .when(!enabled, |b| b.opacity(0.45).tab_index(-1))
                 .into_any_element()
         };
-    let owner_name = p
-        .owner
-        .and_then(|id| gdk_player::index(cx).and_then(|i| i.name(id)))
-        .cloned()
+    let owner_name = owner(p.folder.as_ref(), cx)
+        .and_then(|id| account_name(id, cx))
         .unwrap_or_else(|| t!("ManagePage.unknown_player"));
     let close = p.handle.clone();
     let mut body = v_stack()
@@ -301,7 +355,7 @@ pub(super) fn render(
                         name = p.name.as_ref(),
                         owner = owner_name.as_ref()
                     )
-                } else if p.usable.is_none() {
+                } else if checking {
                     t!("MapAccount.checking", name = p.name.as_ref())
                 } else {
                     t!("MapAccount.unavailable", name = p.name.as_ref())
@@ -331,7 +385,7 @@ pub(super) fn render(
         !can_launch,
         can_transfer,
     ));
-    if !can_transfer {
+    if !can_transfer && !checking {
         body = body.child(
             div()
                 .text_size(px(12.))
@@ -368,11 +422,11 @@ mod tests {
         player_directory::{AccountIndex, Evidence, RecordedXuid, folder_id},
     };
 
-    struct Probe {
+    struct WindowProbe {
         view: Entity<ManagePageView>,
         _notify: Subscription,
     }
-    impl Render for Probe {
+    impl Render for WindowProbe {
         fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             div().size_full().relative().children(render_manage_overlay(
                 &ThemeColors::new(0., None),
@@ -480,14 +534,11 @@ mod tests {
                     path: a.file_path.clone(),
                     folder: a.gdk_user.clone().unwrap(),
                     name: a.display_name.clone(),
-                    owner: Some(42),
-                    candidate: Some(Provider::Saved),
-                    usable: Some(true),
                     handle: modal::DismissHandle::new(),
                 });
             });
             let n = cx.observe(&view, |_, _, cx| cx.notify());
-            Probe { view, _notify: n }
+            WindowProbe { view, _notify: n }
         });
         for w in [1069., 420.] {
             visual.simulate_resize(size(px(w), px(600.)));
@@ -531,13 +582,14 @@ mod tests {
                 let state = cx.global::<ManagePageState>();
                 let (version, asset) = (state.versions[0].clone(), state.assets[0].clone());
                 launch_map_version(this, &version, &asset, cx);
-                assert_eq!(
-                    this.world_account.as_ref().and_then(|p| p.usable),
-                    Some(false)
-                );
+                let prompt = this
+                    .world_account
+                    .as_ref()
+                    .expect("world account prompt opens");
+                assert!(matches!(status(prompt, cx), PromptStatus::Unavailable));
             });
             let n = cx.observe(&view, |_, _, cx| cx.notify());
-            Probe { view, _notify: n }
+            WindowProbe { view, _notify: n }
         });
         assert!(visual.debug_bounds("map-launch-once").is_none());
         assert!(visual.debug_bounds("map-launch-switch").is_none());
@@ -570,6 +622,90 @@ mod tests {
                     .as_deref(),
                 Some("9")
             );
+        });
+    }
+
+    #[gpui::test]
+    fn first_click_during_auth_restore_offers_owner_actions_without_waiting(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(seed);
+        cx.update(|cx| {
+            cx.update_global(|s: &mut BedrockAuthState, _| {
+                s.snapshot.phase = AuthPhase::Restoring;
+                s.snapshot.profile = None;
+                s.snapshot.active_account_id = None;
+            })
+        });
+        let (_probe, visual) = cx.add_window_view(|_, cx| {
+            let view = cx.new(ManagePageView::new);
+            view.update(cx, |this, cx| {
+                let state = cx.global::<ManagePageState>();
+                let (version, asset) = (state.versions[0].clone(), state.assets[0].clone());
+                launch_map_version(this, &version, &asset, cx);
+                let prompt = this.world_account.as_ref().expect("prompt opens");
+                assert!(matches!(status(prompt, cx), PromptStatus::Available));
+            });
+            let n = cx.observe(&view, |_, _, cx| cx.notify());
+            WindowProbe { view, _notify: n }
+        });
+        assert!(visual.debug_bounds("map-launch-once").is_some());
+        assert!(visual.debug_bounds("map-launch-switch").is_some());
+        assert!(visual.debug_bounds("map-launch-transfer").is_some());
+    }
+
+    #[gpui::test]
+    fn first_click_before_account_catalog_loads_checks_instead_of_unavailable(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(seed);
+        cx.update(|cx| {
+            cx.update_global(|s: &mut BedrockAuthState, _| {
+                s.snapshot.phase = AuthPhase::Restoring;
+                s.snapshot.profile = None;
+                s.snapshot.accounts.clear();
+                s.snapshot.active_account_id = None;
+            })
+        });
+        let (_probe, visual) = cx.add_window_view(|_, cx| {
+            let view = cx.new(ManagePageView::new);
+            view.update(cx, |this, cx| {
+                let state = cx.global::<ManagePageState>();
+                let (version, asset) = (state.versions[0].clone(), state.assets[0].clone());
+                launch_map_version(this, &version, &asset, cx);
+                let prompt = this.world_account.as_ref().expect("prompt opens");
+                assert!(matches!(status(prompt, cx), PromptStatus::Checking));
+            });
+            let n = cx.observe(&view, |_, _, cx| cx.notify());
+            WindowProbe { view, _notify: n }
+        });
+        assert!(visual.debug_bounds("map-launch-once").is_none());
+        assert!(visual.debug_bounds("map-launch-switch").is_none());
+        assert!(visual.debug_bounds("map-launch-transfer").is_some());
+    }
+
+    #[gpui::test]
+    fn owner_resolves_from_account_snapshot_before_player_index_is_built(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(seed);
+        cx.update(|cx| {
+            cx.update_global(|state: &mut BedrockAuthState, _| {
+                state.player_directories = AccountIndex::default();
+            });
+            let folder = folder_id(42).to_string();
+            cx.update_global(|state: &mut ManagePageState, _| {
+                state.gdk_users = vec![state::ManageGdkUser {
+                    folder_name: folder.clone().into(),
+                    directory_evidence: Evidence::new(&folder, RecordedXuid::Missing),
+                    has_worlds: true,
+                    has_screenshots: false,
+                    has_servers: false,
+                    last_modified: None,
+                }]
+                .into();
+            });
+            assert_eq!(super::owner(&folder, cx), Some(42));
         });
     }
 }

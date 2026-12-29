@@ -95,7 +95,9 @@ impl ManagePageView {
                 }
             }),
             cx.observe_global::<crate::ui::state::bedrock_auth::BedrockAuthState>(|this, cx| {
-                if this.world_account.is_some() { cx.notify(); }
+                if this.world_account.is_some() {
+                    cx.notify();
+                }
             }),
             cx.observe_global::<ThemeState>(|this, cx| {
                 if this.active {
