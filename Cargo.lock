@@ -1249,6 +1249,7 @@ dependencies = [
  "indexmap",
  "keyring",
  "kryptering 0.7.1",
+ "kurbo",
  "libloading",
  "libmimalloc-sys",
  "lucide_gpui",

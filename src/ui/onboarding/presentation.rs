@@ -750,6 +750,7 @@ fn welcome(
         .child(super::greeting::mark(logo, opening))
         .child(super::greeting::ink(
             c,
+            locale,
             text(locale, "hello"),
             if compact { 48. } else { 60. },
             opening,

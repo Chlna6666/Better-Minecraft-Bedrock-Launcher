@@ -1,13 +1,18 @@
 //! A single short entrance, separate from the interactive part of onboarding.
-//! All motion is retained by GPUI. No timers, per-character layout or input gate.
+//! Text and logo motion are retained; only the ink element samples its short drawing track.
+mod lettering;
+
 use std::time::{Duration, Instant};
 
 use gpui::*;
 
-use crate::ui::{animation, theme::ThemeColors};
+use crate::{
+    i18n::Locale,
+    ui::{animation, theme::ThemeColors},
+};
 
-const INK_DELAY_MS: u64 = 190;
-const INK_TIME_MS: u64 = 740;
+const INK_DELAY_MS: u64 = 70;
+const INK_TIME_MS: u64 = 1_650;
 const DURATION: Duration = Duration::from_millis(INK_DELAY_MS + INK_TIME_MS);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,9 +35,9 @@ impl Phase {
 }
 
 /// GPUI starts retained tracks at the beginning of a platform frame, *before*
-/// the launcher has finished preparing that frame. Present the neutral word
+/// the launcher has finished preparing that frame. Present an empty, fixed-size ink box
 /// first so cold-start work cannot consume the first half of the ink sweep.
-/// Exactly one extra UI frame arms it; subsequent sampling stays on the renderer.
+/// Exactly one extra UI frame arms the entrance.
 pub(super) fn phase(
     window: &mut Window,
     mounted: Option<Instant>,
@@ -76,60 +81,80 @@ pub(super) fn mark(logo: Div, opening: Phase) -> AnyElement {
     .into_any_element()
 }
 
-pub(super) fn ink(c: ThemeColors, label: SharedString, size: f32, opening: Phase) -> AnyElement {
-    // Only the original run sizes the layout. Its overlay shares the same font,
-    // baseline and exact bounds, regardless of the language or pixel density.
-    let word = div()
-        .relative()
-        .whitespace_nowrap()
-        .text_size(px(size))
-        .line_height(relative(1.12))
-        .font_weight(FontWeight::SEMIBOLD);
-    if opening == Phase::Settled {
-        return word
-            .text_color(c.accent_text)
+#[derive(IntoElement)]
+struct Pen {
+    lettering: &'static lettering::Lettering,
+    height: f32,
+    color: Hsla,
+    progress: f32,
+}
+
+impl RenderOnce for Pen {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        canvas(
+            |_, _, _| (),
+            move |bounds, (), window, cx| {
+                self.lettering
+                    .paint(bounds, self.progress, self.color, window, cx)
+            },
+        )
+        .w(px(self.height * self.lettering.aspect_ratio()))
+        .h(px(self.height))
+        .flex_none()
+    }
+}
+
+pub(super) fn ink(
+    c: ThemeColors,
+    locale: Locale,
+    label: SharedString,
+    size: f32,
+    opening: Phase,
+) -> AnyElement {
+    let Some(lettering) = lettering::for_locale(locale) else {
+        // Japanese and Korean keep their localized labels, with no inactive underlay.
+        return div()
+            .text_size(px(size))
+            .line_height(relative(1.12))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(c.text_primary)
             .child(label)
             .into_any_element();
+    };
+    let mut pen = Pen {
+        lettering,
+        height: size * 1.27,
+        color: c.text_primary,
+        progress: 0.,
+    };
+    if crate::core::ui_prefs::reduced_motion() {
+        pen.progress = 1.;
+        return pen.into_any_element();
     }
     if opening == Phase::Neutral {
-        return word
-            .text_color(c.text_secondary)
-            .child(label)
-            .into_any_element();
+        return pen.into_any_element();
     }
-    let fill = div()
-        .absolute()
-        .inset_0()
-        // Reveal the welcome canvas together with the accent run. Otherwise
-        // two layers of glyph antialiasing darken the filled outline until the
-        // neutral run disappears, causing a weight jump on the final frame.
-        .bg(c.bg)
-        .text_color(c.accent_text)
-        .child(label.clone())
-        .with_visual_animation(
-            "guide-welcome-ink",
-            animation::motion(
-                Duration::from_millis(INK_TIME_MS),
-                Easing::CubicBezier {
-                    x1: 0.30,
-                    y1: 0.10,
-                    x2: 0.58,
-                    y2: 0.98,
-                },
-            )
-            .delay(Duration::from_millis(INK_DELAY_MS))
-            .fill_mode(FillMode::Both)
-            .with_property(AnimationProperty::horizontal_reveal(
-                HorizontalRevealEdge::Left,
-                0.,
-                1.,
-            )),
+    // A language change mounts a fresh track for that word. Theme changes only change
+    // the color. The constant box keeps everything below it still, even at progress zero.
+    pen.with_animation(
+        ("welcome-handwriting", locale as usize),
+        animation::motion(
+            Duration::from_millis(INK_TIME_MS),
+            Easing::CubicBezier {
+                x1: 0.24,
+                y1: 0.12,
+                x2: 0.58,
+                y2: 0.94,
+            },
         )
-        .expect("ink clips a single retained text run");
-    word.text_color(c.text_secondary)
-        .child(label)
-        .child(fill)
-        .into_any_element()
+        .delay(Duration::from_millis(INK_DELAY_MS))
+        .fill_mode(FillMode::Both),
+        |mut pen, progress| {
+            pen.progress = progress;
+            pen
+        },
+    )
+    .into_any_element()
 }
 
 pub(super) fn line(

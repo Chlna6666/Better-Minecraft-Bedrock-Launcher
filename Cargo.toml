@@ -92,6 +92,7 @@ sonde-sdk = { git = "https://github.com/Chlna6666/Sonde" }
 futures = "0.3.31"
 futures-util = "0.3.31"
 xmltree = "0.12.0"
+kurbo = "0.13.1"
 quick-xml = "0.39.2"
 thiserror = "2.0.17"
 uuid = { version = "1.19.0", features = ["v4"] }
