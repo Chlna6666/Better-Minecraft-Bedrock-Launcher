@@ -2,6 +2,15 @@ use crate::core::minecraft::diagnostics::{CrashExportOptions, GameSessionReport}
 use gpui::Global;
 use std::collections::HashSet;
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ReportPage {
+    #[default]
+    Overview,
+    Technical,
+    History,
+    Export,
+}
+
 #[derive(Default)]
 pub struct GameDiagnosticsState {
     pub pending: Option<GameSessionReport>,
@@ -13,6 +22,7 @@ pub struct GameDiagnosticsState {
     pub options: CrashExportOptions,
     pub awaiting_sensitive_confirmation: bool,
     pub show_technical: bool,
+    pub page: ReportPage,
     pub exporting: bool,
     pub export_status: Option<String>,
     pub export_location: Option<String>,
@@ -48,6 +58,7 @@ impl GameDiagnosticsState {
         self.options = CrashExportOptions::default();
         self.awaiting_sensitive_confirmation = false;
         self.show_technical = false;
+        self.page = ReportPage::Overview;
         self.export_status = None;
         self.export_location = None;
     }
@@ -116,20 +127,42 @@ mod tests {
         let mut state = GameDiagnosticsState::default();
         state.receive_report(report("first"));
         state.show_technical = true;
+        state.page = ReportPage::Technical;
         state.receive_report(report("second"));
         state.receive_report(report("second"));
         assert_eq!(state.pending.as_ref().unwrap().id, "first");
         assert!(state.show_technical);
+        assert_eq!(state.page, ReportPage::Technical);
         assert_eq!(state.queued.len(), 1);
         assert!(state.dismiss_pending_if_matches("first"));
         assert_eq!(state.pending.as_ref().unwrap().id, "second");
         assert!(!state.show_technical);
+        assert_eq!(state.page, ReportPage::Overview);
         assert!(state.queued.is_empty());
         assert!(!state.dismiss_pending_if_matches("first"));
         state.receive_report(report("first"));
         assert_eq!(state.pending.as_ref().unwrap().id, "second");
         assert!(state.dismiss_pending_if_matches("second"));
         assert!(state.pending.is_none());
+    }
+
+    #[test]
+    fn report_refresh_preserves_the_current_export_review_but_another_report_resets_it() {
+        let mut state = GameDiagnosticsState::default();
+        state.select_report(report("a"));
+        state.page = ReportPage::Export;
+        state.options.include_dumps = true;
+        state.awaiting_sensitive_confirmation = true;
+        state.receive_report(report("a"));
+        assert_eq!(state.page, ReportPage::Export);
+        assert!(state.awaiting_sensitive_confirmation);
+        assert!(state.options.include_dumps);
+
+        state.select_report(report("b"));
+        assert_eq!(state.page, ReportPage::Overview);
+        assert!(!state.awaiting_sensitive_confirmation);
+        assert!(!state.options.include_dumps);
+        assert!(state.options.redact_text);
     }
 
     #[test]

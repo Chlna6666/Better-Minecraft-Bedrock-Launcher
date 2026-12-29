@@ -4,17 +4,13 @@ use crate::core::minecraft::diagnostics::{
     GameSessionReport,
 };
 use crate::ui::components::modal;
-use crate::ui::components::scroll::ScrollableElement as _;
-use crate::ui::state::game_diagnostics::GameDiagnosticsState;
+use crate::ui::state::game_diagnostics::{GameDiagnosticsState, ReportPage};
 use crate::ui::theme::ThemeColors;
-use gpui::prelude::FluentBuilder as _;
+
 use gpui::*;
 use std::path::PathBuf;
 
-/// Crash details must remain legible even above an image or animated theme.
-fn opaque(color: Hsla) -> Hsla {
-    Hsla { a: 1.0, ..color }
-}
+mod panel;
 
 #[derive(Clone, Copy)]
 enum ExportField {
@@ -167,230 +163,6 @@ fn evidence_label(value: EvidenceSource) -> SharedString {
         EvidenceSource::CrashDump => t!("GameCrash.ui.source.dump"),
         EvidenceSource::ExitStatus => t!("GameCrash.ui.source.exit"),
     }
-}
-
-/// One actionable diagnosis, never a claim that a particular mod is at fault.
-fn finding_card(finding: CrashFinding, colors: &ThemeColors) -> impl IntoElement {
-    div()
-        .min_w(px(0.))
-        .rounded(px(10.))
-        .border_1()
-        .border_color(colors.border)
-        .bg(colors.surface)
-        .p(px(12.))
-        .flex()
-        .flex_col()
-        .gap(px(7.))
-        .child(
-            div()
-                .min_w(px(0.))
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .min_w(px(0.))
-                        .text_size(px(14.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(colors.text_primary)
-                        .whitespace_normal()
-                        .child(reason_title(finding.reason)),
-                )
-                .child(
-                    div()
-                        .text_size(px(10.))
-                        .text_color(colors.text_secondary)
-                        .rounded(px(6.))
-                        .border_1()
-                        .border_color(colors.border)
-                        .px(px(6.))
-                        .py(px(3.))
-                        .child(confidence_label(finding.confidence)),
-                ),
-        )
-        .child(
-            div()
-                .min_w(px(0.))
-                .text_size(px(12.))
-                .line_height(px(18.))
-                .whitespace_normal()
-                .text_color(colors.text_secondary)
-                .child(reason_detail(finding.reason)),
-        )
-        .child(
-            div()
-                .min_w(px(0.))
-                .text_size(px(11.))
-                .whitespace_normal()
-                .text_color(colors.text_secondary)
-                .child(format!(
-                    "{} · {}",
-                    t!("GameCrash.ui.evidence"),
-                    evidence_label(finding.source),
-                )),
-        )
-        .child(
-            div()
-                .min_w(px(0.))
-                .rounded(px(7.))
-                .bg(opaque(colors.paper))
-                .p(px(10.))
-                .flex()
-                .flex_col()
-                .gap(px(4.))
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(colors.text_primary)
-                        .child(t!("GameCrash.ui.next")),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .line_height(px(18.))
-                        .whitespace_normal()
-                        .text_color(colors.text_primary)
-                        .child(reason_action(finding.reason)),
-                ),
-        )
-}
-
-fn option_row(
-    id: &'static str,
-    title: SharedString,
-    description: SharedString,
-    field: ExportField,
-    selected: bool,
-    width: Pixels,
-    enabled: bool,
-    colors: &ThemeColors,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .w(width)
-        .min_w(px(0.))
-        .flex()
-        .items_start()
-        .gap(px(9.))
-        .p(px(10.))
-        .rounded(px(9.))
-        .border_1()
-        .border_color(if selected {
-            colors.accent
-        } else {
-            colors.border
-        })
-        .bg(if selected {
-            colors.surface_hover
-        } else {
-            colors.paper
-        })
-        .cursor_pointer()
-        .hover(|this| this.bg(colors.surface_hover))
-        .child(
-            div()
-                .flex_none()
-                .w(px(19.))
-                .h(px(19.))
-                .rounded(px(5.))
-                .border_1()
-                .border_color(if selected {
-                    colors.accent
-                } else {
-                    colors.border
-                })
-                .bg(if selected {
-                    colors.accent
-                } else {
-                    colors.surface
-                })
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(12.))
-                .text_color(colors.btn_primary_text)
-                .child(if selected { "✓" } else { "" }),
-        )
-        .child(
-            div()
-                .min_w(px(0.))
-                .flex_1()
-                .flex()
-                .flex_col()
-                .gap(px(3.))
-                .child(
-                    div()
-                        .text_size(px(13.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(colors.text_primary)
-                        .whitespace_normal()
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .line_height(px(16.))
-                        .text_color(colors.text_secondary)
-                        .whitespace_normal()
-                        .child(description),
-                ),
-        )
-        .on_click(move |_, _, cx| {
-            cx.update_global(|state: &mut GameDiagnosticsState, _| {
-                if !enabled || state.exporting {
-                    return;
-                }
-                field.toggle(&mut state.options);
-                state.awaiting_sensitive_confirmation = false;
-                state.export_status = None;
-                state.export_location = None;
-            });
-        })
-}
-
-fn action(
-    id: &'static str,
-    label: SharedString,
-    primary: bool,
-    enabled: bool,
-    colors: &ThemeColors,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .rounded(px(8.))
-        .border_1()
-        .border_color(if primary {
-            colors.accent
-        } else {
-            colors.border
-        })
-        .bg(if primary {
-            colors.accent
-        } else {
-            colors.surface
-        })
-        .px(px(13.))
-        .py(px(9.))
-        .min_w(px(0.))
-        .cursor_pointer()
-        .hover(|this| {
-            this.bg(if primary {
-                colors.accent_hover
-            } else {
-                colors.surface_hover
-            })
-        })
-        .text_size(px(12.))
-        .text_color(if !enabled {
-            colors.text_muted
-        } else if primary {
-            colors.btn_primary_text
-        } else {
-            colors.text_primary
-        })
-        .child(label)
 }
 
 /// File picker and compression both run off the GPUI main thread.
@@ -648,7 +420,7 @@ fn forensic_lines(report: &GameSessionReport) -> Vec<String> {
     lines
 }
 
-fn details(report: &GameSessionReport) -> String {
+fn session_facts(report: &GameSessionReport) -> Vec<(SharedString, String)> {
     let compatibility = report.compatibility_prefix.is_some();
     let pid_label = if compatibility {
         t!("GameCrash.ui.runnerPid")
@@ -661,29 +433,66 @@ fn details(report: &GameSessionReport) -> String {
         t!("GameCrash.ui.nativeExit")
     };
     let unknown = t!("GameCrash.ui.statusNone").to_string();
-    let mut result = format!(
-        "{}: {}\n{}: {}\n{}: {}\n{}: {}\n{}: {}\n{}: {}\n{}: {}\n{}",
-        t!("GameCrash.ui.session"),
-        report.id,
-        t!("GameCrash.ui.version"),
-        report.version,
-        t!("GameCrash.ui.platform"),
-        report.platform,
-        pid_label,
-        report.pid,
-        t!("GameCrash.ui.start"),
-        report.started_at.format("%Y-%m-%d %H:%M:%S UTC"),
-        t!("GameCrash.ui.end"),
-        report.ended_at.map_or_else(
-            || unknown.clone(),
-            |date| date.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
+    vec![
+        (t!("GameCrash.ui.session"), report.id.clone()),
+        (t!("GameCrash.ui.version"), report.version.clone()),
+        (t!("GameCrash.ui.platform"), report.platform.clone()),
+        (pid_label, report.pid.to_string()),
+        (
+            t!("GameCrash.ui.start"),
+            report
+                .started_at
+                .format("%Y-%m-%d %H:%M:%S UTC")
+                .to_string(),
         ),
-        exit_label,
-        report
-            .exit_code
-            .map_or_else(|| unknown.clone(), |code| format!("0x{code:08X}"),),
-        t!("GameCrash.ui.analysis"),
-    );
+        (
+            t!("GameCrash.ui.end"),
+            report.ended_at.map_or_else(
+                || unknown.clone(),
+                |date| date.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
+            ),
+        ),
+        (
+            exit_label,
+            report
+                .exit_code
+                .map_or_else(|| unknown.clone(), |code| format!("0x{code:08X}")),
+        ),
+    ]
+}
+
+fn session_notes(report: &GameSessionReport) -> Vec<String> {
+    let mut notes = Vec::new();
+    if report.compatibility_prefix.is_some() {
+        notes.push(t!("GameCrash.ui.runnerNote").to_string());
+    }
+    if report.early_exit {
+        notes.push(t!("GameCrash.ui.earlyExit").to_string());
+    }
+    if let Some(signal) = report.exit_signal {
+        notes.push(format!("{}: {signal}", t!("GameCrash.ui.signal")));
+    }
+    if let Some(fault) = report.compatibility_fault {
+        notes.push(format!("{}: {fault:?}", t!("GameCrash.ui.fault")));
+    }
+    if let Some(wer) = &report.wer_fault {
+        notes.push(format!(
+            "{}: {} ({})",
+            t!("GameCrash.ui.wer"),
+            wer.module,
+            wer.exception_code
+        ));
+    }
+    notes
+}
+
+fn details(report: &GameSessionReport) -> String {
+    let mut result = session_facts(report)
+        .into_iter()
+        .map(|(key, val)| format!("{key}: {val}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    result.push_str(&format!("\n{}", t!("GameCrash.ui.analysis")));
     for finding in &report.findings {
         result.push_str(&format!(
             "\n{}",
@@ -693,25 +502,9 @@ fn details(report: &GameSessionReport) -> String {
             )
         ));
     }
-    if compatibility {
-        result.push_str(&format!("\n{}", t!("GameCrash.ui.runnerNote")));
-    }
-    if report.early_exit {
-        result.push_str(&format!("\n{}", t!("GameCrash.ui.earlyExit")));
-    }
-    if let Some(signal) = report.exit_signal {
-        result.push_str(&format!("\n{}: {signal}", t!("GameCrash.ui.signal")));
-    }
-    if let Some(fault) = report.compatibility_fault {
-        result.push_str(&format!("\n{}: {fault:?}", t!("GameCrash.ui.fault")));
-    }
-    if let Some(wer) = &report.wer_fault {
-        result.push_str(&format!(
-            "\n{}: {} ({})",
-            t!("GameCrash.ui.wer"),
-            wer.module,
-            wer.exception_code
-        ));
+    for note in session_notes(report) {
+        result.push('\n');
+        result.push_str(&note);
     }
     let evidence = forensic_lines(report);
     if !evidence.is_empty() {
@@ -743,32 +536,92 @@ fn shareable_diagnosis(report: &GameSessionReport, findings: &[CrashFinding]) ->
     crate::utils::log_privacy::redact_log_text(&output).into_owned()
 }
 
-#[derive(Clone, Copy)]
-struct DialogGeometry {
-    card_width: Pixels,
-    card_height: Pixels,
-    inset: f32,
-    available_width: Pixels,
-    option_width: Pixels,
+fn displayed_finding(finding: &CrashFinding) -> panel::Finding {
+    panel::Finding {
+        title: reason_title(finding.reason),
+        explanation: reason_detail(finding.reason),
+        evidence: format!(
+            "{} · {}",
+            confidence_label(finding.confidence),
+            evidence_label(finding.source)
+        )
+        .into(),
+        action: reason_action(finding.reason),
+    }
 }
 
-fn dialog_geometry(window_width: Pixels, window_height: Pixels) -> DialogGeometry {
-    let card_width = (window_width - px(32.)).max(px(0.)).min(px(650.));
-    let card_height = (window_height - px(32.)).max(px(0.));
-    let compact = window_width < px(560.) || window_height < px(460.);
-    let inset = if compact { 12. } else { 24. };
-    let available_width = (card_width - px(inset * 2. + 8.)).max(px(0.));
-    let option_width = if compact {
-        available_width
+fn findings(report: &GameSessionReport) -> std::borrow::Cow<'_, [CrashFinding]> {
+    if report.findings.is_empty() {
+        diagnostics::analysis::analyze(report, &[], &report.forensics).into()
     } else {
-        (available_width - px(10.)).max(px(0.)) * 0.5
+        std::borrow::Cow::Borrowed(&report.findings)
+    }
+}
+
+/// Dispatch only against the incident that rendered the control. A delayed input must
+/// never export or acknowledge another incident after a background refresh.
+fn dispatch(id: &str, intent: panel::Intent, cx: &mut App) {
+    use panel::Intent;
+    let state = cx.global::<GameDiagnosticsState>();
+    let Some(report) = state.pending.as_ref().filter(|r| r.id == id) else {
+        return;
     };
-    DialogGeometry {
-        card_width,
-        card_height,
-        inset,
-        available_width,
-        option_width,
+    match intent {
+        Intent::Close => {
+            let id = id.to_owned();
+            if cx.update_global(|state: &mut GameDiagnosticsState, _| {
+                state.dismiss_pending_if_matches(&id)
+            }) {
+                let _ = crate::tasks::runtime::spawn_io(async move {
+                    let _ = crate::tasks::runtime::blocking::run_io(move || {
+                        diagnostics::acknowledge(&id)
+                    })
+                    .await;
+                });
+            }
+        }
+        Intent::Page(page) => cx.update_global(|state: &mut GameDiagnosticsState, _| {
+            state.page = page;
+        }),
+        Intent::Select(id) => cx.update_global(|state: &mut GameDiagnosticsState, _| {
+            if let Some(previous) = state.history.iter().find(|r| r.id == id).cloned() {
+                if state.pending.as_ref().is_some_and(|r| r.id == id) {
+                    state.page = ReportPage::Overview;
+                } else {
+                    state.select_report(previous);
+                }
+            }
+        }),
+        Intent::EditOptions => cx.update_global(|state: &mut GameDiagnosticsState, _| {
+            if state.awaiting_sensitive_confirmation {
+                state.awaiting_sensitive_confirmation = false;
+            } else {
+                state.page = ReportPage::Overview;
+            }
+        }),
+        Intent::Toggle(field) => cx.update_global(|state: &mut GameDiagnosticsState, _| {
+            if !state.exporting && !state.awaiting_sensitive_confirmation {
+                field.toggle(&mut state.options);
+                state.export_status = None;
+                state.export_location = None;
+            }
+        }),
+        Intent::Copy => {
+            let text = shareable_diagnosis(report, &findings(report));
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+        Intent::CopyPath => {
+            if let Some(path) = state.export_location.clone() {
+                cx.write_to_clipboard(ClipboardItem::new_string(path));
+            }
+        }
+        Intent::Export => request_export(cx, id.to_owned()),
+        Intent::Confirm => {
+            if state.awaiting_sensitive_confirmation && state.options.confirmation_required() {
+                let options = state.options;
+                start_export(cx, id.to_owned(), options);
+            }
+        }
     }
 }
 
@@ -778,471 +631,118 @@ pub fn render(
     window_height: Pixels,
     state: &GameDiagnosticsState,
 ) -> Option<AnyElement> {
-    let report = state.pending.clone()?;
-    // Constrain all layout dimensions to the current viewport, including tiny
-    // floating windows and mid-animation resizes.
-    let DialogGeometry {
-        card_width,
-        card_height,
-        inset,
-        available_width,
-        option_width,
-    } = dialog_geometry(window_width, window_height);
+    let report = state.pending.as_ref()?;
     let selection = state.options;
-    let exporting = state.exporting;
-    let export_status = state.export_status.clone();
-    let export_location = state.export_location.clone();
-    let history = state.history.clone();
-    let confirmation = state.awaiting_sensitive_confirmation;
+    let page = if state.awaiting_sensitive_confirmation {
+        panel::Page::Confirm(if !selection.redact_text && selection.include_dumps {
+            t!("GameCrash.ui.riskBoth")
+        } else if !selection.redact_text {
+            t!("GameCrash.ui.riskRaw")
+        } else {
+            t!("GameCrash.ui.riskDump")
+        })
+    } else {
+        match state.page {
+            ReportPage::Overview => panel::Page::Overview {
+                first: findings(report).first().map(displayed_finding),
+                count: state.history.len(),
+            },
+            ReportPage::Technical => panel::Page::Technical {
+                other_findings: findings(report)
+                    .iter()
+                    .skip(1)
+                    .map(displayed_finding)
+                    .collect(),
+                facts: session_facts(report),
+                evidence: forensic_lines(report)
+                    .into_iter()
+                    .chain(session_notes(report))
+                    .collect(),
+            },
+            ReportPage::History => panel::Page::History(
+                state
+                    .history
+                    .iter()
+                    .map(|r| panel::Entry {
+                        id: r.id.clone(),
+                        version: format!("{} · {}", r.version, r.platform),
+                        date: r.started_at.format("%Y-%m-%d %H:%M UTC").to_string(),
+                        selected: r.id == report.id,
+                    })
+                    .collect(),
+            ),
+            ReportPage::Export => {
+                let options = [
+                    (
+                        ExportField::Launcher,
+                        t!("GameCrash.ui.launcherTitle"),
+                        t!("GameCrash.ui.launcherDesc"),
+                    ),
+                    (
+                        ExportField::Game,
+                        t!("GameCrash.ui.gameTitle"),
+                        t!("GameCrash.ui.gameDesc"),
+                    ),
+                    (
+                        ExportField::Extensions,
+                        t!("GameCrash.ui.modsTitle"),
+                        t!("GameCrash.ui.modsDesc"),
+                    ),
+                    #[cfg(target_os = "windows")]
+                    (
+                        ExportField::Windows,
+                        t!("GameCrash.ui.werTitle"),
+                        t!("GameCrash.ui.werDesc"),
+                    ),
+                    (
+                        ExportField::Dumps,
+                        t!("GameCrash.ui.dumpTitle"),
+                        t!("GameCrash.ui.dumpDesc"),
+                    ),
+                    (
+                        ExportField::Redact,
+                        t!("GameCrash.ui.redactTitle"),
+                        t!("GameCrash.ui.redactDesc"),
+                    ),
+                ]
+                .into_iter()
+                .map(|(field, name, hint)| (field, name, hint, field.checked(selection)))
+                .collect();
+                panel::Page::Export {
+                    options,
+                    raw: !selection.redact_text,
+                    busy: state.exporting,
+                    can_export: selection.includes_any(),
+                    status: state.export_status.clone(),
+                    location: state.export_location.clone(),
+                }
+            }
+        }
+    };
 
-    let id_for_export = report.id.clone();
-    let id_for_confirm = report.id.clone();
-    let id_for_acknowledge = report.id.clone();
     let title = match report.kind {
         ExitKind::RunnerFailure => t!("GameCrash.ui.title.runner"),
         ExitKind::Unknown => t!("GameCrash.ui.title.unknown"),
         ExitKind::ConfirmedCrash => t!("GameCrash.ui.title.confirmed"),
         _ => t!("GameCrash.ui.title.unexpected"),
     };
-    let show_technical = state.show_technical;
-    let findings = if report.findings.is_empty() {
-        diagnostics::analysis::analyze(&report, &[], &report.forensics)
-    } else {
-        report.findings.clone()
-    };
-    let copy_text = shareable_diagnosis(&report, &findings);
-    let forensic_display = forensic_lines(&report);
-
-    let export_warning = if !selection.redact_text && selection.include_dumps {
-        t!("GameCrash.ui.riskBoth")
-    } else if !selection.redact_text {
-        t!("GameCrash.ui.riskRaw")
-    } else {
-        t!("GameCrash.ui.riskDump")
-    };
-
-    let body = crate::ui::components::dialog::container(colors, card_width)
-        .w(card_width)
-        .max_h(card_height)
-        .min_w(px(0.))
-        .min_h(px(0.))
-        .bg(opaque(colors.paper))
-        .overflow_hidden()
-        .occlude()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(
-            crate::ui::components::dialog::header(
-                colors,
-                title,
-                Some(format!("{} · {} · PID {}", report.version, report.platform, report.pid)),
-            )
-            .px(px(inset))
-            .flex_none(),
-        )
-        // The *whole* body including confirmation and actions is scrollable,
-        // so even a very short window cannot clip the export confirmation.
-        .child(
-            div()
-                .id("game-diagnostics-scroll")
-                .flex_shrink()
-                .min_h(px(0.))
-                .overflow_y_scrollbar()
-                .child(
-                    div()
-                        .w_full()
-                        .min_w(px(0.))
-                        .p(px(inset))
-                        .flex()
-                        .flex_col()
-                        .gap(px(14.))
-                        .child(
-                            div()
-                                .min_w(px(0.))
-                                .rounded(px(10.))
-                                .bg(colors.surface)
-                                .p(px(12.))
-                                .flex()
-                                .flex_col()
-                                .gap(px(5.))
-                                .child(
-                                    div().min_w(px(0.))
-                                        .text_size(px(13.))
-                                        .line_height(px(19.))
-                                        .whitespace_normal()
-                                        .text_color(colors.text_primary)
-                                        .child(t!("GameCrash.ui.analysisNote")),
-                                )
-                                .child(
-                                    div().text_size(px(11.))
-                                        .text_color(colors.text_secondary)
-                                        .whitespace_normal()
-                                        .child(t!("GameCrash.ui.intro")),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .min_w(px(0.)).flex().flex_col().gap(px(9.))
-                                .child(
-                                    div().text_size(px(15.))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(colors.text_primary)
-                                        .child(t!("GameCrash.ui.analysis"))
-                                )
-                                .children(findings.into_iter().map(|finding| {
-                                    finding_card(finding, colors)
-                                }))
-                        )
-                        .when(!forensic_display.is_empty(), |panel| panel.child(
-                            div()
-                                .min_w(px(0.))
-                                .rounded(px(10.))
-                                .border_1()
-                                .border_color(colors.border)
-                                .bg(colors.surface)
-                                .p(px(12.))
-                                .flex()
-                                .flex_col()
-                                .gap(px(7.))
-                                .child(
-                                    div()
-                                        .text_size(px(13.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(colors.text_primary)
-                                        .child(t!("GameCrash.forensics.title"))
-                                )
-                                .children(forensic_display.into_iter().map(|line| {
-                                    div()
-                                        .min_w(px(0.))
-                                        .text_size(px(12.))
-                                        .line_height(px(18.))
-                                        .whitespace_normal()
-                                        .text_color(colors.text_secondary)
-                                        .child(line)
-                                }))
-                        ))
-                        .child(
-                            action(
-                                "game-diagnostics-technical-toggle",
-                                if show_technical {
-                                    t!("GameCrash.ui.technicalHide")
-                                } else {
-                                    t!("GameCrash.ui.technicalShow")
-                                },
-                                false, true, colors,
-                            ).on_click(|_, _, cx| {
-                                cx.update_global(|state: &mut GameDiagnosticsState, _| {
-                                    state.show_technical = !state.show_technical;
-                                });
-                            })
-                        )
-                        .when(!history.is_empty(), |panel| panel.child(
-                            div()
-                                .min_w(px(0.))
-                                .flex()
-                                .flex_col()
-                                .gap(px(7.))
-                                .child(
-                                    div().text_size(px(12.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(colors.text_primary)
-                                        .child(t!("GameCrash.ui.history")),
-                                )
-                                .child(
-                                    div().flex().flex_wrap().gap(px(6.))
-                                        .children(history.into_iter().take(12).enumerate().map(
-                                            |(index, previous)| {
-                                                let text = format!(
-                                                    "{} · {}",
-                                                    previous.version,
-                                                    previous.started_at.format("%m-%d %H:%M"),
-                                                );
-                                                div()
-                                                    .id(("game-diagnostics-history", index))
-                                                    .rounded(px(6.))
-                                                    .border_1()
-                                                    .border_color(colors.border)
-                                                    .bg(colors.surface)
-                                                    .px(px(9.))
-                                                    .py(px(7.))
-                                                    .cursor_pointer()
-                                                    .hover(|this| this.bg(colors.surface_hover))
-                                                    .text_size(px(11.))
-                                                    .text_color(colors.text_secondary)
-                                                    .child(text)
-                                                    .on_click(move |_, _, cx| {
-                                                        cx.update_global(
-                                                            |state: &mut GameDiagnosticsState, _| {
-                                                                state.select_report(previous.clone());
-                                                            },
-                                                        );
-                                                    })
-                                            },
-                                        )),
-                                ),
-                        ))
-                        .when(show_technical, |panel| panel.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(7.))
-                                .child(
-                                    div().text_size(px(12.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(colors.text_primary)
-                                        .child(t!("GameCrash.ui.technical")),
-                                )
-                                .child(
-                                    div().min_w(px(0.))
-                                        .rounded(px(8.))
-                                        .border_1()
-                                        .border_color(colors.border)
-                                        .bg(opaque(colors.paper))
-                                        .p(px(12.))
-                                        .overflow_hidden()
-                                        .text_size(px(11.))
-                                        .line_height(px(18.))
-                                        .whitespace_normal()
-                                        .font_family("Consolas")
-                                        .text_color(colors.text_primary)
-                                        .child(details(&report)),
-                                ),
-                        ))
-                        .when(show_technical, |panel| panel.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(8.))
-                                .child(
-                                    div().text_size(px(13.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(colors.text_primary)
-                                        .child(t!("GameCrash.ui.exportTitle")),
-                                )
-                                .child(
-                                    div().min_w(px(0.))
-                                        .text_size(px(11.))
-                                        .text_color(colors.text_secondary)
-                                        .whitespace_normal()
-                                        .child(t!("GameCrash.ui.exportDesc")),
-                                )
-                                .child(
-                                    div().min_w(px(0.))
-                                        .flex().flex_wrap().gap(px(10.))
-                                        .child(option_row(
-                                            "game-export-launcher", t!("GameCrash.ui.launcherTitle"),
-                                            t!("GameCrash.ui.launcherDesc"),
-                                            ExportField::Launcher, selection.include_launcher,
-                                            option_width, !exporting, colors,
-                                        ))
-                                        .child(option_row(
-                                            "game-export-game", t!("GameCrash.ui.gameTitle"),
-                                            t!("GameCrash.ui.gameDesc"),
-                                            ExportField::Game, selection.include_game,
-                                            option_width, !exporting, colors,
-                                        ))
-                                        .child(option_row(
-                                            "game-export-extensions", t!("GameCrash.ui.modsTitle"),
-                                            t!("GameCrash.ui.modsDesc"),
-                                            ExportField::Extensions, selection.include_extensions,
-                                            option_width, !exporting, colors,
-                                        ))
-                                        .when(cfg!(target_os = "windows"), |panel| panel.child(option_row(
-                                            "game-export-windows", t!("GameCrash.ui.werTitle"),
-                                            t!("GameCrash.ui.werDesc"),
-                                            ExportField::Windows, selection.include_windows,
-                                            option_width, !exporting, colors,
-                                        )))
-                                        .child(option_row(
-                                            "game-export-dumps", t!("GameCrash.ui.dumpTitle"),
-                                            t!("GameCrash.ui.dumpDesc"),
-                                            ExportField::Dumps, selection.include_dumps,
-                                            option_width, !exporting, colors,
-                                        )),
-                                ),
-                        ))
-                        .when(show_technical, |panel| panel.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(7.))
-                                .child(
-                                    div().text_size(px(13.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(colors.text_primary)
-                                        .child(t!("GameCrash.ui.privacy")),
-                                )
-                                .child(option_row(
-                                    "game-export-redact",
-                                    t!("GameCrash.ui.redactTitle"),
-                                    t!("GameCrash.ui.redactDesc"),
-                                    ExportField::Redact,
-                                    selection.redact_text,
-                                    available_width,
-                                    !exporting,
-                                    colors,
-                                ))
-                                .when(!selection.redact_text, |panel| panel.child(
-                                    div().text_size(px(11.))
-                                        .text_color(colors.danger)
-                                        .whitespace_normal()
-                                        .child(t!("GameCrash.ui.redactWarning")),
-                                )),
-                        ))
-                        .when(confirmation, |panel| panel.child(
-                            div()
-                                .rounded(px(10.))
-                                .border_1()
-                                .border_color(colors.danger)
-                                .p(px(12.))
-                                .flex()
-                                .flex_col()
-                                .gap(px(9.))
-                                .child(
-                                    div().text_size(px(13.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(colors.danger)
-                                        .child(t!("GameCrash.ui.riskTitle")),
-                                )
-                                .child(
-                                    div().text_size(px(12.))
-                                        .line_height(px(18.))
-                                        .whitespace_normal()
-                                        .text_color(colors.text_primary)
-                                        .child(export_warning),
-                                )
-                                .child(
-                                    div().flex().flex_wrap().gap(px(8.))
-                                        .child(
-                                            action("game-export-confirm", t!("GameCrash.ui.confirmExport"), true, !exporting, colors)
-                                                .on_click(move |_, _, cx| {
-                                                    let options = cx.global::<GameDiagnosticsState>().options;
-                                                    if options.confirmation_required() {
-                                                        start_export(cx, id_for_confirm.clone(), options);
-                                                    }
-                                                }),
-                                        )
-                                        .child(
-                                            action("game-export-back", t!("GameCrash.ui.back"), false, true, colors)
-                                                .on_click(|_, _, cx| {
-                                                    cx.update_global(
-                                                        |state: &mut GameDiagnosticsState, _| {
-                                                            state.awaiting_sensitive_confirmation = false;
-                                                        },
-                                                    );
-                                                }),
-                                        ),
-                                ),
-                        ))
-                        .when_some(export_status, |panel, status| panel.child(
-                            div()
-                                .min_w(px(0.))
-                                .rounded(px(8.))
-                                .bg(colors.surface)
-                                .p(px(10.))
-                                .text_size(px(12.))
-                                .whitespace_normal()
-                                .text_color(colors.text_primary)
-                                .child(status),
-                        ))
-                        .when_some(export_location, |panel, path| panel.child(
-                            div()
-                                .min_w(px(0.))
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap(px(8.))
-                                .child(
-                                    div().min_w(px(0.)).flex_1()
-                                        .text_size(px(11.))
-                                        .truncate()
-                                        .text_color(colors.text_secondary)
-                                        .child(path.clone()),
-                                )
-                                .child(
-                                    action("game-export-copy-path", t!("GameCrash.ui.copyPath"), false, true, colors)
-                                        .on_click(move |_, _, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
-                                        }),
-                                ),
-                        ))
-                        .child(
-                            div()
-                                .min_w(px(0.))
-                                .flex()
-                                .flex_wrap()
-                                .justify_end()
-                                .items_center()
-                                .gap(px(8.))
-                                .child(
-                                    action("game-diagnostics-copy", t!("GameCrash.ui.copy"), false, true, colors)
-                                        .on_click(move |_, _, cx| {
-                                            cx.write_to_clipboard(
-                                                ClipboardItem::new_string(copy_text.clone()),
-                                            );
-                                        }),
-                                )
-                                .child(
-                                    action("game-diagnostics-export", t!("GameCrash.ui.exportButton"),
-                                        true, !exporting && selection.includes_any(), colors,
-                                    ).on_click(move |_, _, cx| {
-                                        request_export(cx, id_for_export.clone());
-                                    }),
-                                )
-                                .child(
-                                    action("game-diagnostics-dismiss", t!("GameCrash.ui.close"), false, true, colors)
-                                        .on_click(move |_, _, cx| {
-                                            let id = id_for_acknowledge.clone();
-                                            let dismissed = cx.update_global(
-                                                |state: &mut GameDiagnosticsState, _| {
-                                                    state.dismiss_pending_if_matches(&id)
-                                                },
-                                            );
-                                            if dismissed {
-                                                let _ = crate::tasks::runtime::spawn_io(async move {
-                                                    let _ = crate::tasks::runtime::blocking::run_io(
-                                                        move || diagnostics::acknowledge(&id),
-                                                    ).await;
-                                                });
-                                            }
-                                        }),
-                                ),
-                        ),
-                ),
-        );
-
-    // Use the shared modal backdrop and surface instead of a custom transparent overlay.
-    let backdrop = rgba(0x11182036).into();
+    let meta = format!(
+        "{} · {} · PID {}",
+        report.version, report.platform, report.pid
+    );
+    let id = report.id.clone();
+    let body = panel::surface(
+        colors,
+        size(window_width, window_height),
+        id.clone(),
+        title,
+        meta,
+        page,
+        std::rc::Rc::new(move |action, cx| dispatch(&id, action, cx)),
+    );
     if crate::core::ui_prefs::reduced_motion() {
-        Some(modal::animated_layer(body, backdrop, 1.0, true).into_any_element())
+        Some(modal::animated_layer(body, colors.backdrop, 1.0, true).into_any_element())
     } else {
-        Some(modal::layer(body, backdrop))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::dialog_geometry;
-    use gpui::px;
-
-    #[test]
-    fn game_diagnostics_layout_never_exceeds_viewport() {
-        for (width, height) in [
-            (0.0, 0.0),
-            (180.0, 160.0),
-            (320.0, 240.0),
-            (450.0, 350.0),
-            (760.0, 500.0),
-            (972.0, 600.0),
-            (2560.0, 1440.0),
-        ] {
-            let metrics = dialog_geometry(px(width), px(height));
-            assert!(metrics.card_width >= px(0.));
-            assert!(metrics.card_height >= px(0.));
-            assert!(metrics.card_width <= px(width).min(px(650.)));
-            assert!(metrics.card_height <= px(height));
-            assert!(metrics.option_width >= px(0.));
-            assert!(metrics.option_width <= metrics.available_width);
-            assert!(metrics.available_width <= metrics.card_width);
-        }
+        Some(modal::layer(body, colors.backdrop))
     }
 }
