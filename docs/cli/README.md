@@ -4,11 +4,21 @@ BMCBL 提供两套独立的入口：
 
 - **终端 CLI**：本文描述。用户在终端输入 `BMCBL launch`、`BMCBL list` 等子命令。
 - **启动参数**：快捷方式、文件关联、更新器在启动程序时传入的参数，见
-  [STARTUP_ARGUMENTS](STARTUP_ARGUMENTS.md)。
+  [STARTUP_ARGUMENTS](../STARTUP_ARGUMENTS.md)。
 
 同一份 `BMCBL.exe` 根据第一个参数自动区分两者：第一个参数是 `launch`、`import`、
-`list`、`info`、`help` 或帮助/版本选项时按终端 CLI 解析；否则按启动参数解析。
+`list`、`info`、`instance`、`game`、`resource`、`plugin`、`diagnostics`、`world`、`play`、`help` 或帮助/版本选项时按终端 CLI 解析；否则按启动参数解析。
 没有参数时打开主窗口。
+
+实例设置、资源下载与无头导入、商店安装/启动，以及完整覆盖矩阵和 PowerShell 示例，见 [CLI 能力与边界](CAPABILITIES.md)。地图查询见 [CLI 世界解析](WORLD.md)。本地归档与恢复见 [BACKUP](BACKUP.md)。
+
+## 内容索引
+
+- [完整命令参考](COMMANDS.md)
+- [能力对照与状态](CAPABILITIES.md)
+- [世界解析](WORLD.md)
+- [备份、导出、导入及恢复](BACKUP.md)
+- [English documentation](README.en.md)
 
 ## 1. 命令
 
@@ -124,4 +134,4 @@ Linux 上 `list` 和 `info` 允许以 root 运行；`launch` 和 `import` 会拒
 | 更新器子进程 | 启动参数：`BMCBL.exe --updater <源> <目标> <超时>` |
 
 启动参数默认遵循实例的“快捷方式静默启动”设置，并且不提供 JSON 输出；终端 CLI 默认静默。
-详见 [STARTUP_ARGUMENTS](STARTUP_ARGUMENTS.md)。
+详见 [STARTUP_ARGUMENTS](../STARTUP_ARGUMENTS.md)。

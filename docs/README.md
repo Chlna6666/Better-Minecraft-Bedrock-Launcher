@@ -12,7 +12,7 @@
 | [BUILD_AND_TEST](BUILD_AND_TEST.md) | 工具链、构建命令、feature/后端矩阵、测试分级与排障 |
 | [CONTRIBUTING](CONTRIBUTING.md) | 变更流程、边界规则、命名、测试、文档与提交规范 |
 | [CRATES](CRATES.md) | 工作区 crate 目录：职责、状态、边界与维护方式 |
-| [CLI](CLI.md) | 终端命令行子命令、输出格式与退出码 |
+| [CLI](cli/README.md) | 终端命令行子命令、输出格式与退出码 |
 | [STARTUP_ARGUMENTS](STARTUP_ARGUMENTS.md) | 快捷方式/文件关联/更新器使用的启动参数与兼容参数 |
 | [CAPE_PACK_FORMAT](CAPE_PACK_FORMAT.md) | 披风包清单、纹理、图标、本地化和导入格式 |
 | [NAMING](NAMING.md) | Rust 命名规范（API 职责、参数、模块路径与文件布局） |
@@ -23,7 +23,7 @@
 英文镜像：
 [README.en.md](README.en.md) · [ARCHITECTURE.en.md](ARCHITECTURE.en.md) ·
 [BUILD_AND_TEST.en.md](BUILD_AND_TEST.en.md) · [CONTRIBUTING.en.md](CONTRIBUTING.en.md) ·
-[CRATES.en.md](CRATES.en.md) · [CLI.en.md](CLI.en.md) ·
+[CRATES.en.md](CRATES.en.md) · [CLI English](cli/README.en.md) ·
 [STARTUP_ARGUMENTS.en.md](STARTUP_ARGUMENTS.en.md) · [CAPE_PACK_FORMAT.en.md](CAPE_PACK_FORMAT.en.md)
 
 ## 推荐阅读路径

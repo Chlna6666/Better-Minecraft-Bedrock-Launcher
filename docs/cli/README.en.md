@@ -5,11 +5,21 @@ BMCBL exposes two independent entry points:
 - **Terminal CLI**: this document. Users type `BMCBL launch`, `BMCBL list` and similar
   subcommands in a terminal.
 - **Startup arguments**: parameters passed when the program is started by a shortcut, file
-  association or updater. See [STARTUP_ARGUMENTS](STARTUP_ARGUMENTS.en.md).
+  association or updater. See [STARTUP_ARGUMENTS](../STARTUP_ARGUMENTS.en.md).
 
 The same `BMCBL.exe` chooses between them from the first argument: `launch`, `import`,
-`list`, `info`, `help` or a help/version option selects the terminal CLI; anything else is
+`list`, `info`, `instance`, `game`, `resource`, `plugin`, `diagnostics`, `world`, `play`, `help` or a help/version option selects the terminal CLI; anything else is
 parsed as startup arguments. No arguments opens the main window.
+
+Headless groups: `instance list/show/path/stats/settings/options/assets/rename/remove`, `resource search/files/download/inspect/install`, `game catalog/store`, `plugin list/inspect`, `diagnostics list/show` and `world info/chunks/chunk/block/blocks/entities`. Use `<group> --help` and `<group> <command> --help` to inspect argument order. New groups accept `--json` after the group name, returning a version-1 JSON envelope on stdout (success, exit 0) or stderr (execution error, exit 1; usage error, exit 2). Store commands use the Microsoft Store OS provider, not historical launcher-managed game packages. See the [capability matrix and examples](CAPABILITIES.en.md), [world queries](WORLD.en.md), and [local export/backup/restore](BACKUP.en.md).
+
+## Contents
+
+- [Complete command reference](COMMANDS.en.md)
+- [Coverage matrix](CAPABILITIES.en.md)
+- [World analysis](WORLD.en.md)
+- [Backup, export and restore](BACKUP.en.md)
+- [中文](README.md)
 
 ## 1. Commands
 
@@ -131,4 +141,4 @@ On Linux, `list` and `info` may run as root; `launch` and `import` reject the ro
 | Updater child | Startup argument: `BMCBL.exe --updater <source> <destination> <timeout>` |
 
 Startup arguments follow the instance “silent shortcut launch” setting and provide no JSON output;
-the terminal CLI is silent by default. See [STARTUP_ARGUMENTS](STARTUP_ARGUMENTS.en.md).
+the terminal CLI is silent by default. See [STARTUP_ARGUMENTS](../STARTUP_ARGUMENTS.en.md).

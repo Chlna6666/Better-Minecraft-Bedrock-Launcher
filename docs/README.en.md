@@ -12,14 +12,14 @@ English mirrors. Crate `README.md` files are English with a Chinese `README.zh-C
 | [BUILD_AND_TEST](BUILD_AND_TEST.en.md) | Toolchain, commands, feature/backend matrix, test tiers, troubleshooting |
 | [CONTRIBUTING](CONTRIBUTING.en.md) | Change workflow, boundaries, naming, tests, docs, commits |
 | [CRATES](CRATES.en.md) | Workspace crate catalog: role, status, boundaries, maintenance |
-| [CLI](CLI.en.md) | Terminal subcommands, output format and exit codes |
+| [CLI](cli/README.en.md) | Terminal subcommands, output format and exit codes |
 | [STARTUP_ARGUMENTS](STARTUP_ARGUMENTS.en.md) | Startup arguments for shortcuts, file associations and the updater, plus legacy aliases |
 | [CAPE_PACK_FORMAT](CAPE_PACK_FORMAT.en.md) | Cape pack manifests, textures, icons, localization and import formats |
 | [NAMING](NAMING.md) | Naming rules (Chinese; API responsibility, parameters, module paths and files) |
 
 Chinese originals: [README.md](README.md) · [ARCHITECTURE.md](ARCHITECTURE.md) ·
 [BUILD_AND_TEST.md](BUILD_AND_TEST.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [CRATES.md](CRATES.md) ·
-[CLI.md](CLI.md) ·
+[CLI 中文](cli/README.md) ·
 [STARTUP_ARGUMENTS.md](STARTUP_ARGUMENTS.md) · [CAPE_PACK_FORMAT.md](CAPE_PACK_FORMAT.md)
 
 ## Reading paths

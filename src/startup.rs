@@ -200,6 +200,14 @@ pub(crate) fn run(invocation: Invocation) -> Result<()> {
     let runtime = crate::tasks::runtime::initialize_app_runtime()?;
 
     let launch_mode = match invocation {
+        Invocation::Cli(CliAction::Manage(operation)) => {
+            #[cfg(target_os = "linux")]
+            refuse_root_launch()?;
+            let mut locale = crate::ui::state::i18n::I18n::new();
+            locale.set_locale(crate::ui::state::i18n::startup_locale("auto", &crate::utils::system_info::system_language()));
+            locale.register_global().map_err(|_| anyhow::anyhow!("I18n already registered"))?;
+            return operation.execute(runtime);
+        }
         Invocation::Cli(CliAction::List { json }) => {
             crate::utils::file_ops::create_initial_directories();
             crate::utils::logger::init_logging(
@@ -358,7 +366,7 @@ fn resolve_cli_mode(runtime: &AppRuntime, action: CliAction) -> Result<LaunchMod
         CliAction::Import(file_path) => Ok(LaunchMode::Import(ImportLaunchContext {
             file_path: absolute_path(file_path),
         })),
-        CliAction::List { .. } | CliAction::Info { .. } => {
+        CliAction::List { .. } | CliAction::Info { .. } | CliAction::Manage(_) => {
             Err(anyhow::anyhow!("该命令已在启动流程前处理"))
         }
     }

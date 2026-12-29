@@ -431,6 +431,30 @@ impl CurseForgeClient {
         self.get::<SearchResponse>(url).await
     }
 
+    /// Exact public file selected by the user; never derive a CDN URL when the
+    /// platform/author did not make one available. Validate identity at both hops.
+    pub(crate) async fn distributable_file(&self, project:i32, id:i32) -> Result<(CurseForgeFile,Option<String>),String> {
+        #[derive(Deserialize)] struct Response<T>{data:T}
+        #[derive(Deserialize)] #[serde(rename_all="camelCase")] struct Policy {id:i32,game_id:i32,allow_mod_distribution:Option<bool>}
+        #[derive(Deserialize)] struct Hash {algo:u32,value:String}
+        #[derive(Deserialize)] #[serde(rename_all="camelCase")] struct Record {
+            mod_id:i32,game_id:i32,is_available:bool,#[serde(default)] hashes:Vec<Hash>,#[serde(flatten)] file:CurseForgeFile
+        }
+        if project<=0 || id<=0 {return Err("CurseForge IDs must be positive".into())}
+        let url=Url::parse(&format!("{}/mods/{project}",self.base_v1)).map_err(|e|e.to_string())?;
+        let policy=self.get::<Response<Policy>>(url).await?.data;
+        if policy.id!=project || policy.game_id!=GAME_ID || policy.allow_mod_distribution==Some(false){
+            return Err("不是可分发的 CurseForge 基岩版项目".into());
+        }
+        let url=Url::parse(&format!("{}/mods/{project}/files/{id}",self.base_v1)).map_err(|e|e.to_string())?;
+        let r=self.get::<Response<Record>>(url).await?.data;
+        if !r.is_available||r.mod_id!=project||r.game_id!=GAME_ID||r.file.id!=id {
+            return Err("来源未提供指定的公开项目文件".into());
+        }
+        let md5=r.hashes.into_iter().find(|h|h.algo==2).map(|h|h.value);
+        if md5.as_ref().is_some_and(|s|s.len()!=32||!s.bytes().all(|c|c.is_ascii_hexdigit())){return Err("来源给出的文件校验值无效".into())}
+        Ok((r.file,md5))
+    }
     pub async fn fetch_mod_files(
         &self,
         mod_id: i32,

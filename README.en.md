@@ -149,7 +149,7 @@ root features. The in-app default backend is DX11 and can be changed in settings
 - [Build and test](docs/BUILD_AND_TEST.en.md)
 - [Contributing](docs/CONTRIBUTING.en.md)
 - [Crate catalog](docs/CRATES.en.md)
-- [Command-line interface](docs/CLI.en.md)
+- [Command-line interface](docs/cli/README.en.md)
 - [Startup arguments](docs/STARTUP_ARGUMENTS.en.md)
 - [Naming rules](docs/NAMING.md) (Chinese)
 - [Changelog](CHANGELOG.md)

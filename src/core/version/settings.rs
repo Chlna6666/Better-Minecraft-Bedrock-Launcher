@@ -1,3 +1,5 @@
+pub(crate) mod preferences;
+
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use tracing::info;

@@ -87,6 +87,7 @@ pub fn run() -> anyhow::Result<()> {
     let is_cli = cli::is_cli_invocation(&args);
 
     if is_cli {
+        let json_requested = args.iter().any(|arg| arg == "--json");
         return match cli::parse(args) {
             Ok(action) => {
                 #[cfg(target_os = "windows")]
@@ -98,6 +99,10 @@ pub fn run() -> anyhow::Result<()> {
             Err(error) => {
                 #[cfg(target_os = "windows")]
                 utils::console::attach_parent_console();
+                if json_requested && error.use_stderr() {
+                    let _ = utils::console_output::write_stderr(&format!("{}\n",serde_json::json!({"ok":false,"schemaVersion":1,"error":{"kind":"usage","message":error.render().to_string()}})));
+                    std::process::exit(error.exit_code());
+                }
                 exit_parse_error(error)
             }
         };
@@ -142,7 +147,7 @@ fn cli_action_uses_console(action: &cli::CliAction) -> bool {
     match action {
         cli::CliAction::Launch(options) => options.ui_mode != launch::LaunchUiMode::Gui,
         cli::CliAction::Import(_) => false,
-        cli::CliAction::List { .. } | cli::CliAction::Info { .. } => true,
+        cli::CliAction::List { .. } | cli::CliAction::Info { .. } | cli::CliAction::Manage(_) => true,
     }
 }
 

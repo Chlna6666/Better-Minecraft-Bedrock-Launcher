@@ -1,3 +1,4 @@
+mod operations;
 use crate::launch::{LaunchOptions, LaunchUiMode, is_import_file};
 use clap::{Args, Parser, Subcommand};
 use std::ffi::OsString;
@@ -19,7 +20,10 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum CliCommand {
+    #[command(flatten)]
+    Manage(operations::Operation),
     /// 启动已安装的游戏版本；默认不打开主窗口。
+    #[command(alias = "play")]
     Launch(LaunchArgs),
     /// 导入资源包、世界、附加包或安装包，并打开启动器界面。
     Import(ImportArgs),
@@ -75,6 +79,7 @@ struct InfoArgs {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CliAction {
+    Manage(operations::Operation),
     Launch(LaunchOptions),
     Import(PathBuf),
     List { json: bool },
@@ -89,7 +94,7 @@ pub(crate) fn is_cli_invocation(args: &[OsString]) -> bool {
     };
     matches!(
         first,
-        "-h" | "--help" | "-V" | "--version" | "help" | "launch" | "import" | "list" | "info"
+        "-h" | "--help" | "-V" | "--version" | "help" | "launch" | "play" | "import" | "list" | "info" | "instance" | "game" | "resource" | "plugin" | "diagnostics" | "world"
     )
 }
 
@@ -103,6 +108,7 @@ where
 
 fn action_from_cli(cli: Cli) -> Result<CliAction, clap::Error> {
     match cli.command {
+        CliCommand::Manage(operation) => Ok(CliAction::Manage(operation)),
         CliCommand::Launch(args) => Ok(CliAction::Launch(LaunchOptions {
             version: args.version,
             // Terminal launches never follow the shortcut setting; a window is
@@ -153,6 +159,11 @@ mod tests {
             .map(OsString::from)
             .collect::<Vec<_>>();
         is_cli_invocation(&args)
+    }
+
+    #[test]
+    fn command_tree_has_unique_names() {
+        <super::Cli as clap::CommandFactory>::command().debug_assert();
     }
 
     #[test]

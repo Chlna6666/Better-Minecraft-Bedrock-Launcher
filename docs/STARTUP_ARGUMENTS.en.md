@@ -5,7 +5,7 @@ Desktop shortcuts, file associations, the updater child process and internal hel
 them. They are a separate interface from the terminal CLI:
 
 - Startup arguments: supplied at process creation for OS integration; this document.
-- Terminal CLI: subcommands typed in a terminal; see [CLI](CLI.en.md).
+- Terminal CLI: subcommands typed in a terminal; see [CLI](cli/README.en.md).
 
 The same program distinguishes them from the first argument: `launch`, `import`,
 `list`, `info`, `help` or a help/version option use the terminal CLI; `--launch` and

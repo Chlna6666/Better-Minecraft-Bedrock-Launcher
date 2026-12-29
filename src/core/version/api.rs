@@ -16,7 +16,7 @@ use super::locations;
 pub async fn list() -> Result<Vec<LaunchVersionEntry>> {
     let versions = crate::tasks::runtime::run_cpu(|| {
         let default = locations::default_root();
-        let mut versions = scan(&default)?;
+        let mut versions = if default.try_exists()? { scan(&default)? } else { Vec::new() };
         if let Some(root) = locations::legacy_root()
             && root != default
             && root.is_dir()

@@ -12,6 +12,7 @@ pub mod key_patcher;
 pub mod launcher;
 pub mod level;
 pub mod local_package;
+pub(crate) mod local_backup;
 pub mod map;
 pub(crate) mod mod_loaders;
 #[cfg(target_os = "windows")]

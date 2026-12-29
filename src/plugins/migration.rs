@@ -58,7 +58,7 @@ fn migrate(
     Ok(())
 }
 
-fn installed_plugins(plugins_dir: &Path) -> BTreeMap<String, PluginManifest> {
+pub(crate) fn installed_plugins(plugins_dir: &Path) -> BTreeMap<String, PluginManifest> {
     let pending = super::state::pending_remove(plugins_dir);
     let mut installed = BTreeMap::new();
     let Ok(entries) = fs::read_dir(plugins_dir) else {

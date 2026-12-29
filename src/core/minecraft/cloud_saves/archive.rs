@@ -19,7 +19,7 @@ const MAX_POINTER: u64 = 128;
 const MAX_CONTENT: u64 = 16 * 1024 * 1024 * 1024;
 pub(super) const MAX_ARCHIVE: u64 = MAX_CONTENT + 256 * 1024 * 1024;
 
-pub(in crate::core::minecraft) fn link(meta: &Metadata) -> bool {
+pub(crate) fn link(meta: &Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -220,7 +220,7 @@ pub(in crate::core::minecraft) fn manifest_path(file: impl Read) -> Result<Strin
     Ok(format!("db/{name}"))
 }
 
-pub(in crate::core::minecraft) fn game_closed() -> Result<()> {
+pub(crate) fn game_closed() -> Result<()> {
     #[cfg(windows)]
     for process in [
         "Minecraft.Windows.exe",

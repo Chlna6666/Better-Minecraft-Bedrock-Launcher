@@ -93,7 +93,7 @@ Minecraft Bedrock Edition 桌面启动器。当前版本已经从 Tauri / WebVie
 - 启动前检查 UWP 开发者模式、UWP 运行依赖、GDK GameInput 等必要条件。
 - 支持启动参数、启动器启动后保持 / 最小化 / 关闭、UWP 最小化修复等行为配置。
 - 支持终端命令行（launch / import / list / info）与独立的启动参数接口，详见
-  [docs/CLI.md](docs/CLI.md) 与 [docs/STARTUP_ARGUMENTS.md](docs/STARTUP_ARGUMENTS.md)。
+  [docs/cli/README.md](docs/cli/README.md) 与 [docs/STARTUP_ARGUMENTS.md](docs/STARTUP_ARGUMENTS.md)。
 - 支持调试控制台、隔离模式、编辑器模式、禁用 Mod 加载、鼠标锁定和自定义解锁热键。
 - 使用 BMCBL 自有的 [BLoader](https://github.com/Chlna6666/BLoader) 项目提供的 `BLoader.dll` 加载器，支持
   原生 Mod 注入、注入延迟和多种 Mod 类型配置；Windows Win32 GDK 的托管 Xbox 会话也
