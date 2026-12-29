@@ -441,6 +441,7 @@ fn forensic_lines(report: &GameSessionReport) -> Vec<String> {
                 details.push(match phase {
                     NativeExceptionPhase::Seh => "SEH",
                     NativeExceptionPhase::Veh => "VEH",
+                    NativeExceptionPhase::Debugger => "DBG",
                 }.to_string());
             }
             if let Some(code) = issue.exception_code {

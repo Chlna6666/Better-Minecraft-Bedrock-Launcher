@@ -451,6 +451,32 @@ fn generate_embedded_bloader() -> u64 {
     compressed_len
 }
 
+fn generate_embedded_bloader_crash_logger() -> u64 {
+    let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    let source_path = manifest_dir
+        .join("assets")
+        .join("bin")
+        .join("BLoaderCrashLogger.exe");
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
+    let compressed_path = out_dir.join("BLoaderCrashLogger.exe.zst");
+
+    println!("cargo:rerun-if-changed={}", source_path.display());
+    let source = fs::read(&source_path).unwrap_or_else(|error| {
+        panic!("failed to read {}: {error}", source_path.display())
+    });
+    let compressed = zstd::stream::encode_all(source.as_slice(), 19).unwrap_or_else(|error| {
+        panic!("failed to compress {}: {error}", source_path.display())
+    });
+    let compressed_len = compressed.len() as u64;
+    fs::write(&compressed_path, compressed).unwrap_or_else(|error| {
+        panic!(
+            "failed to write embedded BLoader crash logger payload {}: {error}",
+            compressed_path.display()
+        )
+    });
+    compressed_len
+}
+
 fn file_bytes(path: &Path) -> u64 {
     fs::metadata(path)
         .map(|metadata| metadata.len())
@@ -1074,6 +1100,7 @@ fn main() {
     let (image_report, icon_report) = generate_asset_bundles_rs();
     build::entity_avatar::generate();
     let bloader_embedded = generate_embedded_bloader();
+    let _bloader_crash_logger_embedded = generate_embedded_bloader_crash_logger();
 
     generate_dependency_metadata_rs();
 

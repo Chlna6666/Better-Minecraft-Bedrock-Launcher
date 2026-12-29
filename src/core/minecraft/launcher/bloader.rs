@@ -13,6 +13,8 @@ use std::sync::OnceLock;
 use pelite::pe64::{Pe, PeFile};
 
 const COMPRESSED_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/BLoader.dll.zst"));
+const CRASH_LOGGER_COMPRESSED_BYTES: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/BLoaderCrashLogger.exe.zst"));
 const EMBEDDED_VERSION: &str = env!("BMCBL_BLOADER_VERSION");
 
 #[repr(C)]
@@ -34,6 +36,7 @@ struct VsFixedFileInfoWin32 {
 }
 
 static DECOMPRESSED_BYTES: OnceLock<Result<Vec<u8>, String>> = OnceLock::new();
+static CRASH_LOGGER_DECOMPRESSED_BYTES: OnceLock<Result<Vec<u8>, String>> = OnceLock::new();
 
 pub(super) fn embedded_version_string() -> &'static str {
     EMBEDDED_VERSION
@@ -70,13 +73,46 @@ pub(super) fn bytes() -> Result<&'static [u8], String> {
     }
 }
 
+pub(super) fn crash_logger_bytes() -> Result<&'static [u8], String> {
+    match CRASH_LOGGER_DECOMPRESSED_BYTES.get_or_init(|| {
+        zstd::decode_all(CRASH_LOGGER_COMPRESSED_BYTES)
+            .map_err(|error| format!("解压内嵌 BLoaderCrashLogger.exe 失败: {error}"))
+    }) {
+        Ok(bytes) => Ok(bytes.as_slice()),
+        Err(error) => Err(error.clone()),
+    }
+}
+
+/// Deployment update decision: prefer the Windows PE FileVersion resource,
+/// falling back to exact bytes when either side carries no version resource.
+pub(super) fn deployed_version_differs(disk_bytes: &[u8], embedded_bytes: &[u8]) -> bool {
+    match (version_string(disk_bytes), version_string(embedded_bytes)) {
+        (Some(disk), Some(embedded)) => disk != embedded,
+        _ => disk_bytes != embedded_bytes,
+    }
+}
+
+pub(super) fn crash_logger_version_string() -> Option<String> {
+    match crash_logger_bytes() {
+        Ok(bytes) => version_string(bytes),
+        Err(_) => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{bytes, embedded_version_string, version_string};
+    use super::{bytes, crash_logger_bytes, embedded_version_string, version_string};
 
     #[test]
     fn embedded_bloader_decompresses_to_pe_image() -> Result<(), String> {
         let bytes = bytes()?;
+        assert_eq!(bytes.get(..2), Some(b"MZ".as_slice()));
+        Ok(())
+    }
+
+    #[test]
+    fn embedded_crash_logger_decompresses_to_pe_image() -> Result<(), String> {
+        let bytes = crash_logger_bytes()?;
         assert_eq!(bytes.get(..2), Some(b"MZ".as_slice()));
         Ok(())
     }
@@ -90,4 +126,19 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn embedded_crash_logger_carries_pe_version() -> Result<(), String> {
+        let bytes = crash_logger_bytes()?;
+        assert!(version_string(bytes).is_some());
+        assert!(crash_logger_version_string().is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn deployment_prefers_pe_version_and_falls_back_to_bytes() {
+        assert!(deployed_version_differs(b"MZdisk", b"MZembedded"));
+        assert!(!deployed_version_differs(b"same-bytes", b"same-bytes"));
+    }
 }
+

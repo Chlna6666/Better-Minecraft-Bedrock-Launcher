@@ -38,7 +38,7 @@ pub enum LoaderIssueKind {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum NativeExceptionPhase { Seh, Veh }
+pub enum NativeExceptionPhase { Seh, Veh, Debugger }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoaderIssue {
@@ -554,6 +554,7 @@ pub fn inspect_bloader_crash_json(
         let phase = match report.get("phase").and_then(|v| v.as_str()) {
             Some("seh") => Some(NativeExceptionPhase::Seh),
             Some("veh") => Some(NativeExceptionPhase::Veh),
+            Some("debugger") => Some(NativeExceptionPhase::Debugger),
             _ => continue,
         };
         let module = report.get("exception_module").and_then(|value| value.as_str())

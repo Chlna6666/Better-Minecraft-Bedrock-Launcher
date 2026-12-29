@@ -787,17 +787,39 @@ async fn launch_game(
 
             let injector_name = "BLoader.dll";
             let injector_target_path = exe_dir.join(injector_name);
-            let mut need_update = true;
-            if injector_target_path.exists() {
+            let injector_bytes = bloader::bytes()?;
+            let need_update = if injector_target_path.exists() {
                 remove_readonly(&injector_target_path);
-                if let Ok(disk_bytes) = fs::read(&injector_target_path) {
-                    need_update = bloader::bytes().map_or(true, |embedded| disk_bytes != embedded);
+                match fs::read(&injector_target_path) {
+                    Ok(disk_bytes) => {
+                        bloader::deployed_version_differs(&disk_bytes, injector_bytes)
+                    }
+                    Err(_) => true,
                 }
-            }
+            } else {
+                true
+            };
 
             if need_update {
-                let injector_bytes = bloader::bytes()?;
                 ensure_file_in_dir(exe_dir, injector_name, injector_bytes)?;
+            }
+
+            let crash_logger_name = "BLoaderCrashLogger.exe";
+            let crash_logger_target_path = exe_dir.join(crash_logger_name);
+            let crash_logger_bytes = bloader::crash_logger_bytes()?;
+            let crash_logger_need_update = if crash_logger_target_path.exists() {
+                remove_readonly(&crash_logger_target_path);
+                match fs::read(&crash_logger_target_path) {
+                    Ok(disk_bytes) => {
+                        bloader::deployed_version_differs(&disk_bytes, crash_logger_bytes)
+                    }
+                    Err(_) => true,
+                }
+            } else {
+                true
+            };
+            if crash_logger_need_update {
+                ensure_file_in_dir(exe_dir, crash_logger_name, crash_logger_bytes)?;
             }
 
             let file_redirections =
@@ -1136,3 +1158,4 @@ fn handle_delayed_injection(
 pub fn build_package_folder(folder_name: &str) -> PathBuf {
     crate::core::version::locations::directory(folder_name)
 }
+

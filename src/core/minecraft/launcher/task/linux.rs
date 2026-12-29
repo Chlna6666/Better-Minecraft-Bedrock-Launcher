@@ -691,22 +691,41 @@ async fn inject_bloader(exe_path: &Path, task_id: &str) -> Result<(), String> {
         .parent()
         .ok_or_else(|| "无法确定游戏可执行文件目录".to_string())?;
     let injector_path = exe_dir.join("BLoader.dll");
+    let injector_bytes = bloader::bytes()?;
     let need_update = if injector_path.is_file() {
         let disk_bytes = tokio::fs::read(&injector_path)
             .await
             .map_err(|error| format!("读取现有 BLoader.dll 失败：{error}"))?;
-        bloader::bytes().map_or(true, |embedded| disk_bytes != embedded)
+        bloader::deployed_version_differs(&disk_bytes, injector_bytes)
     } else {
         true
     };
     if need_update {
-        let injector_bytes = bloader::bytes()?;
         tokio::fs::write(&injector_path, injector_bytes)
             .await
             .map_err(|error| format!("写入 BLoader.dll 失败：{error}"))?;
         append_task_log(
             task_id,
             format!("部署 BLoader.dll：{}", injector_path.display()),
+        );
+    }
+    let crash_logger_path = exe_dir.join("BLoaderCrashLogger.exe");
+    let crash_logger_bytes = bloader::crash_logger_bytes()?;
+    let crash_logger_need_update = if crash_logger_path.is_file() {
+        let disk_bytes = tokio::fs::read(&crash_logger_path)
+            .await
+            .map_err(|error| format!("读取现有 BLoaderCrashLogger.exe 失败：{error}"))?;
+        bloader::deployed_version_differs(&disk_bytes, crash_logger_bytes)
+    } else {
+        true
+    };
+    if crash_logger_need_update {
+        tokio::fs::write(&crash_logger_path, crash_logger_bytes)
+            .await
+            .map_err(|error| format!("写入 BLoaderCrashLogger.exe 失败：{error}"))?;
+        append_task_log(
+            task_id,
+            format!("部署 BLoaderCrashLogger.exe：{}", crash_logger_path.display()),
         );
     }
     if crate::core::inject::pe::is_file_patched(exe_path) {
@@ -2794,3 +2813,4 @@ fn spawn_process_monitor(
 
 #[cfg(test)]
 mod tests;
+

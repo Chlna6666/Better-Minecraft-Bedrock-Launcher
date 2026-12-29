@@ -300,6 +300,7 @@ fn forensic_lines(report: &GameSessionReport) -> Vec<String> {
                     match phase {
                         NativeExceptionPhase::Seh => "SEH",
                         NativeExceptionPhase::Veh => "VEH",
+                        NativeExceptionPhase::Debugger => "DBG",
                     }
                     .to_string(),
                 );

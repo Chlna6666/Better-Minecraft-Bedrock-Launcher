@@ -1026,6 +1026,7 @@ fn text_files(report: &GameSessionReport) -> Vec<(String, PathBuf)> {
                 && !name.contains("bloader")
                 && !name.contains("preloader")
                 && !name.contains("liteloader")
+                && !name.contains("first-chance")
                 && !name.starts_with("trace_")
             {
                 continue;
@@ -1255,7 +1256,11 @@ fn dump_matches_session(report: &GameSessionReport, path: &Path) -> bool {
             &[("logs/bloader-crash.json".to_string(), json)],
             report.pid, report.started_at, report.ended_at, true,
         ).iter().any(|issue|
-            issue.phase == Some(forensics::NativeExceptionPhase::Seh));
+            matches!(
+                issue.phase,
+                Some(forensics::NativeExceptionPhase::Seh)
+                    | Some(forensics::NativeExceptionPhase::Debugger)
+            ));
     }
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return false;
