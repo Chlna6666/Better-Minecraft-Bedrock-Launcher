@@ -154,6 +154,9 @@ pub(super) fn block_class(name: &str) -> BlockClass {
     if is_full_grass_block(normalized) {
         return BlockClass::Opaque;
     }
+    if is_translucent_ice(normalized) {
+        return BlockClass::TransparentGlass;
+    }
     if is_glass_block(normalized) {
         if is_detail_shape_block(normalized) {
             return BlockClass::DetailGlass;
@@ -216,6 +219,10 @@ pub(super) fn is_foliage_block(normalized: &str) -> bool {
         || normalized.contains("leaves")
         || normalized.ends_with("_leaf")
         || normalized.contains("foliage")
+}
+
+pub(super) fn is_translucent_ice(normalized: &str) -> bool {
+    matches!(normalized, "ice" | "frosted_ice")
 }
 
 pub(super) fn is_glass_block(normalized: &str) -> bool {

@@ -247,6 +247,14 @@ fn map_viewer_preview_3d_transparent_blocks_are_classified() {
     assert_eq!(block_class("minecraft:flowing_water"), BlockClass::Water);
     assert_eq!(block_class("minecraft:lava"), BlockClass::Lava);
     assert_eq!(block_class("minecraft:flowing_lava"), BlockClass::Lava);
+    for name in ["minecraft:ice", "minecraft:frosted_ice"] {
+        assert_eq!(block_class(name), BlockClass::TransparentGlass);
+        let state = BlockState { name: name.into(), states: Default::default(), version: None };
+        assert_eq!(transparent_color(&RenderPalette::default(), &state, None)[3], 1.);
+    }
+    for name in ["minecraft:packed_ice", "minecraft:blue_ice"] {
+        assert_eq!(block_class(name), BlockClass::Opaque);
+    }
     for name in ["minecraft:glass", "minecraft:white_stained_glass"] {
         assert_eq!(block_class(name), BlockClass::TransparentGlass, "{name}");
     }

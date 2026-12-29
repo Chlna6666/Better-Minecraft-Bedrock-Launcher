@@ -300,7 +300,10 @@ pub(super) fn transparent_color(
     biome: Option<BiomeSample>,
 ) -> [f32; 4] {
     let mut color = block_color(palette, state, biome);
-    color[3] = GLASS_ALPHA;
+    // Ice shares glass occupancy rules, but the texture already supplies
+    // its opacity. Applying the glass tint again exposes distant geometry.
+    let name = state.name.strip_prefix("minecraft:").unwrap_or(&state.name);
+    color[3] = if super::block::is_translucent_ice(name) { 1.0 } else { GLASS_ALPHA };
     color
 }
 

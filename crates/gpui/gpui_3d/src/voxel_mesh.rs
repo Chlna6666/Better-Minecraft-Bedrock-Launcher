@@ -109,6 +109,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn mask_tile_boundaries_match_scalar_emission_with_halo_and_reordered_faces() {
+        for width in [63, 64, 65, 66, 129] {
+            let mut faces = source().templates.to_vec();
+            faces.rotate_left(2);
+            faces[1].neighbour = faces[0].neighbour;
+            let mut cells = vec![0; width * 7 * 7];
+            for (i, kind) in cells.iter_mut().enumerate() {
+                let (x, y, z) = (i % width, i / width % 7, i / width / 7);
+                if x == 0 || x == width - 1 || y == 0 || y == 6 || z == 0 || z == 6 {
+                    *kind = VOXEL_OCCLUDER;
+                } else if (x + y + z) % 5 != 0 {
+                    *kind = 1;
+                }
+            }
+            let source = VoxelMeshSource::new(
+                [width as u32, 7, 7], Vec3::ZERO, cells, faces,
+            ).unwrap();
+            assert_eq!(source.capacity(), visible(&source));
+        }
+    }
+
+    #[test]
     fn malformed_neighbour_offsets_are_rejected_without_overflow() {
         let mut templates = source().templates.to_vec();
         templates[0].neighbour = [i32::MIN, i32::MIN, i32::MIN];
@@ -531,6 +553,125 @@ fn validate_voxel_templates(faces: &[VoxelFaceTemplate]) -> Result<(), MeshError
     Ok(())
 }
 
+// CPU capacity planning only. Scan up to 62 X cells plus two halo bits
+// at a time. Occluders block their neighbours but never produce a face.
+// Keep template order and duplicate directions for nonstandard cube models.
+fn count_exposed(
+    size: [u32; 3],
+    cells: &[u32],
+    templates: &[VoxelFaceTemplate],
+    exposed: &mut [(usize, [u32; 3], [u32; 3])],
+) -> Result<usize, MeshError> {
+    let [sx, sy, sz] = size.map(|v| v as usize);
+    let directions = templates.chunks_exact(6).map(|faces| {
+        std::array::from_fn::<_, 6, _>(|i| match faces[i].neighbour {
+            [-1, 0, 0] => 0, [1, 0, 0] => 1,
+            [0, -1, 0] => 2, [0, 1, 0] => 3,
+            [0, 0, -1] => 4, [0, 0, 1] => 5,
+            _ => 6,
+        })
+    }).collect::<Vec<[u8; 6]>>();
+    // Sparse bands (lamps, vegetation, empty sections) seldom have a
+    // sealed cell. Sampling only chooses an algorithm, never visibility.
+    let mut count = 0;
+    let sparse = templates.is_empty() || cells.iter()
+        .step_by(cells.len().div_ceil(128))
+        .filter(|&&kind| kind != 0 && kind != VOXEL_OCCLUDER)
+        .take(10)
+        .count() < 10;
+    if sparse {
+        let stride = sx * sy;
+        for (block, chunk) in cells.chunks(16).enumerate() {
+            // Reduce 16 lanes together so an empty run can be skipped
+            // without a branch for each air cell. MAX and zero both wrap
+            // into [0, 1]; every emitting model maps above it.
+            if chunk.len() == 16 && chunk[..16].iter().fold(0, |bits, &kind| {
+                bits | kind.wrapping_add(1)
+            }) <= 1 {
+                continue;
+            }
+            for (lane, &kind) in chunk.iter().enumerate() {
+                let i = block * 16 + lane;
+                if kind == 0 || kind == VOXEL_OCCLUDER { continue; }
+                let (x, y, z) = (i % sx, i / sx % sy, i / stride);
+                if x == 0 || x + 1 == sx || y == 0 || y + 1 == sy || z == 0 || z + 1 == sz {
+                    return Err(MeshError::InvalidParts);
+                }
+                let model = kind as usize - 1;
+                let dirs = directions.get(model).ok_or(MeshError::InvalidParts)?;
+                let adjacent = [i - 1, i + 1, i - sx, i + sx, i - stride, i + stride];
+                count += 1;
+                for (face, &dir) in dirs.iter().enumerate() {
+                    let n = adjacent.get(dir as usize).ok_or(MeshError::InvalidParts)?;
+                    if cells[*n] == 0 {
+                        record_exposure(&mut exposed[model * 6 + face], [x, y, z]);
+                    }
+                }
+            }
+        }
+        return Ok(count);
+    }
+    let mut rows = Vec::with_capacity(sy * sz);
+    for start in (0..sx - 2).step_by(62) {
+        let end = (start + 64).min(sx);
+        let interior = (1u64 << (end - start - 1)) - 2;
+        rows.clear();
+        for row in cells.chunks_exact(sx) {
+            let mut solid = 0u64;
+            let mut emit = 0u64;
+            for (bit, &kind) in row[start..end].iter().enumerate() {
+                if kind == 0 { continue; }
+                solid |= 1 << bit;
+                if kind == VOXEL_OCCLUDER { continue; }
+                if kind as usize > directions.len() || directions[kind as usize - 1].contains(&6) {
+                    return Err(MeshError::InvalidParts);
+                }
+                emit |= 1 << bit;
+            }
+            if start == 0 && emit & 1 != 0 || end == sx && emit >> (end - start - 1) != 0 {
+                return Err(MeshError::InvalidParts);
+            }
+            rows.push((solid, emit & interior));
+        }
+        for (row, &(solid, emit)) in rows.iter().enumerate() {
+            if emit == 0 { continue; }
+            let y = row % sy;
+            let z = row / sy;
+            if y == 0 || y + 1 == sy || z == 0 || z + 1 == sz {
+                return Err(MeshError::InvalidParts);
+            }
+            count += emit.count_ones() as usize;
+            let neighbours = [
+                solid << 1, solid >> 1, rows[row - 1].0, rows[row + 1].0,
+                rows[row - sy].0, rows[row + sy].0,
+            ];
+            let mut surface = emit & !neighbours.into_iter().fold(u64::MAX, |a, b| a & b);
+            while surface != 0 {
+                let bit = surface.trailing_zeros();
+                surface &= surface - 1;
+                let x = start + bit as usize;
+                let model = cells[row * sx + x] as usize - 1;
+                for (face, &dir) in directions[model].iter().enumerate() {
+                    if neighbours[dir as usize] & (1 << bit) != 0 { continue; }
+                    record_exposure(&mut exposed[model * 6 + face], [x, y, z]);
+                }
+            }
+        }
+    }
+    Ok(count)
+}
+
+fn record_exposure(
+    (amount, low, high): &mut (usize, [u32; 3], [u32; 3]),
+    cell: [usize; 3],
+) {
+    *amount += 1;
+    for (axis, coord) in cell.into_iter().enumerate() {
+        low[axis] = low[axis].min(coord as u32);
+        high[axis] = high[axis].max(coord as u32);
+    }
+}
+
 impl VoxelMeshSource {
     /// Dimensions of this Section's padded voxel grid.
     #[must_use]
@@ -579,52 +720,7 @@ impl VoxelMeshSource {
         // Accumulate in template order while testing neighbours. One sparse
         // material lookup per used template, not per exposed cell face.
         let mut exposed = vec![(0usize, [u32::MAX; 3], [0u32; 3]); templates.len()];
-        let mut occupied_cube_cells = 0usize;
-        let sx = size[0] as usize;
-        let sy = size[1] as usize;
-        let xy = sx.checked_mul(sy).ok_or(MeshError::TooLarge)?;
-        for (index, &kind) in cells.iter().enumerate() {
-            if kind == 0 || kind == VOXEL_OCCLUDER {
-                continue;
-            }
-            occupied_cube_cells += 1;
-            let x = index % sx;
-            let y = index / sx % sy;
-            let z = index / xy;
-            if x == 0 || x + 1 == sx
-                || y == 0 || y + 1 == sy
-                || z == 0 || z + 1 == size[2] as usize
-            {
-                return Err(MeshError::InvalidParts);
-            }
-            let offset = (kind as usize - 1)
-                .checked_mul(6)
-                .ok_or(MeshError::TooLarge)?;
-            let faces = templates.get(offset..offset + 6)
-                .ok_or(MeshError::InvalidParts)?;
-            for (face, (count, low, high)) in faces.iter().zip(&mut exposed[offset..]) {
-                let [dx, dy, dz] = face.neighbour;
-                // Check canonical offsets explicitly: unsigned_abs sums may
-                // overflow for malformed i32::MIN neighbours in debug builds.
-                if !matches!(face.neighbour,
-                    [1, 0, 0] | [-1, 0, 0] | [0, 1, 0] |
-                    [0, -1, 0] | [0, 0, 1] | [0, 0, -1]
-                ) {
-                    return Err(MeshError::InvalidParts);
-                }
-                let nx = (x as i32 + dx) as usize;
-                let ny = (y as i32 + dy) as usize;
-                let nz = (z as i32 + dz) as usize;
-                let neighbour = (nz * sy + ny) * sx + nx;
-                if cells[neighbour] == 0 {
-                    *count += 1;
-                    for (axis, coordinate) in [x, y, z].into_iter().enumerate() {
-                        low[axis] = low[axis].min(coordinate as u32);
-                        high[axis] = high[axis].max(coordinate as u32);
-                    }
-                }
-            }
-        }
+        let occupied_cube_cells = count_exposed(size, &cells, &templates, &mut exposed)?;
         let mut capacities = BTreeMap::<u32, usize>::new();
         let mut cube_bounds = BTreeMap::<u32, Aabb>::new();
         let translate = |[x, y, z]: [u32; 3]| origin + Vec3::new(x as f32, y as f32, z as f32);

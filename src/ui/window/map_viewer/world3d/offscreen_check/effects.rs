@@ -620,6 +620,11 @@ fn streaming_move<D: Device + TextureTransferDevice>(
         }
     };
     let render = render_settings();
+    eprintln!(
+        "world3d stream settings backend={:?} display={:?} lighting={:?} fog={} shadows={} scale={}",
+        D::BACKEND_KIND, render.display, render.lighting, render.fog, render.shadows,
+        render.resolution_scale,
+    );
     let fog_end = state.radius as f32 * 16.;
     let sky: gpui::Rgba = super::super::editor::sky_color(state.dimension).into();
     let fog = gpui_3d::DistanceFog::new([sky.r, sky.g, sky.b], fog_end * 0.65, fog_end);

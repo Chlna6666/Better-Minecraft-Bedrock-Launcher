@@ -153,6 +153,9 @@ pub struct PreparedScene {
     /// A camera move keeps this list and only re-culls and re-sorts it, so dragging an orbit camera
     /// does not re-walk the scene graph or rebuild world transforms for every node.
     candidates: Vec<PreparedDraw>,
+    // Empty until the first structural edit. Group ranges use logical walk
+    // order, while retained draws stay in their physical slots.
+    candidate_order: Vec<usize>,
     /// Reusable workspace for linear incremental scene updates.
     candidate_scratch: Vec<PreparedDraw>,
     // Draws from the last successful incremental update. Only these leaves need
@@ -217,6 +220,7 @@ pub(crate) struct StructuralDrawDelta {
 
 #[derive(Clone, Debug)]
 struct CandidateGroup {
+    node: NodeId,
     start: usize,
     end: usize,
     /// Blended draws inside `[start, end)`; they render from the depth-sorted
@@ -476,8 +480,8 @@ impl PreparedScene {
         move |bounds| visible(bounds, &planes)
     }
 
-    pub(crate) fn command_frustum(&self, translating: bool) -> CommandFrustum {
-        CommandFrustum(frustum_planes(self.view_projection), translating)
+    pub(crate) fn command_frustum(&self, distance_pad: f32) -> CommandFrustum {
+        CommandFrustum(frustum_planes(self.view_projection), distance_pad)
     }
 
     pub(crate) fn is_draw_in_culling_bounds(&self, draw: &PreparedDraw) -> bool {
@@ -509,6 +513,7 @@ impl PreparedScene {
         cancelled: impl Fn() -> bool,
     ) -> Result<bool, CameraError> {
         self.candidates.clear();
+        self.candidate_order.clear();
         self.changed_asset_draws.clear();
         self.occluders.clear();
         self.blend_order.clear();
@@ -619,6 +624,7 @@ impl PreparedScene {
                 {
                     let group_index = self.candidate_groups.len();
                     self.candidate_groups.push(CandidateGroup {
+                        node: id,
                         start: group_start,
                         end: self.candidates.len(),
                         blends: self.candidates[group_start..]
@@ -686,7 +692,8 @@ impl PreparedScene {
             {
                 continue;
             }
-            for index in group.start..group.end {
+            for logical in group.start..group.end {
+                let index = self.candidate_slot(logical);
                 if self.gpu_culling || visible(self.candidates[index].bounds, &planes) {
                     self.next_visible_candidates.push(index);
                 }
@@ -859,6 +866,7 @@ impl PreparedScene {
     pub fn trim(&mut self) {
         self.draws.shrink_to_fit();
         self.candidates.shrink_to_fit();
+        self.candidate_order.shrink_to_fit();
         self.candidate_scratch.shrink_to_fit();
         self.changed_asset_draws.shrink_to_fit();
         self.lights.shrink_to_fit();
@@ -911,21 +919,20 @@ struct Plane {
 }
 
 /// A conservative CPU command filter. The GPU still tests the current view.
-pub(crate) struct CommandFrustum([Plane; 6], bool);
+pub(crate) struct CommandFrustum([Plane; 6], f32);
 
 impl CommandFrustum {
-    const DISTANCE_PAD: f32 = 1.0;
     const NORMAL_PAD: f32 = 0.00025;
 
-    /// Each plane may drift by at most one unit in distance and by a small
+    /// Each plane may drift by the retained distance margin and by a small
     /// amount per normal component. Test the actual planes, including near/far,
     /// so reusing a mask does not depend on how the camera changed.
     pub(crate) fn covers(&self, next: &Self) -> bool {
         if self.1 != next.1 {
             return false;
         }
-        let (distance_pad, normal_pad) = if self.1 {
-            (Self::DISTANCE_PAD, Self::NORMAL_PAD)
+        let (distance_pad, normal_pad) = if self.1 > 0.0 {
+            (self.1, Self::NORMAL_PAD)
         } else {
             (0.0, 0.0)
         };
@@ -945,7 +952,7 @@ impl CommandFrustum {
             if distance >= 0.0 {
                 return false;
             }
-            if !self.1 {
+            if self.1 == 0.0 {
                 let magnitude = (plane.normal.x * point.x).abs()
                     + (plane.normal.y * point.y).abs()
                     + (plane.normal.z * point.z).abs()
@@ -957,12 +964,12 @@ impl CommandFrustum {
             let x = bounds.min.x.abs().max(bounds.max.x.abs());
             let y = bounds.min.y.abs().max(bounds.max.y.abs());
             let z = bounds.min.z.abs().max(bounds.max.z.abs());
-            let drift = Self::DISTANCE_PAD + Self::NORMAL_PAD * (x + y + z);
+            let drift = self.1 + Self::NORMAL_PAD * (x + y + z);
             let magnitude = (plane.normal.x.abs() + Self::NORMAL_PAD) * x
                 + (plane.normal.y.abs() + Self::NORMAL_PAD) * y
                 + (plane.normal.z.abs() + Self::NORMAL_PAD) * z
                 + plane.distance.abs()
-                + Self::DISTANCE_PAD;
+                + self.1;
             distance < -(drift + 0.125 + 8.0 * f32::EPSILON * magnitude)
         })
     }
@@ -1143,12 +1150,12 @@ mod tests {
             640.,
         );
         let planes = |camera: Camera| frustum_planes(camera.view_projection(1.6).unwrap());
-        let initial = CommandFrustum(planes(camera(0., 0.)), true);
-        let moved = CommandFrustum(planes(camera(0.65, 0.002)), true);
+        let initial = CommandFrustum(planes(camera(0., 0.)), 1.0);
+        let moved = CommandFrustum(planes(camera(0.65, 0.002)), 1.0);
         assert!(initial.covers(&moved));
-        assert!(!initial.covers(&CommandFrustum(planes(camera(0., 12.)), true)));
-        assert!(!initial.covers(&CommandFrustum(planes(camera(8., 0.)), true)));
-        assert!(!initial.covers(&CommandFrustum(planes(camera(0., 0.)), false)));
+        assert!(!initial.covers(&CommandFrustum(planes(camera(0., 12.)), 1.0)));
+        assert!(!initial.covers(&CommandFrustum(planes(camera(8., 0.)), 1.0)));
+        assert!(!initial.covers(&CommandFrustum(planes(camera(0., 0.)), 0.0)));
         let mut rejections = 0;
         for x in -80..80 {
             for z in -60..30 {

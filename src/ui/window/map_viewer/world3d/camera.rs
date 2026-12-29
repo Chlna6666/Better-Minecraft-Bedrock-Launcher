@@ -47,7 +47,7 @@ struct NavigationState {
     last_motion_at: Option<Instant>,
     // Both the terrain and its interaction overlay sample the same GPU frame.
     sampled: Option<(Instant, World3dCamera)>,
-    #[cfg(test)]
+    #[cfg(any(test, all(windows, debug_assertions)))]
     scripted_input: bool,
 }
 
@@ -58,7 +58,7 @@ impl World3dNavigation {
             keys_down: HashSet::new(),
             last_motion_at: None,
             sampled: None,
-            #[cfg(test)]
+            #[cfg(any(test, all(windows, debug_assertions)))]
             scripted_input: false,
         })))
     }
@@ -73,7 +73,7 @@ impl World3dNavigation {
 
     pub(super) fn set_camera(&self, camera: World3dCamera) {
         let mut state = self.state();
-        #[cfg(test)]
+        #[cfg(any(test, all(windows, debug_assertions)))]
         if state.scripted_input {
             return;
         }
@@ -83,7 +83,7 @@ impl World3dNavigation {
 
     pub(super) fn update_camera(&self, update: impl FnOnce(&mut World3dCamera)) -> World3dCamera {
         let mut state = self.state();
-        #[cfg(test)]
+        #[cfg(any(test, all(windows, debug_assertions)))]
         if state.scripted_input {
             return state.camera;
         }
@@ -93,7 +93,7 @@ impl World3dNavigation {
 
     pub(super) fn set_key(&self, key: &str, pressed: bool) -> bool {
         let mut state = self.state();
-        #[cfg(test)]
+        #[cfg(any(test, all(windows, debug_assertions)))]
         if state.scripted_input {
             return false;
         }
@@ -114,7 +114,7 @@ impl World3dNavigation {
 
     pub(super) fn clear_keys(&self) {
         let mut state = self.state();
-        #[cfg(test)]
+        #[cfg(any(test, all(windows, debug_assertions)))]
         if state.scripted_input {
             return;
         }
@@ -122,7 +122,7 @@ impl World3dNavigation {
         state.last_motion_at = None;
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, all(windows, debug_assertions)))]
     pub(super) fn script_input(&self, key: Option<&str>, update: impl FnOnce(&mut World3dCamera)) {
         let mut state = self.state();
         state.scripted_input = true;

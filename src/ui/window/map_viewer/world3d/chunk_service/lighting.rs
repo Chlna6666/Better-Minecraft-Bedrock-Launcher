@@ -24,8 +24,91 @@ pub(super) struct CachedLightColumn {
     cells: Arc<[LightCell]>,
 }
 
+// The worker owns cache updates. Solvers only borrow immutable decoded
+// columns, and allocate the full halo inside the bounded parallel stage.
+struct LightJob {
+    pos: ChunkPos,
+    min_y: i32,
+    height: u32,
+    probe: Arc<World3dChunkProbe>,
+    inputs: [Option<Weak<World3dChunkProbe>>; 9],
+    columns: [Option<Arc<[LightCell]>>; 9],
+}
+
+impl LightJob {
+    fn solve(
+        self,
+        models: &bedrock_block_model::BlockModelRepository,
+        resolver: &ObjTextureResolver,
+        vibrant: bool,
+    ) -> Result<Arc<ChunkLighting>, String> {
+        let Self { pos, min_y, height, .. } = self;
+        let size = [48, height, 48];
+        let origin = [pos.x * 16 - 16, min_y, pos.z * 16 - 16];
+        let mut cells = vec![LightCell::OPAQUE; (48 * height * 48) as usize];
+        for (index, column) in self.columns.iter().enumerate() {
+            if let Some(column) = column {
+                copy_light_column(column, &mut cells, height as usize, index % 3, index / 3);
+            }
+        }
+        let has_sky = pos.dimension == Dimension::Overworld;
+        let sources = if vibrant {
+            sources::collect(models, resolver, &self.probe, &cells, min_y, height)
+        } else {
+            Arc::from([])
+        };
+        let solved = LightVolume::solve(size, &cells, has_sky).map_err(|e| e.to_string())?;
+        let mut levels = Vec::with_capacity((18 * height * 18) as usize);
+        for row in solved.levels().chunks_exact(48).skip(15 * height as usize).take(18 * height as usize) {
+            levels.extend_from_slice(&row[15..33]);
+        }
+        Ok(Arc::new(ChunkLighting {
+            sources,
+            inputs: self.inputs,
+            origin: [origin[0] + 15, min_y, origin[2] + 15],
+            size: [18, height, 18],
+            levels: levels.into_boxed_slice(),
+            ambient: match pos.dimension {
+                Dimension::Nether => 0.25,
+                Dimension::End => 0.15,
+                _ => 0.05,
+            },
+            has_sky,
+        }))
+    }
+}
+
 impl Worker {
-    pub(super) fn build_lighting(&mut self, pos: ChunkPos) -> Result<Arc<ChunkLighting>, String> {
+    pub(super) fn build_light_fields(
+        &mut self,
+        targets: &[ChunkPos],
+    ) -> HashMap<ChunkPos, Result<Arc<ChunkLighting>, String>> {
+        if !self.lighting.is_lit() {
+            return HashMap::new();
+        }
+        let mut fields = HashMap::with_capacity(targets.len());
+        let mut pending = Vec::new();
+        for &pos in targets {
+            match self.prepare_light_job(pos) {
+                Ok(Some(job)) => pending.push(job),
+                Ok(None) => { fields.insert(pos, Ok(self.light_fields[&pos].clone())); }
+                Err(error) => { fields.insert(pos, Err(error)); }
+            }
+        }
+        let vibrant = self.lighting == super::super::rendering::LightingMode::VibrantPreview;
+        let models = self.models.as_ref();
+        let resolver = self.resolver.as_ref();
+        let solve = |job: LightJob| (job.pos, job.solve(models, resolver, vibrant));
+        if pending.len() < 2 {
+            fields.extend(pending.into_iter().map(solve));
+        } else {
+            let min_len = pending.len().div_ceil(rayon::current_num_threads().min(4));
+            fields.extend(pending.into_par_iter().with_min_len(min_len).map(solve).collect::<Vec<_>>());
+        }
+        fields
+    }
+
+    fn prepare_light_job(&mut self, pos: ChunkPos) -> Result<Option<LightJob>, String> {
         let probes: [Option<Arc<World3dChunkProbe>>; 9] = std::array::from_fn(|i| {
             self.light_probe_arc(ChunkPos {
                 x: pos.x + (i % 3) as i32 - 1,
@@ -42,7 +125,7 @@ impl Worker {
                 _ => false,
             })
         {
-            return Ok(old.clone());
+            return Ok(None);
         }
         let probe = probes[4]
             .as_ref()
@@ -54,46 +137,16 @@ impl Worker {
         };
         let (min_y, max_y) = pos.y_range(version);
         let height = u32::try_from(max_y - min_y + 1).map_err(|_| "光照高度无效")?;
-        let size = [48, height, 48];
-        let origin = [pos.x * 16 - 16, min_y, pos.z * 16 - 16];
-        let mut cells = vec![LightCell::OPAQUE; (48 * height * 48) as usize];
-        for (index, neighbor_probe) in probes.iter().enumerate() {
-            let Some(probe) = neighbor_probe else {
-                continue;
-            };
-            let dx = index % 3;
-            let dz = index / 3;
+        let columns = std::array::from_fn(|i| {
             let neighbor = ChunkPos {
-                x: pos.x + dx as i32 - 1,
-                z: pos.z + dz as i32 - 1,
+                x: pos.x + (i % 3) as i32 - 1,
+                z: pos.z + (i / 3) as i32 - 1,
                 dimension: pos.dimension,
             };
-            let column = self.cached_light_column(neighbor, probe, min_y, height);
-            copy_light_column(&column, &mut cells, height as usize, dx, dz);
-        }
-        let has_sky = pos.dimension == Dimension::Overworld;
-        let sources = if self.lighting == super::super::rendering::LightingMode::VibrantPreview {
-            sources::collect(&self.models, &self.resolver, probe, &cells, min_y, height)
-        } else {
-            Arc::from([])
-        };
-        let solved = LightVolume::solve(size, &cells, has_sky).map_err(|e| e.to_string())?;
-        let mut levels = Vec::with_capacity((18 * height * 18) as usize);
-        for row in solved.levels().chunks_exact(48).skip(15 * height as usize).take(18 * height as usize) {
-            levels.extend_from_slice(&row[15..33]);
-        }
-        Ok(Arc::new(ChunkLighting {
-            sources,
-            inputs,
-            origin: [origin[0] + 15, min_y, origin[2] + 15],
-            size: [18, height, 18],
-            levels: levels.into_boxed_slice(),
-            ambient: match pos.dimension {
-                Dimension::Nether => 0.25,
-                Dimension::End => 0.15,
-                _ => 0.05,
-            },
-            has_sky,
+            Some(self.cached_light_column(neighbor, probes[i].as_ref()?, min_y, height))
+        });
+        Ok(Some(LightJob {
+            pos, min_y, height, probe: probe.clone(), inputs, columns,
         }))
     }
 
@@ -184,7 +237,7 @@ fn write_probe_cells(
                             )
                         })
                         .collect::<Vec<_>>();
-                    (storage, properties)
+                    (storage.scan(), properties)
                 })
                 .collect::<Vec<_>>(),
             _ => Vec::new(),

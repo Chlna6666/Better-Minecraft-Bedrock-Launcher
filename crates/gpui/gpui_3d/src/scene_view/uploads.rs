@@ -1,6 +1,50 @@
 //! Record-aligned updates preserve unchanged resident draw and culling table entries.
 use std::{collections::HashMap, ops::Range};
 
+// DX11 updates non-uniform resources once per write. Combine consecutive
+// destinations without touching gaps, changing write order, or copying large
+// standalone uploads such as the logical slot map.
+pub(super) fn coalesce_adjacent<'a>(
+    writes: &mut Vec<gfx_core::BufferWrite<'a>>,
+    staging: &'a mut Vec<u8>,
+) {
+    let adjacent = |a: &gfx_core::BufferWrite<'_>, b: &gfx_core::BufferWrite<'_>| {
+        a.descriptor.buffer == b.descriptor.buffer
+            && a.descriptor.offset.checked_add(a.data.len() as u64) == Some(b.descriptor.offset)
+    };
+    staging.clear();
+    for run in writes.chunk_by(adjacent).filter(|run| run.len() > 1) {
+        staging.reserve(run.iter().map(|write| write.data.len()).sum());
+        for write in run {
+            staging.extend_from_slice(write.data);
+        }
+    }
+    if staging.is_empty() {
+        return;
+    }
+
+    let mut bytes = staging.as_slice();
+    let mut first = 0;
+    let mut output = 0;
+    while first < writes.len() {
+        let mut end = first + 1;
+        while end < writes.len() && adjacent(&writes[end - 1], &writes[end]) {
+            end += 1;
+        }
+        let mut write = writes[first];
+        if end > first + 1 {
+            let last = writes[end - 1];
+            let len = (last.descriptor.offset - write.descriptor.offset) as usize + last.data.len();
+            (write.data, bytes) = bytes.split_at(len);
+        }
+        writes[output] = write;
+        output += 1;
+        first = end;
+    }
+    debug_assert!(bytes.is_empty());
+    writes.truncate(output);
+}
+
 #[cfg(test)]
 pub(super) fn changed_range(previous: &[u8], next: &[u8], stride: usize) -> Option<Range<usize>> {
     let start = previous
@@ -261,6 +305,25 @@ fn dirty_record_ranges(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn adjacent_uploads_respect_holes_overlaps_and_resource_boundaries() {
+        use gfx_core::{BufferId, BufferWrite, BufferWriteDescriptor};
+        let write = |id, offset, data: &'static [u8]| BufferWrite {
+            descriptor: BufferWriteDescriptor { buffer: BufferId::from_parts(id, 1), offset },
+            data,
+        };
+        let mut bytes = Vec::new();
+        let mut writes = vec![
+            write(1, 0, &[1, 2]), write(1, 2, &[3]), write(1, 3, &[4]),
+            write(1, 5, &[5]), write(2, 6, &[6]), write(2, 6, &[7]), write(2, 7, &[8]),
+        ];
+        coalesce_adjacent(&mut writes, &mut bytes);
+        assert_eq!(writes, [
+            write(1, 0, &[1, 2, 3, 4]), write(1, 5, &[5]),
+            write(2, 6, &[6]), write(2, 6, &[7, 8]),
+        ]);
+    }
+
     #[test]
     fn table_updates_cover_only_changed_records_and_new_tails() {
         let old = [1, 2, 3, 4, 5, 6];

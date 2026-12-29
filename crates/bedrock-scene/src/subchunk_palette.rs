@@ -3,7 +3,7 @@ use super::*;
 type Entry<'a> = (&'a BlockState, BlockClass);
 
 pub(super) struct SubchunkPalette<'a> {
-    layers: Vec<(&'a bedrock_world::BlockPalette, Vec<BlockClass>)>,
+    layers: Vec<(bedrock_world::chunk::PaletteScan<'a>, Vec<BlockClass>)>,
     pub(super) renderable: bool,
 }
 
@@ -24,7 +24,7 @@ impl<'a> SubchunkPalette<'a> {
                 } else if !layers.is_empty() {
                     continue;
                 }
-                layers.push((storage, classes));
+                layers.push((storage.scan(), classes));
             }
         }
         Self { layers, renderable }
@@ -34,7 +34,7 @@ impl<'a> SubchunkPalette<'a> {
         let mut entries = self.layers.iter().map(|(storage, classes)| {
             let index = usize::from(storage.index_at(x, y, z)?);
             let class = *classes.get(index)?;
-            block_class_is_renderable(class).then(|| (&storage.states[index], class))
+            block_class_is_renderable(class).then(|| (&storage.states()[index], class))
         });
         let primary = entries.next().flatten();
         // Topmost fluid wins even beneath a non-fluid overlay. A solid

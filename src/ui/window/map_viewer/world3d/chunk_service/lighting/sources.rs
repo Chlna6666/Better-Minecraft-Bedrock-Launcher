@@ -48,6 +48,7 @@ pub(super) fn collect(
             if palette.iter().all(Option::is_none) {
                 continue;
             }
+            let storage = storage.scan();
             for i in 0..4096u16 {
                 let (x, y, z) = ((i % 16) as u8, (i / 16 % 16) as u8, (i / 256) as u8);
                 let Some(&(emission, definition)) = storage

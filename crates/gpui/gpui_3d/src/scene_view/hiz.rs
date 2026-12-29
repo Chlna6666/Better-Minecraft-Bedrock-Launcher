@@ -17,6 +17,7 @@ pub(super) struct HiZ {
     count: usize,
     clear_pending: bool,
     selection_eye: Option<Vec3>,
+    selection_forward: Option<Vec3>,
     selection_cutoff: Option<SelectionCutoff>,
     // Last successfully uploaded Hi-Z box header. Tracking the exact encoded
     // bytes avoids a tiny driver upload on otherwise unchanged camera samples.
@@ -138,6 +139,7 @@ impl HiZ {
             compute_caps,
             clear_pending: false,
             selection_eye: None,
+            selection_forward: None,
             selection_cutoff: None,
             uploaded_header: None,
             words,
@@ -184,7 +186,13 @@ impl HiZ {
         forward: Vec3,
         changed: bool,
     ) -> gpui::Result<()> {
-        self.upload_selection(device, eye, forward, changed, |limit| {
+        // Refresh directional coverage after a turn even at a fixed eye.
+        // This is a budget heuristic only: depth is always rasterized with
+        // the current projection. Anchor to the last successful selection.
+        let direction = forward.normalized();
+        let turned = self.selection_forward.zip(direction)
+            .is_none_or(|(previous, next)| previous.dot(next) < 0.95);
+        self.upload_selection(device, eye, forward, changed || turned, |limit| {
             select_hiz_occluders(groups, eye, limit)
         })
     }
@@ -256,6 +264,7 @@ impl HiZ {
         self.clear_pending |= self.count > 0;
         self.count = count;
         self.selection_eye = Some(eye);
+        self.selection_forward = forward.normalized();
         self.selection_cutoff = cutoff;
         Ok(())
     }

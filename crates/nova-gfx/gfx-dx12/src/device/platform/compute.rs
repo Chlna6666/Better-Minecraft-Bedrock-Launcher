@@ -1101,12 +1101,18 @@ impl Dx12Device {
         // indirect draws. Count and validate in the SAME pass rather than
         // scanning the entire command table twice before the actual GPU
         // packing pass. Keep validation before acquiring transient storage.
+        // Buffer bindings are immutable during staging. Keep validation
+        // local to this pass and include format and offset in the key.
+        let mut validated_index = None;
         let mut count = 0usize;
         for (step, length) in portable_steps() {
             let (arguments, offset, stride) = match step {
                 RenderCommand::DrawIndirect(draw) => (draw.arguments, draw.offset, 16),
                 RenderCommand::DrawIndexedIndirect(draw) => {
-                    self.index_buffer_view(draw.index_buffer, 0, 1)?;
+                    if validated_index != Some(draw.index_buffer) {
+                        self.index_buffer_view(draw.index_buffer, 0, 1)?;
+                        validated_index = Some(draw.index_buffer);
+                    }
                     (draw.arguments, draw.offset, 20)
                 }
                 _ => continue,

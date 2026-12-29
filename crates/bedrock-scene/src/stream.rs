@@ -274,6 +274,7 @@ impl SceneBuilder {
                 } else {
                     &block.shape
                 };
+                let hidden_sides = self.hidden_snow_sides(block);
                 push_detail_block_faces(block, block.key, shape, &mut faces);
                 // Vanilla plants and redstone dust render without directional shading.
                 let unshaded = block.normalized_name.ends_with("redstone_wire")
@@ -281,6 +282,9 @@ impl SceneBuilder {
                 for mut face in faces.drain(..) {
                     if unshaded {
                         face.shade = 1.0;
+                    }
+                    if hidden_sides & super::neighbors::snow_side(face.normal) != 0 {
+                        continue;
                     }
                     if pass == StreamPass::DetailGlass && self.is_glass_detail_face_hidden(&face) {
                         continue;

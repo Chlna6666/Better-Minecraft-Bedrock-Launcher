@@ -19,15 +19,14 @@ pub fn collect(
         .iter()
         .filter(|&(&y, _)| include_subchunk(y))
         .map(|(&y, section)| (y, SubchunkPalette::classify(section)))
-        .filter(|(_, palette)| palette.renderable)
-        .collect::<Vec<_>>();
+        .filter(|(_, palette)| palette.renderable);
     let mut blocks = ChunkBlocks::default();
-    let capacity = sections.len() * 4096;
-    blocks.occupied.reserve(capacity);
-    blocks.opaque_blocks.reserve(capacity);
     let origin_x = chunk.pos.x.saturating_mul(16);
     let origin_z = chunk.pos.z.saturating_mul(16);
+    // Drop temporary decoded indices before moving on to the next section.
     for (section_y, palette) in sections {
+        blocks.occupied.reserve(4096);
+        blocks.opaque_blocks.reserve(4096);
         for local_y in 0u8..16 {
             let y = i32::from(section_y) * 16 + i32::from(local_y);
             for z in 0u8..16 {

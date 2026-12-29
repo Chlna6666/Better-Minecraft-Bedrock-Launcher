@@ -79,7 +79,7 @@ pub fn run() -> anyhow::Result<()> {
     #[cfg(all(windows, debug_assertions))]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--world3d-ui-smoke"))
         && (std::env::args_os().len() == 2
-            || (std::env::args_os().len() == 3 && std::env::args_os().nth(2).as_deref() == Some(std::ffi::OsStr::new("--2d"))))
+            || (std::env::args_os().len() == 3 && matches!(std::env::args_os().nth(2).as_deref().and_then(std::ffi::OsStr::to_str), Some("--2d" | "--streaming"))))
     {
         return ui::window::map_viewer::world3d::native_interaction_fixture();
     }

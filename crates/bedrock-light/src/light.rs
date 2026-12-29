@@ -59,9 +59,18 @@ impl LightVolume {
         }
         let mut levels = cells.iter().map(|cell| cell.emission()).collect::<Vec<_>>();
         let mut buckets = Buckets::default();
-        for (i, &level) in levels.iter().enumerate() {
-            if level > 1 {
-                buckets[level as usize].push(i as u32);
+        // Empty and opaque terrain both emit zero. Skip entire groups with
+        // no propagating light, retaining the source order within each bucket.
+        for (group, row) in levels.chunks(16).enumerate() {
+            if let Ok(bytes) = <[u8; 16]>::try_from(row)
+                && u128::from_ne_bytes(bytes) & u128::from_ne_bytes([0x0e; 16]) == 0
+            {
+                continue;
+            }
+            for (x, &level) in row.iter().enumerate() {
+                if level > 1 {
+                    buckets[level as usize].push((group * 16 + x) as u32);
+                }
             }
         }
         spread::<0>(size, cells, &mut levels, &mut buckets);
@@ -105,9 +114,23 @@ fn seed_sky(size: [u32; 3], cells: &[LightCell], levels: &mut [u8], buckets: &mu
     let stride = width * height;
     let mut bottoms = vec![0usize; width * depth];
     for z in 0..depth {
+        // Pass through unbroken rows in contiguous order. At the first
+        // obstruction switch back to the independent per-column frontier.
+        let mut top = height;
+        while top > 0 {
+            let start = z * stride + (top - 1) * width;
+            let row = &cells[start..start + width];
+            if row.iter().fold(0, |bits, cell| bits | cell.0) & 0xf0 != 0 {
+                break;
+            }
+            for level in &mut levels[start..start + width] {
+                *level |= 0xf0;
+            }
+            top -= 1;
+        }
         for x in 0..width {
             let base = z * stride + x;
-            for y in (0..height).rev() {
+            for y in (0..top).rev() {
                 let i = base + y * width;
                 let attenuation = cells[i].attenuation();
                 if attenuation != 0 {

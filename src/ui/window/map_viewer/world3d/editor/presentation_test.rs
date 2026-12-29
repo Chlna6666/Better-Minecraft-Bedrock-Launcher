@@ -130,8 +130,9 @@ fn published_frustum_sections(
         .collect()
 }
 
-#[test]
-#[ignore = "requires a Bedrock world, the resource package and a native Windows DX11 window"]
+/// Run with --world3d-ui-smoke --streaming on the native event loop.
+/// The Rust test dispatcher cannot drive a Windows presentation surface.
+#[cfg(debug_assertions)]
 fn streaming_editor_presents_while_moving() {
     let world_path = PathBuf::from(
         std::env::var_os("BMCBL_WORLD3D_TEST_WORLD").expect("readable Bedrock world"),
@@ -144,12 +145,33 @@ fn streaming_editor_presents_while_moving() {
         value.parse::<i32>().expect("valid benchmark view radius")
     });
     assert!((1..=super::WORLD3D_MAX_VIEW_RADIUS).contains(&view_radius));
+    use super::super::rendering::LightingMode;
+    let backend = match std::env::var("BMCBL_WORLD3D_TEST_BACKEND").as_deref() {
+        Ok("dx12") => RendererBackend::NovaDx12,
+        Ok("dx11") | Err(_) => RendererBackend::NovaDx11,
+        other => panic!("invalid backend {other:?}"),
+    };
+    let lighting = match std::env::var("BMCBL_WORLD3D_TEST_LIGHTING").as_deref() {
+        Ok("vanilla") => LightingMode::Vanilla,
+        Ok("vibrant") => LightingMode::VibrantPreview,
+        Ok("night") | Err(_) => LightingMode::NightVision,
+        other => panic!("invalid lighting {other:?}"),
+    };
+    let settle = std::env::var_os("BMCBL_WORLD3D_TEST_SETTLE").is_some();
+    if std::env::var_os("GPUI_3D_GPU_TIMESTAMPS").is_some() {
+        tracing_subscriber::fmt()
+            .with_env_filter("gpui_3d::gpu_submission_trace=trace")
+            .with_ansi(false)
+            .without_time()
+            .try_init()
+            .expect("install GPU timing logger");
+    }
     let init = World3dEditorInit {
         world_key: World3dWorldKey::from_path(&world_path),
         world_path,
-        world_name: "DX11 streaming benchmark".into(),
+        world_name: "World3D streaming benchmark".into(),
         dimension: Dimension::Overworld,
-        spawn: Some([-108.0, 144.0, 178.0]),
+        spawn: Some([-190.5, 103.6, 144.5]),
         spawn_source: "fixed benchmark camera".into(),
         package_roots,
         owner: None,
@@ -160,20 +182,31 @@ fn streaming_editor_presents_while_moving() {
     let measured = Arc::new(AtomicBool::new(false));
     let observed = Arc::clone(&measured);
     gpui_platform::application_with_renderer_options(RendererOptions {
-        backend: RendererBackend::NovaDx11,
+        backend,
         fallback: RendererFallback::Disabled,
         power_preference: GpuPowerPreference::HighPerformance,
         frame_metrics: true,
         ..RendererOptions::default()
     })
+    .with_assets(crate::assets::asset_source::AppAssets)
+    .with_platform_default_font(gpui::DefaultFontConfig::system_family("Microsoft YaHei UI"))
     .run(move |cx| {
+        crate::utils::ui_thread::mark_event_loop_thread();
+        let mut i18n = crate::ui::state::i18n::I18n::new();
+        i18n.set_locale(crate::i18n::Locale::ZhCn);
+        assert!(i18n.clone().register_global().is_ok());
+        cx.set_global(i18n);
         cx.set_global(ThemeState::default());
-        let options = window_options(cx, "DX11 streaming benchmark".into());
+        crate::ui::components::input::init(cx);
+        let options = window_options(cx, "World3D streaming benchmark".into());
         let handle = cx
             .open_window(options, move |window, cx| {
                 window.set_frame_clock(FrameClock::fixed_fps(120).unwrap());
                 cx.new(|cx| {
                     let mut editor = World3dEditorView::new(init, window, cx);
+                    editor.set_lighting_mode(lighting, cx);
+                    editor.render_settings.resolution_scale = 1.0;
+                    editor.camera.view_distance = ((view_radius + 1) * 16).max(320) as f32;
                     editor.camera.speed = 60.0;
                     editor.navigation.set_camera(editor.camera);
                     editor.navigation.script_input(None, |_| {});
@@ -184,26 +217,50 @@ fn streaming_editor_presents_while_moving() {
             .expect("open native 3D editor");
         cx.activate(true);
         cx.spawn(async move |cx| {
-            let deadline = Instant::now() + Duration::from_secs(120);
+            let warming = Instant::now();
+            let deadline = warming + Duration::from_secs(if settle { 600 } else { 120 });
+            let mut next_log = warming;
             loop {
                 let ready = cx
                     .update(|cx| {
-                        handle.update(cx, |editor, _, _| {
-                            editor.chunk_meshes.len() >= 1056 && editor.scene_view.is_some()
+                        handle.update(cx, |editor, window, _| {
+                            let status = &editor.worker_status;
+                            let ready = editor.chunk_meshes.len() >= 1056 && editor.scene_view.is_some()
+                                && (!settle || (status.stream_idle && status.radius == view_radius
+                                    && status.generation == editor.stream_generation
+                                    && editor.dirty_sections.is_empty() && !editor.stream_scene_pending));
+                            if ready || Instant::now() >= next_log {
+                                next_log = Instant::now() + Duration::from_secs(15);
+                                let camera = editor.navigation.camera();
+                                let center = (camera.position[2] / 16.).floor() as i32;
+                                let reach = editor.chunk_meshes.keys().map(|(p, _)| center - p.z).max().unwrap_or(0);
+                                eprintln!("world3d window ready={ready} elapsed={:.2} backend={backend:?} mode={lighting:?} radius={view_radius} far={} forward={reach} stage={:?} scale={} columns={} meshed={} sections={} failed={} idle={} pending={} generation={}/{}",
+                                    warming.elapsed().as_secs_f64(), camera.view_distance, editor.stage_rect(window),
+                                    editor.render_settings.resolution_scale, status.loaded_chunks, status.meshed_chunks,
+                                    editor.chunk_meshes.len(), status.failed_chunks, status.stream_idle,
+                                    editor.dirty_sections.len(), status.generation, editor.stream_generation);
+                            }
+                            ready
                         })
                     })
                     .unwrap()
                     .unwrap();
-                if ready || Instant::now() >= deadline {
+                if ready {
                     break;
+                }
+                if Instant::now() >= deadline {
+                    eprintln!("world3d window warmup timeout");
+                    cx.update(|cx| cx.quit()).unwrap();
+                    return;
                 }
                 Timer::after(Duration::from_millis(50)).await;
             }
             let idle_owner = latest_owner_job();
             let idle_frames = presents();
             let idle = Instant::now();
-            Timer::after(Duration::from_secs(1)).await;
+            Timer::after(Duration::from_secs(3)).await;
             report_phase("idle", idle_owner, presents() - idle_frames, idle.elapsed());
+            eprintln!("world3d window movement_begin");
             let owner = latest_owner_job();
             let baseline = presents();
             let start = Instant::now();
@@ -228,7 +285,18 @@ fn streaming_editor_presents_while_moving() {
             let steady_owner = latest_owner_job();
             let steady_frames = presents();
             let steady = Instant::now();
+            // Motion clamps very long frame deltas. Follow the same route even when
+            // a stall means the camera needs longer than eight seconds.
             Timer::after(Duration::from_secs(8).saturating_sub(start.elapsed())).await;
+            while start.elapsed() < Duration::from_secs(30) {
+                let x = cx.update(|cx| handle.update(cx, |editor, _, _| {
+                    editor.navigation.camera().position[0]
+                })).unwrap().unwrap();
+                if x - initial_position[0] >= 479.0 {
+                    break;
+                }
+                Timer::after(Duration::from_millis(8)).await;
+            }
             let fps = presents().saturating_sub(baseline) as f64 / start.elapsed().as_secs_f64();
             report_phase(
                 "move_steady", steady_owner, presents() - steady_frames, steady.elapsed(),
@@ -249,6 +317,7 @@ fn streaming_editor_presents_while_moving() {
                 })
                 .unwrap()
                 .unwrap();
+            eprintln!("world3d window movement_end");
             let mut gaps = Vec::new();
             if let Some((id, baseline)) = owner {
                 let mut previous = None;
@@ -256,6 +325,12 @@ fn streaming_editor_presents_while_moving() {
                     .iter()
                     .filter(|sample| sample.outcome == GpuOwnerJobOutcome::Submitted)
                 {
+                    let p = &sample.phases;
+                    eprintln!("world3d window sample id={} start={} end={} kind={:?} wait={} fence={} sync={} buffer={} encode={} submit={} merged={} queue={} main_ns={}",
+                        sample.job_id, sample.started_at_us, sample.completed_at_us, sample.kind,
+                        sample.owner_blocking_wait_us, p.fence_wait_us, p.extension_resource_sync_us,
+                        p.extension_buffer_encode_us, p.extension_command_encode_us, p.backend_submit_us,
+                        sample.coalesced_count, sample.queue_wait_us.unwrap_or(0), sample.completed_main_pass_ns.unwrap_or(0));
                     if let Some(previous) = previous {
                         gaps.push(sample.completed_at_us.saturating_sub(previous) as f64 / 1000.);
                     }
@@ -334,6 +409,10 @@ fn streaming_editor_presents_while_moving() {
 /// user accounts, file associations and persisted preferences. No Release entry.
 #[cfg(debug_assertions)]
 pub(crate) fn native_interaction_fixture() -> anyhow::Result<()> {
+    if std::env::args_os().nth(2).as_deref() == Some(std::ffi::OsStr::new("--streaming")) {
+        streaming_editor_presents_while_moving();
+        return Ok(());
+    }
     use super::{World3dSelection, World3dTool};
     use crate::ui::state::i18n::I18n;
     use bedrock_world::world::{CreateOptions, FlatWorldPlan};

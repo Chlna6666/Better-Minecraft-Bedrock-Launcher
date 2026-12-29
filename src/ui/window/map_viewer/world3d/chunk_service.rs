@@ -3156,26 +3156,37 @@ fn load_batch_from_world(
         && !portal_culling_disabled()
     {
         let mut probes = cached_probes.unwrap_or_default();
-        for data in &chunks {
-            if !data.is_loaded {
-                continue;
+        // Column masks are independent. Join before walking portals so a worker
+        // never observes a partially built neighborhood or mutates the probe cache.
+        let preflight = |data: &ChunkData| {
+            if !data.is_loaded || cancel.as_ref().is_some_and(CancelFlag::is_cancelled) {
+                return None;
             }
             let masks = premesh_visibility_masks(data);
             let visibility = probe_visibility(masks.iter().map(|(&y, &mask)| (y, mask)));
-            // Reuse these decoded masks when collecting a deferred probe or
-            // retaining an omitted Section: never unpack the same palette twice.
-            preflight_masks.insert(data.pos, masks);
-            probes.insert(
-                data.pos,
-                Arc::new(World3dChunkProbe {
-                    pos: data.pos,
-                    min_y: data.pos.y_range(data.version).0,
-                    subchunks: BTreeMap::new(),
-                    visibility,
-                    state_version: None,
-                    storage_bytes: 0,
-                }),
-            );
+            let probe = Arc::new(World3dChunkProbe {
+                pos: data.pos,
+                min_y: data.pos.y_range(data.version).0,
+                subchunks: BTreeMap::new(),
+                visibility,
+                state_version: None,
+                storage_bytes: 0,
+            });
+            Some((probe, masks))
+        };
+        let workers = rayon::current_num_threads().min(4);
+        let prepared = if chunks.len() < 2 || workers == 1 {
+            chunks.iter().filter_map(preflight).collect::<Vec<_>>()
+        } else {
+            chunks
+                .par_iter()
+                .with_min_len(chunks.len().div_ceil(workers))
+                .filter_map(preflight)
+                .collect()
+        };
+        for (probe, masks) in prepared {
+            preflight_masks.insert(probe.pos, masks);
+            probes.insert(probe.pos, probe);
         }
         let hidden = super::visibility::hidden_render_band_keys(
             &probes,
@@ -3522,7 +3533,7 @@ impl Worker {
             .count();
         let target_columns = super::chunk_range::column_count(radius);
         ChunkServiceStatus {
-            #[cfg(test)]
+            #[cfg(any(test, all(windows, debug_assertions)))]
             stream_idle: false,
             generation: self.view.generation,
             dimension: self.view.dimension,
@@ -3738,17 +3749,22 @@ impl Worker {
                     self.last_face_ms, self.last_convert_ms, self.last_send_wait_ms,
                 )
             };
+            // A finished read may already contain the missing halo of
+            // this wave. Install it before building, without blocking on I/O.
+            let decoded = pending_batch.as_ref().and_then(|batch| batch.receiver.try_recv().ok());
             let ready = take_renderable_dirty_meshes(
                 &mut self.dirty_meshes,
                 self.view,
-                wave_size,
+                if decoded.is_some() { 0 } else { wave_size },
                 |pos| !self.lod_modes.contains_key(&pos),
             );
             let meshed = !ready.is_empty();
             if meshed {
                 self.mesh_targets(tx, &ready, MeshTargetScope::ChangedOnly);
             }
-            if let Ok(command) = commands.try_recv() {
+            // Once received, a decoded batch must go through the edit /
+            // lighting barrier below before reacting to a newer command.
+            if decoded.is_none() && let Ok(command) = commands.try_recv() {
                 return Some(command);
             }
             let mesh_time = mesh_started.elapsed();
@@ -3759,7 +3775,7 @@ impl Worker {
                 }
                 break;
             };
-            let result = match pending.receiver.try_recv() {
+            let result = match decoded.map(Ok).unwrap_or_else(|| pending.receiver.try_recv()) {
                 Ok((loaded, elapsed)) => BatchWait::Loaded(loaded, elapsed),
                 Err(TryRecvError::Empty) if meshed => continue,
                 Err(TryRecvError::Empty) => pending.wait(commands),
@@ -3823,7 +3839,7 @@ impl Worker {
                         let deferred = chunk.blocks.is_none() && lazy_mesh_column(pos, self.view);
                         self.deferred_bands
                             .extend(chunk.unexpanded_bands.iter().map(|&band| (pos, band)));
-                        self.cache.insert(pos, chunk);
+                        self.install_column(pos, chunk);
                         self.missing.remove(&pos);
                         self.failed_positions.remove(&pos);
                         if deferred {
@@ -4234,6 +4250,22 @@ impl Worker {
         }
     }
 
+    // The boundary and light solver read cached columns, including those
+    // whose own mesh is deferred. Only columns already built without this
+    // input need repair. The dirty set coalesces a whole arriving wave.
+    fn install_column(&mut self, pos: ChunkPos, chunk: CachedChunk) {
+        self.cache.insert(pos, chunk);
+        for (dx, dz) in CHUNK_NEIGHBOR_OFFSETS {
+            let adjacent = ChunkPos { x: pos.x + dx, z: pos.z + dz, ..pos };
+            if !self.lod_modes.contains_key(&adjacent) || self.deferred_columns.contains(&adjacent) {
+                continue;
+            }
+            if dx == 0 || dz == 0 || self.lighting.is_lit() {
+                self.dirty_meshes.insert(adjacent);
+            }
+        }
+    }
+
     fn mark_neighbor_meshes(&mut self, pos: ChunkPos) {
         let neighbors =
             mesh_target_positions(&[pos], MeshTargetScope::WithNeighbors, |_, neighbor| {
@@ -4610,13 +4642,7 @@ impl Worker {
         // neighbors. Models and edit invalidations can affect geometry beyond this range.
         let mut partial_bands = HashMap::<ChunkPos, Vec<(i32, i32)>>::new();
         let light_started = Instant::now();
-        let lighting_is_lit = self.lighting.is_lit();
-        let light_fields = targets
-            .iter()
-            .copied()
-            .filter(|_| lighting_is_lit)
-            .map(|pos| (pos, self.build_lighting(pos)))
-            .collect::<HashMap<_, _>>();
+        let light_fields = self.build_light_fields(&targets);
         if trace && light_started.elapsed() >= Duration::from_millis(1) {
             let reused = light_fields
                 .iter()
@@ -4877,6 +4903,20 @@ impl Worker {
                 };
                 (column, section_priority(*pos, *section_y, self.view))
             });
+            if scope == MeshTargetScope::ChangedOnly && batch.len() > 1 {
+                // Publish the nearest visible band of each column before
+                // sending the remaining vertical stack. Preserve camera and
+                // terrain-focus priority within each wave.
+                let mut first = FxHashSet::default();
+                let mut front = 0;
+                for i in 0..pending_sections.len() {
+                    let (pos, band, _, _) = &pending_sections[i];
+                    if !hidden_bands.contains(&(*pos, *band)) && first.insert(*pos) {
+                        pending_sections[front..=i].rotate_right(1);
+                        front += 1;
+                    }
+                }
+            }
             for (&pos, light) in &light_fields {
                 if let Ok(light) = light {
                     self.light_fields.insert(pos, light.clone());
@@ -5069,41 +5109,15 @@ impl Worker {
                 "world3d deferred_meshes_retained gen={generation} sections={retained_deferred}"
             );
         }
-        // Only successfully completed columns participate in boundary reconciliation.
-        // Track unordered neighbour PAIRS rather than columns: a column can gain a
-        // new neighbour long after it was first meshed, including after an unload.
-        // Each pair is reconciled once until either column is invalidated or unloaded.
-        let completed_now = completions
-            .iter()
-            .map(|completion| completion.pos)
-            .collect::<HashSet<_>>();
-        for pos in completed_now.iter().copied() {
+        // Completion certifies the edge for local edits. Both builders
+        // already saw every cached neighbour, even if they ran in separate
+        // waves. Scheduling another remesh here would repeat the same work.
+        for completion in &completions {
+            let pos = completion.pos;
             for (dx, dz) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
-                let neighbour = ChunkPos {
-                    x: pos.x + dx,
-                    z: pos.z + dz,
-                    ..pos
-                };
-                // A retained mesh of an UNLOADED column must not count: the
-                // strong revisit cache intentionally outlives active scenes.
-                let completed_together = completed_now.contains(&neighbour);
-                // Co-meshed columns still belong to the builder until the
-                // completed batch is returned below. They are not unloaded.
-                if !completed_together && !self.cache.contains_key(&neighbour) {
-                    continue;
-                }
-                let neighbour_meshed = completed_together
-                    || self
-                        .published_sections
-                        .range((neighbour, i32::MIN)..=(neighbour, i32::MAX))
-                        .any(|(_, mesh)| mesh.strong_count() > 0);
-                if neighbour_meshed
-                    && record_boundary_pair(&mut self.boundary_pairs, pos, neighbour)
-                    && !completed_together
-                {
-                    // The previously meshed neighbour may still have an exposed
-                    // seam built while this column was absent.
-                    self.dirty_meshes.insert(neighbour);
+                let neighbour = ChunkPos { x: pos.x + dx, z: pos.z + dz, ..pos };
+                if self.cache.contains_key(&neighbour) || self.probe_stash.contains_key(&neighbour) {
+                    record_boundary_pair(&mut self.boundary_pairs, pos, neighbour);
                 }
             }
         }
@@ -6004,7 +6018,7 @@ impl Worker {
         }
         if !self.cache.contains_key(&pos) {
             if let Some(chunk) = self.load_chunk(pos)? {
-                self.cache.insert(pos, chunk);
+                self.install_column(pos, chunk);
                 self.missing.remove(&pos);
             } else {
                 self.missing.insert(pos);
@@ -6421,6 +6435,7 @@ fn premesh_visibility_masks_for_sections<'a>(
             masks.insert(y, [u64::MAX; 64]);
             continue;
         }
+        let storage = storage.scan();
         let mut mask = [0u64; 64];
         for local_y in 0u8..16 {
             for local_z in 0u8..16 {
@@ -7185,7 +7200,7 @@ fn run_worker(
         if resume {
             pending = worker.stream(&events, &commands, &mut pending_batch);
             stream_idle = pending.is_none();
-            #[cfg(test)]
+            #[cfg(any(test, all(windows, debug_assertions)))]
             if stream_idle && std::env::var_os("BMCBL_WORLD3D_TEST_SETTLE").is_some() {
                 let mut status = worker.status();
                 status.stream_idle = true;

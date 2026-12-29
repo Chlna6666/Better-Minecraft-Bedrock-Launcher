@@ -399,6 +399,7 @@ impl EffectScene {
                 }
                 (published.len() == pass_count).then_some(published)
             } else { None };
+            let generated_geometry = generated.is_some();
             let (commands, run_plans) = if let Some((commands, plan)) = generated {
                 ([commands, Arc::default()], [plan, None])
             } else if let Some(streams) = compact {
@@ -471,6 +472,14 @@ impl EffectScene {
             });
             opaque_plan.sampled_table = sampled_table;
             opaque_plan.run_plan = opaque_runs;
+            if crate::gpu_submission_trace::enabled() && device.gpu_work_timestamps_supported()
+                && self.scene.gpu_batch_id != 0 && generated_geometry
+            {
+                opaque_plan.gpu_work_tag = Some(gfx_core::GpuTimestampTag {
+                    batch_id: self.scene.gpu_batch_id,
+                    stage: gfx_core::GpuTimestampStage::DrawIndirect,
+                });
+            }
             let surface = msaa.map_or(self.targets.surface.view, |m| m.surface.view);
             if deferred {
                 opaque_plan.color_attachments = Arc::from([opaque_plan.target, surface, self.targets.albedo.view]);

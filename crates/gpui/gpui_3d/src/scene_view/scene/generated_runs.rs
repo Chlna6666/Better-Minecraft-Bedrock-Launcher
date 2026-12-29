@@ -24,6 +24,8 @@ pub(super) struct GeneratedRuns {
     key: Option<(u64, u64, BufferId)>,
     commands: Arc<[RenderCommand]>,
     lengths: Vec<u32>,
+    // Dense DX12 runs can span several consecutive indexed records.
+    segments: Vec<u32>,
     plan: Option<Arc<DrawRunPlan>>,
     // A different view (sun cascade) can use the same page groups with
     // its own frame constants, cull results and indirect output.
@@ -39,6 +41,8 @@ pub(super) struct GeneratedRuns {
     indices: Vec<[u32; STATES]>,
     groups: Vec<Group>,
     links: Vec<u32>,
+    pub(super) blend_frustum: Option<CommandFrustum>,
+    visible_blends: Vec<usize>,
     order: [Vec<usize>; STATES],
 }
 
@@ -50,6 +54,7 @@ impl SceneResources {
             || self.batches.len() < 4096
             || self.shared_draw_slots != Some(culling.slot_binding())
             || self.native_command_sources.len() != self.batches.len()
+            || self.draw_resource_keys.len() != self.batches.len()
             || !native_command_pruning_enabled()
         {
             return None;
@@ -84,12 +89,19 @@ impl SceneResources {
         // Camera motion cannot invalidate opaque group membership.
         let key = (self.command_revision, renderer.pipeline_revision, arguments);
         let mut upload = None;
-        if self.generated_runs.key != Some(key) {
+        // Keep a coarse guard band so translation does not force a new
+        // CPU permutation every frame. GPU culling remains exact.
+        let frustum = self.prepared.command_frustum(16.0);
+        let same_stream = self.generated_runs.key == Some(key);
+        if !same_stream || (!self.blended_order().is_empty()
+            && self.generated_runs.blend_frustum.as_ref().is_none_or(|old| !old.covers(&frustum)))
+        {
             let mut runs = std::mem::take(&mut self.generated_runs);
             // Only consecutive revisions can use the delta. A skipped
             // capture or a new pipeline needs a complete regroup.
-            let blends_only = self.blend_only_command_change
-                && runs.key == Some((key.0.wrapping_sub(1), key.1, key.2));
+            let blends_only = same_stream || (self.blend_only_command_change
+                && runs.key == Some((key.0.wrapping_sub(1), key.1, key.2)));
+            runs.blend_frustum = Some(frustum);
             runs.key = None;
             let result = runs.rebuild(device, self, renderer, arguments, base, blends_only, compact_limit);
             self.generated_runs = runs;
@@ -117,6 +129,21 @@ impl SceneResources {
         self.generated_runs.key = Some(key);
         Ok(Some(output))
     }
+}
+
+// Each draw carries its own array indices. A missing channel is never
+// sampled, so it need not break an otherwise identical texture-page run.
+fn compatible_layers(scene: &SceneResources, head: usize, next: usize) -> bool {
+    let a = scene.draw_resource_keys[head];
+    let b = scene.draw_resource_keys[next];
+    if a.mesh != b.mesh || a.shadow != b.shadow || a.visible_instances != b.visible_instances {
+        return false;
+    }
+    let (Some(bound), Some(required)) = (a.layers, b.layers) else { return false };
+    let material = &scene.prepared.draws[next].material;
+    (bound[0] == required[0] || material.albedo_texture.is_none())
+        && (bound[1] == required[1] || material.normal_texture.is_none())
+        && (bound[2] == required[2] || material.metallic_roughness_texture.is_none())
 }
 
 fn raster_state(source: NativeCommandSource) -> usize {
@@ -166,11 +193,12 @@ fn command(
     indices: Option<IndexBufferBinding>,
 ) -> RenderCommand {
     let bind_groups = bind_group_list([binding]);
-    let mut offset = slot as u64 * ARGUMENT_STRIDE;
+    let offset = if multi {
+        base as u64 * ARGUMENT_STRIDE + (slot - base) as u64 * 32
+    } else {
+        slot as u64 * ARGUMENT_STRIDE
+    };
     if let Some(index_buffer) = indices {
-        if multi {
-            offset += (slot - base) as u64 * 4;
-        }
         RenderCommand::DrawIndexedIndirect(gfx_core::DrawIndexedIndirectCommand {
             pipeline,
             bind_groups,
@@ -237,11 +265,21 @@ impl GeneratedRuns {
         if self.plan.is_none() {
             return Ok(None);
         }
-        Ok(Some(Arc::new(DrawRunPlan::from_representatives(
+        Ok(Some(Arc::new(DrawRunPlan::from_dx12_records(
             commands,
-            self.lengths[..self.opaque_commands].to_vec(),
+            self.native_lengths(self.opaque_commands),
             limit,
         )?)))
+    }
+
+    fn native_lengths(&self, count: usize) -> Vec<u32> {
+        if self.rows[8] == 0 {
+            vec![1; count]
+        } else if self.segments.is_empty() {
+            self.lengths[..count].to_vec()
+        } else {
+            self.segments[..count].iter().map(|word| word >> 20).collect()
+        }
     }
 
     fn rebuild(
@@ -261,28 +299,40 @@ impl GeneratedRuns {
         if blends.len() != count - opaque {
             return Ok(false);
         }
+        // A rejected row cannot contribute to the image but can split a
+        // compatible run on either side. Keep the exact relative order of
+        // survivors. The GPU still tests the current view and occlusion.
+        let frustum = self.blend_frustum.as_ref().expect("anchored view");
+        self.visible_blends.clear();
+        self.visible_blends.extend(blends.iter().copied().filter(|&index| {
+            let draw = &scene.prepared.draws[opaque + index];
+            draw.pixel_offset != crate::Vec2::ZERO || draw.depth_bias != 0.0
+                || frustum.includes(draw.bounds)
+        }));
         let mut commands = Vec::with_capacity(self.commands.len().max(self.groups.len()));
         self.links.resize(opaque, END);
         let sources = &scene.native_command_sources;
-        // Native multi-draw requires a uniform stride across the ordered
-        // stream. Retain the 16-byte ABI for unusually large individual meshes.
-        let indexed_stream = multi
-            && if blends_only {
-                self.rows[8] != 0
-            } else {
-                sources
-                    .iter()
-                    .all(|source| source.max_indices <= INDEX_COUNT)
-            };
-        // Indexed multi-draw consumes individual meshes. Otherwise the GPU
-        // concatenates up to MAX_RUN visible triangle lists per command.
+        // Keep one draw kind for the entire native stream. Splitting
+        // after gathering lets a single large mesh retain indexed rendering.
+        let mode = if !multi {
+            0
+        } else if blends_only {
+            self.rows[8]
+        } else {
+            let mode = ordered_mode(sources.iter().map(|s| s.max_indices), base, compact_limit);
+            // Large deferred captures reuse the same plan for shadow cascades.
+            // Above 64K rows, staging additional indexed records cost more
+            // than vertex reuse saved in paired MRT/cascade measurements.
+            if mode == 2 && renderer.deferred() && count > 65_536 { 0 } else { mode }
+        };
+        let indexed_stream = mode == 1;
+        let segmented = mode == 2;
         let dense = multi && !indexed_stream;
         let limit = if indexed_stream { compact_limit as usize } else { MAX_RUN };
-        // A non-indexed multi-draw stream never reads the shared quad
-        // buffer. Allocate it only on the first compatible revision.
-        if (!multi || indexed_stream) && self.indices_buffer.is_none() {
+        if (!multi || mode != 0) && self.indices_buffer.is_none() {
             self.indices_buffer = Some(create_quad_indices(device, scene.backend)?);
         }
+        self.segments.truncate(if blends_only { self.opaque_commands } else { 0 });
         if blends_only {
             self.rows.truncate(self.opaque_bytes);
             if multi {
@@ -368,25 +418,25 @@ impl GeneratedRuns {
                                 indexed_stream,
                             )
                         } else {
-                            let ids = std::iter::from_fn(|| {
-                                if next == END {
-                                    return None;
-                                }
-                                let id = next;
-                                next = self.links[id as usize];
-                                Some(id)
-                            });
-                            take_run(ids, &mut self.rows, base, |i| sources[i].max_indices)
+                            take_opaque_run(&self.links, &mut next, &mut self.rows, base, |i| {
+                                sources[i].max_indices
+                            })
                         };
                         self.casters.push(first);
                         commands.push(command(
                             pipeline,
                             group.binding,
                             arguments,
-                            if dense { base + commands.len() } else { slot },
+                            if segmented {
+                                segment_slot(&self.rows, slot, base, sources, &mut self.segments)
+                            } else if dense {
+                                base + commands.len()
+                            } else {
+                                slot
+                            },
                             base,
                             multi,
-                            self.indices_buffer.filter(|_| indexed),
+                            self.indices_buffer.filter(|_| indexed || segmented),
                         ));
                     }
                 }
@@ -403,7 +453,8 @@ impl GeneratedRuns {
         }
         // Only adjacent equal-state translucent rows can share a draw.
         // Stable GPU compaction preserves the painter permutation.
-        let mut tail = blends;
+        let count = opaque + self.visible_blends.len();
+        let mut tail = self.visible_blends.as_slice();
         let mut transparent_pipelines = [None; 3];
         while let Some(&head) = tail.first() {
             let first = opaque + head;
@@ -421,7 +472,8 @@ impl GeneratedRuns {
             let mut length = 1;
             while length < tail.len().min(limit) {
                 let i = opaque + tail[length];
-                if scene.draw_resources[i] != binding || sources[i].face != source.face {
+                if sources[i].face != source.face || (scene.draw_resources[i] != binding
+                    && !compatible_layers(scene, first, i)) {
                     break;
                 }
                 length += 1;
@@ -443,20 +495,29 @@ impl GeneratedRuns {
                 pipeline,
                 binding,
                 arguments,
-                if dense { base + commands.len() } else { slot },
+                if segmented {
+                    segment_slot(&self.rows, slot, base, sources, &mut self.segments)
+                } else if dense {
+                    base + commands.len()
+                } else {
+                    slot
+                },
                 base,
                 multi,
-                self.indices_buffer.filter(|_| indexed),
+                self.indices_buffer.filter(|_| indexed || segmented),
             ));
             tail = &tail[length..];
         }
         let count = if multi {
             debug_assert_eq!(self.rows.len(), 16 + count * 4);
-            self.rows[8] = u8::from(indexed_stream);
+            self.rows[8] = mode;
             self.rows[4..8].copy_from_slice(&(base as u32).to_le_bytes());
             if dense {
                 self.rows[12..16].copy_from_slice(&(count as u32).to_le_bytes());
                 append_run_ranges(&mut self.rows, &self.lengths);
+                for word in &self.segments {
+                    self.rows.extend_from_slice(&word.to_le_bytes());
+                }
             }
             self.rows.resize(self.rows.len().next_multiple_of(16), 0);
             if dense { commands.len() as u32 } else { count as u32 }
@@ -479,10 +540,10 @@ impl GeneratedRuns {
             );
         }
         self.commands = commands.into();
-        self.plan = if indexed_stream {
-            Some(Arc::new(DrawRunPlan::from_representatives(
+        self.plan = if multi {
+            Some(Arc::new(DrawRunPlan::from_dx12_records(
                 &self.commands,
-                self.lengths.clone(),
+                self.native_lengths(self.commands.len()),
                 compact_limit,
             )?))
         } else {
@@ -490,6 +551,47 @@ impl GeneratedRuns {
         };
         Ok(true)
     }
+}
+
+// Mode 1 has one indexed record per mesh. For larger meshes reserve
+// enough room even for a camera permutation of all singletons. Combining
+// adjacent rows can only lower the sum of rounded-up record counts.
+fn ordered_mode(capacities: impl Iterator<Item = u32>, base: usize, limit: u32) -> u8 {
+    let mut records = 0usize;
+    let mut largest = 0;
+    for capacity in capacities {
+        largest = largest.max(capacity);
+        records += capacity.div_ceil(INDEX_COUNT).max(1) as usize;
+    }
+    if largest <= INDEX_COUNT {
+        1
+    } else if records <= base
+        && largest <= i32::MAX as u32 / MAX_RUN as u32
+        && (largest * MAX_RUN as u32).div_ceil(INDEX_COUNT) <= limit
+    {
+        2
+    } else {
+        0
+    }
+}
+
+// The culler reserves at most 262144 output records. Each run spans at
+// most ceil(i32::MAX / INDEX_COUNT) records, fitting the upper 12 bits.
+fn segment_slot(
+    rows: &[u8],
+    slot: usize,
+    base: usize,
+    sources: &[NativeCommandSource],
+    segments: &mut Vec<u32>,
+) -> usize {
+    let first = segments.last().map_or(0, |word| (word & 0xfffff) + (word >> 20));
+    let capacity = rows[16 + (slot - base) * 4..].as_chunks::<4>().0.iter()
+        .map(|&id| sources[u32::from_le_bytes(id) as usize].max_indices)
+        .sum::<u32>();
+    let count = capacity.div_ceil(INDEX_COUNT).max(1);
+    debug_assert!(first + count <= base as u32 && count < 4096);
+    segments.push(first | (count << 20));
+    base + first as usize
 }
 
 // One word per command follows the logical IDs. The low 24 bits hold
@@ -505,7 +607,7 @@ fn append_run_ranges(rows: &mut Vec<u8>, lengths: &[u32]) {
 }
 
 // The compute pass gathers scattered source records into this exact order.
-// The backend can then stage the whole stream in one contiguous dispatch.
+// The backend can then issue adjacent records without repacking them.
 fn take_ordered(
     links: &[u32],
     next: &mut u32,
@@ -528,6 +630,35 @@ fn take_ordered(
 // output range. The DX11 pool has at most 131072 logical slots.
 const MAX_RUN: usize = 128;
 const CONTINUATION: u32 = 1 << 31;
+
+// DX11 needs a continuation row for the fifth indexed argument word.
+// Once a run is indexable, close it before the next mesh would force the
+// entire prefix back to six independent vertex invocations per quad.
+fn take_opaque_run(
+    links: &[u32],
+    next: &mut u32,
+    rows: &mut Vec<u8>,
+    base: usize,
+    capacity: impl Fn(usize) -> u32,
+) -> (usize, bool) {
+    let mut count = 0;
+    let mut total = 0u32;
+    let ids = std::iter::from_fn(|| {
+        if *next == END {
+            return None;
+        }
+        let id = *next;
+        let sum = total.saturating_add(capacity(id as usize));
+        if count >= 5 && total <= INDEX_COUNT && sum > INDEX_COUNT {
+            return None;
+        }
+        *next = links[id as usize];
+        total = sum;
+        count += 1;
+        Some(id)
+    });
+    take_run(ids, rows, base, &capacity)
+}
 
 fn take_run(
     ids: impl Iterator<Item = u32>,
@@ -563,6 +694,16 @@ fn take_run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_mesh_keeps_indexing_only_with_room_for_every_segment() {
+        let capacities = [6, INDEX_COUNT + 6, INDEX_COUNT * 2];
+        assert_eq!(ordered_mode(capacities.into_iter(), 5, 1024), 2);
+        assert_eq!(ordered_mode(capacities.into_iter(), 4, 1024), 0);
+        assert_eq!(ordered_mode(capacities.into_iter(), 5, 2), 0);
+        assert_eq!(ordered_mode([INDEX_COUNT].into_iter(), 1, 1024), 1);
+        assert_eq!(ordered_mode([u32::MAX].into_iter(), 65536, 65536), 0);
+    }
 
     #[test]
     fn dense_draws_keep_source_order_and_disjoint_span_storage() {
@@ -601,6 +742,18 @@ mod tests {
         assert_eq!(next, END);
         assert_eq!(lengths, [3, 1]);
         assert_eq!(rows[16..], [2u32, 0, 3, 1].map(u32::to_le_bytes).concat());
+    }
+
+    #[test]
+    fn opaque_runs_preserve_the_first_mesh_after_an_index_split() {
+        let links = [1, 2, 3, 4, 5, 6, END];
+        let mut rows = vec![0; 16];
+        let mut next = 0;
+        let capacity = |i| if i == 5 { INDEX_COUNT } else { 6 };
+        assert_eq!(take_opaque_run(&links, &mut next, &mut rows, 4096, capacity), (4096, true));
+        assert_eq!(next, 5);
+        assert_eq!(take_opaque_run(&links, &mut next, &mut rows, 4096, capacity), (4098, false));
+        assert_eq!(next, END);
     }
 
     #[test]

@@ -14,7 +14,7 @@ impl World3dEditorView {
         }
         color.into()
     }
-    fn set_lighting_mode(&mut self, lighting: LightingMode, cx: &mut Context<Self>) {
+    pub(super) fn set_lighting_mode(&mut self, lighting: LightingMode, cx: &mut Context<Self>) {
         if self.render_settings.lighting == lighting {
             return;
         }

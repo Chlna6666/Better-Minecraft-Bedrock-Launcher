@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn sky_frontier_matches_exhaustive_relaxation() {
     let mut seed = 73u32;
-    for size in [[1, 29, 1], [7, 1, 6], [1, 5, 11], [7, 23, 6]] {
+    for size in [[1, 29, 1], [7, 1, 6], [1, 5, 11], [7, 23, 6], [48, 11, 3]] {
         let [w, h, d] = size;
         for _ in 0..12 {
             let cells: Vec<_> = (0..w * h * d)

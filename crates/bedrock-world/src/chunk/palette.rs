@@ -71,7 +71,67 @@ impl PackedPaletteIndices {
     }
 }
 
+/// Short-lived lookup for a full subchunk pass. The stored palette stays compressed.
+pub struct PaletteScan<'a> {
+    source: &'a BlockPalette,
+    indices: Option<Cow<'a, [u16]>>,
+}
+
+impl<'a> PaletteScan<'a> {
+    /// Returns the original palette entries without copying their NBT data.
+    #[must_use]
+    pub fn states(&self) -> &'a [BlockState] {
+        &self.source.states
+    }
+
+    /// Looks up a cell with the same missing-index semantics as the source palette.
+    #[must_use]
+    #[inline]
+    pub fn index_at(&self, x: u8, y: u8, z: u8) -> Option<u16> {
+        if x >= 16 || y >= 16 || z >= 16 {
+            return None;
+        }
+        let index = block_storage_index(x, y, z);
+        match &self.indices {
+            Some(indices) => indices.get(index).copied(),
+            None => self.source.index_by_storage_index(index),
+        }
+    }
+}
+
 impl BlockPalette {
+    /// Prepares repeated lookups for a full pass. Uniform and unpacked layers borrow
+    /// their indices. For sparse lookups use the palette directly.
+    #[must_use]
+    pub fn scan(&self) -> PaletteScan<'_> {
+        let indices = self.surface_indices().or_else(|| {
+            if self.indices.is_some() {
+                // A partial override takes priority over packed cells where present.
+                return None;
+            }
+            let packed = self.packed_indices.as_ref()?;
+            if packed.bits_per_block == 0 {
+                return Some(Cow::Borrowed(&[0_u16; 4096][..]));
+            }
+            // Invalid words must only obscure the affected cells. Fall back to
+            // individual checked lookups instead of discarding the whole layer.
+            if packed.palette_len == 0 {
+                return None;
+            }
+            super::subchunk::indices::unpack(
+                &packed.bytes,
+                packed.bits_per_block,
+                packed.palette_len,
+            )
+            .ok()
+            .map(Cow::Owned)
+        });
+        PaletteScan {
+            source: self,
+            indices,
+        }
+    }
+
     #[must_use]
     /// Creates a palette backed by already unpacked block indices.
     pub fn with_unpacked_indices(
@@ -147,4 +207,41 @@ pub(crate) struct BlockStatePaletteEntry<'chunk> {
     pub(crate) state: &'chunk BlockState,
     /// Storage layer containing the block state.
     pub(crate) storage_index: usize,
+}
+
+#[cfg(test)]
+mod scan_tests {
+    use super::*;
+
+    #[test]
+    fn scan_matches_random_lookup_including_invalid_cells() {
+        for (bits, len) in [(0, 1), (1, 2), (3, 7), (4, 16), (8, 0), (16, 500)] {
+            let mut palette = BlockPalette {
+                states: Vec::new(),
+                indices: None,
+                packed_indices: Some(PackedPaletteIndices {
+                    bytes: Bytes::from(
+                        (0..8192)
+                            .map(|i| u8::try_from(i % 251).unwrap())
+                            .collect::<Vec<_>>(),
+                    ),
+                    bits_per_block: bits,
+                    palette_len: len,
+                }),
+                counts: None,
+            };
+            let scan = palette.scan();
+            for x in 0..=16 {
+                for y in 0..=16 {
+                    for z in 0..=16 {
+                        assert_eq!(scan.index_at(x, y, z), palette.index_at(x, y, z));
+                    }
+                }
+            }
+            palette.indices = Some(vec![42]);
+            let scan = palette.scan();
+            assert_eq!(scan.index_at(0, 0, 0), Some(42));
+            assert_eq!(scan.index_at(0, 1, 0), palette.index_at(0, 1, 0));
+        }
+    }
 }

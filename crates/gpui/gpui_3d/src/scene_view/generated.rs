@@ -220,6 +220,36 @@ fn prefer_grouped_row_reservation(source: &VoxelMeshSource, row_groups: Option<u
         && source.exposed_cube_faces.saturating_mul(2) >= source.occupied_cube_cells
 }
 
+// Greedy faces have one packed tint and binary corner positions. Reuse
+// corner 1's duplicate tint word for three corners and exact UV gradients.
+// Non-binary UVs retain the original four-term shader calculation.
+fn greedy_attributes(face: &VoxelFaceTemplate) -> u32 {
+    let mut bits = 0u32;
+    let mut gradients = [0i32; 4];
+    let mut exact = true;
+    for (i, vertex) in face.vertices.iter().enumerate() {
+        let p = vertex.position;
+        let xyz = p.x as u32 | ((p.y as u32) << 1) | ((p.z as u32) << 2);
+        bits |= xyz << (3 * i);
+        let u = if face.neighbour[0] != 0 { p.z } else { p.x };
+        let v = if face.neighbour[1] != 0 { p.z } else { p.y };
+        for (axis, uv) in [vertex.uv.x, vertex.uv.y].into_iter().enumerate() {
+            exact &= uv == 0.0 || uv == 1.0;
+            if uv == 1.0 {
+                gradients[axis] += if u == 1.0 { 1 } else { -1 };
+                gradients[axis + 2] += if v == 1.0 { 1 } else { -1 };
+            }
+        }
+    }
+    if exact {
+        for (i, value) in gradients.into_iter().enumerate() {
+            bits |= ((value + 4) as u32) << (12 + 4 * i);
+        }
+        bits |= 1 << 28;
+    }
+    bits
+}
+
 fn encode(source: &VoxelMeshSource) -> (Vec<u8>, Vec<u32>, bool, bool) {
     // Two 112-byte header records allow every generated Section to be
     // addressed by one GPU template-record index, without per-Mesh BindGroups.
@@ -277,14 +307,19 @@ fn encode(source: &VoxelMeshSource) -> (Vec<u8>, Vec<u32>, bool, bool) {
         ] {
             bytes.extend(value.to_le_bytes());
         }
-        for vertex in face.vertices {
+        for (corner, vertex) in face.vertices.iter().enumerate() {
             for value in [vertex.position.x, vertex.position.y, vertex.position.z] {
                 bytes.extend(value.to_le_bytes());
             }
             let color = vertex.color.iter().enumerate().fold(0u32, |word, (i, c)| {
                 word | ((c * 255.0).round() as u32) << (8 * i)
             });
-            bytes.extend(color.to_le_bytes());
+            let word = if greedy_face && corner == 1 {
+                greedy_attributes(face)
+            } else {
+                color
+            };
+            bytes.extend(word.to_le_bytes());
             bytes.extend(vertex.uv.x.to_le_bytes());
             bytes.extend(vertex.uv.y.to_le_bytes());
         }
@@ -322,6 +357,46 @@ mod row_meshing_algorithm_tests {
         let (encoded, _, has_greedy, row_safe) = encode(&source);
         assert!(has_greedy && row_safe);
         assert!(encoded.len() >= 224 + 6 * 112);
+    }
+
+    #[test]
+    fn packed_corners_preserve_winding_and_rotated_uv_gradients() {
+        let source = crate::voxel_mesh::tests::source();
+        for template in source.templates.iter() {
+            let mut face = template.clone();
+            for _ in 0..4 {
+                let bits = greedy_attributes(&face);
+                assert_ne!(bits & (1 << 28), 0);
+                for (i, vertex) in face.vertices.iter().enumerate() {
+                    let xyz = (bits >> (3 * i)) & 7;
+                    assert_eq!(
+                        vertex.position,
+                        crate::Vec3::new((xyz & 1) as f32, ((xyz >> 1) & 1) as f32, (xyz >> 2) as f32)
+                    );
+                }
+                for axis in 0..4 {
+                    let expected = face.vertices.iter().map(|vertex| {
+                        let p = vertex.position;
+                        let tangent = match (axis < 2, face.neighbour) {
+                            (true, [0, _, _]) => p.x,
+                            (false, [_, 0, _]) => p.y,
+                            _ => p.z,
+                        };
+                        let uv = if axis % 2 == 0 { vertex.uv.x } else { vertex.uv.y };
+                        uv * (tangent - 0.5)
+                    }).sum::<f32>();
+                    let lane = (bits >> (12 + 4 * axis)) & 15;
+                    assert_eq!(lane as f32 * 0.5 - 2.0, expected);
+                }
+                for vertex in &mut face.vertices {
+                    let uv = vertex.uv;
+                    vertex.uv.x = 1.0 - uv.y;
+                    vertex.uv.y = uv.x;
+                }
+            }
+            face.vertices[0].uv.x = 0.125;
+            assert_eq!(greedy_attributes(&face) & (1 << 28), 0);
+        }
     }
 
     #[test]
@@ -1122,14 +1197,19 @@ fn create_many_with_options(
         .unwrap_or(0.0);
     // One native upload submission covers every Section's mesher inputs;
     // per-Section write batches would each cost a full command submission.
-    let staging_writes = pending
-        .iter()
-        .flat_map(|mesh| mesh.staging.iter())
+    // Different input slots use distinct buffers. Submit each slot in
+    // allocation order so adjacent writes share a destination transition.
+    let mut staging_writes = (0..pending[0].staging.len())
+        .flat_map(|slot| pending.iter().map(move |mesh| &mesh.staging[slot]))
         .map(|write| BufferWrite {
             descriptor: write.descriptor,
             data: &write.data,
         })
         .collect::<Vec<_>>();
+    let mut contiguous = Vec::new();
+    if arena.as_ref().is_some_and(|(_, _, _, backend)| *backend == BackendKind::Dx11) {
+        super::uploads::coalesce_adjacent(&mut staging_writes, &mut contiguous);
+    }
     if !staging_writes.is_empty() {
         // The native upload may still be using the shared resident template
         // and argument pages after the host buffer-write API returns.

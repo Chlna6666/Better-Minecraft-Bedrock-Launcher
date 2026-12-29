@@ -3,6 +3,29 @@ use gfx_core::BufferWriteDescriptor;
 
 #[test]
 #[ignore = "requires D3D12 hardware with a COPY queue"]
+fn fresh_storage_and_resident_patches_join_before_readback() {
+    let mut device = Dx12Device::new(&gfx_core::DeviceDescriptor::default()).unwrap();
+    let resident = buffer(&mut device, MemoryLocation::GpuOnly);
+    let input = device.create_buffer(&BufferDescriptor {
+        label: None,
+        size: 65536,
+        usage: BufferUsage::STORAGE | BufferUsage::COPY_DST,
+        memory_location: MemoryLocation::GpuOnly,
+    }).unwrap();
+    let transfer = device.async_transfer.as_ref().unwrap().next_fence_value;
+    let bytes = vec![5; 32768];
+    device.upload_buffer_batch([
+        write(input, 0, &bytes), write(resident, 0, &[9; 16]), write(input, 32768, &bytes),
+    ]).unwrap();
+    assert_eq!(device.async_transfer.as_ref().unwrap().next_fence_value, transfer + 1);
+    device.upload_buffer_batch([write(input, 8, &[7; 8])]).unwrap();
+    assert_eq!(device.async_transfer.as_ref().unwrap().next_fence_value, transfer + 1);
+    assert_eq!(read(&mut device, input), [[5; 8], [7; 8]].concat());
+    assert_eq!(read(&mut device, resident), [9; 16]);
+}
+
+#[test]
+#[ignore = "requires D3D12 hardware with a COPY queue"]
 fn fresh_array_batch_joins_once_and_resident_patches_stay_ordered() {
     let mut device = Dx12Device::new(&gfx_core::DeviceDescriptor::default()).unwrap();
     let extent = gfx_core::Extent2d::new(2, 2).unwrap();

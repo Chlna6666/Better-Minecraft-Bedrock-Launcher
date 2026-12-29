@@ -1,6 +1,42 @@
 use super::*;
 
+pub(super) fn snow_side(normal: [i32; 3]) -> u8 {
+    match normal {
+        [1, 0, 0] => 1,
+        [-1, 0, 0] => 2,
+        [0, 0, 1] => 4,
+        [0, 0, -1] => 8,
+        _ => 0,
+    }
+}
+
 impl SceneBuilder {
+    // The shorter slab has no exposed side. Equal slabs suppress both
+    // coincident faces, including across a retained column boundary.
+    pub(super) fn hidden_snow_sides(&self, block: &DetailBlock) -> u8 {
+        if block.normalized_name.as_ref() != "snow_layer" {
+            return 0;
+        }
+        let height = |key| {
+            let column = ChunkKey::from_block(key);
+            if let Some(blocks) = self.block_chunks.get(&column) {
+                blocks.snow_heights.get(&key).copied()
+            } else {
+                self.boundary_chunks.get(&column)?.snow_heights.get(&key).copied()
+            }
+        };
+        let Some(y) = height(block.key) else { return 0 };
+        let mut mask = 0;
+        for face in FACE_DEFINITIONS {
+            let bit = snow_side(face.normal);
+            if bit != 0 && height(block.key.neighbor(face)).is_some_and(|n| n >= y) {
+                mask |= bit;
+            }
+        }
+        mask
+    }
+
+
     pub(super) fn is_glass_detail_face_hidden(&self, face: &Face) -> bool {
         // Glass detail faces are transparent; cull when the neighbor cell is opaque OR a solid
         // glass block. JE pane templates mark their end faces `cullface`, so a pane touching a

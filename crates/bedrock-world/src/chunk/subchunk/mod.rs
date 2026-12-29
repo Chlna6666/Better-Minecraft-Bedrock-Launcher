@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub mod heightmap;
-mod indices;
+pub(super) mod indices;
 mod memory;
 mod numeric_downgrade;
 mod numeric_storage;

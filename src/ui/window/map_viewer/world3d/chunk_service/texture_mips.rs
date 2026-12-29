@@ -30,6 +30,26 @@ fn mipmapped_texture_with(
     TextureAsset::linear_rgba8_mip_chain(width, height, levels).ok()
 }
 
+// The common power-of-two case covers four consecutive texels in two
+// adjacent rows. Keep row-major summation and the original odd-size filter.
+fn downsample_pairs(
+    source: &RgbaImage,
+    filter: impl Fn([&[u8; 4]; 4]) -> [u8; 4],
+) -> RgbaImage {
+    let stride = source.width() as usize * 4;
+    let mut pixels = Vec::with_capacity(source.as_raw().len() / 4);
+    for rows in source.as_raw().chunks_exact(stride * 2) {
+        let (top, bottom) = rows.split_at(stride);
+        for (a, b) in top.chunks_exact(8).zip(bottom.chunks_exact(8)) {
+            let (a, _) = a.as_chunks::<4>();
+            let (b, _) = b.as_chunks::<4>();
+            pixels.extend_from_slice(&filter([&a[0], &a[1], &b[0], &b[1]]));
+        }
+    }
+    RgbaImage::from_raw(source.width() / 2, source.height() / 2, pixels)
+        .expect("one RGBA pixel per 2x2 tile")
+}
+
 pub(super) fn downsample_texture(source: &RgbaImage) -> RgbaImage {
     static SRGB_TO_LINEAR: OnceLock<[f32; 256]> = OnceLock::new();
     static LINEAR_TO_SRGB: OnceLock<Box<[u8; 65536]>> = OnceLock::new();
@@ -54,6 +74,31 @@ pub(super) fn downsample_texture(source: &RgbaImage) -> RgbaImage {
             (encoded * 255.0).round() as u8
         }))
     });
+    let finish = |linear: [f32; 3], alpha_sum: f32, count: u32| {
+        let mut result = [0_u8; 4];
+        if alpha_sum > 0.0 {
+            for channel in 0..3 {
+                let value = (linear[channel] / alpha_sum).clamp(0.0, 1.0);
+                result[channel] = encode[(value * 65535.0).round() as usize];
+            }
+        }
+        result[3] = (alpha_sum * 255.0 / count as f32).round() as u8;
+        result
+    };
+    if source.width() % 2 == 0 && source.height() % 2 == 0 && !source.is_empty() {
+        return downsample_pairs(source, |pixels| {
+            let mut linear = [0.0; 3];
+            let mut alpha_sum = 0.0;
+            for pixel in pixels {
+                let alpha = f32::from(pixel[3]) / 255.0;
+                alpha_sum += alpha;
+                for channel in 0..3 {
+                    linear[channel] += decode[usize::from(pixel[channel])] * alpha;
+                }
+            }
+            finish(linear, alpha_sum, 4)
+        });
+    }
     let width = (source.width() / 2).max(1);
     let height = (source.height() / 2).max(1);
     RgbaImage::from_fn(width, height, |x, y| {
@@ -75,19 +120,19 @@ pub(super) fn downsample_texture(source: &RgbaImage) -> RgbaImage {
                 }
             }
         }
-        let mut result = [0_u8; 4];
-        if alpha_sum > 0.0 {
-            for channel in 0..3 {
-                let value = (linear[channel] / alpha_sum).clamp(0.0, 1.0);
-                result[channel] = encode[(value * 65535.0).round() as usize];
-            }
-        }
-        result[3] = (alpha_sum * 255.0 / count as f32).round() as u8;
-        Rgba(result)
+        Rgba(finish(linear, alpha_sum, count))
     })
 }
 
 fn downsample_data_texture(source: &RgbaImage) -> RgbaImage {
+    if source.width() % 2 == 0 && source.height() % 2 == 0 && !source.is_empty() {
+        return downsample_pairs(source, |[a, b, c, d]| {
+            std::array::from_fn(|i| {
+                let sum = u16::from(a[i]) + u16::from(b[i]) + u16::from(c[i]) + u16::from(d[i]);
+                ((sum + 2) / 4) as u8
+            })
+        });
+    }
     let width = (source.width() / 2).max(1);
     let height = (source.height() / 2).max(1);
     RgbaImage::from_fn(width, height, |x, y| {

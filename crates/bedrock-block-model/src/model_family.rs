@@ -141,7 +141,7 @@ fn model_shape(state: &BlockStateQuery) -> Option<ModelShape> {
         ModelFamily::Door => Some(building::doors::shape(state)),
         ModelFamily::Button => Some(redstone::interactive::button_shape(state)),
         ModelFamily::PressurePlate => Some(redstone::interactive::pressure_plate_shape()),
-        ModelFamily::Carpet => Some(building::stairs::carpet_shape(name)),
+        ModelFamily::Carpet => Some(building::stairs::carpet_shape(name, state)),
         ModelFamily::Rail => Some(building::stairs::rail_shape(state)),
         ModelFamily::Sign => Some(decorations::furniture::sign_shape(name, state)),
         ModelFamily::Cactus => Some(flora::special::cactus_shape()),
@@ -3413,6 +3413,11 @@ mod tests {
 
         let snow = BlockStateQuery::new("minecraft:snow_layer");
         let snow_shape = model_shape(&snow).unwrap_or_else(|| panic!("missing snow shape"));
+        for height in 0..8 {
+            let state = snow.clone().with_state("height", height);
+            let shape = model_shape(&state).unwrap();
+            assert_eq!(shape.cuboids[0].max[1], (height + 1) as f32 / 8.0);
+        }
         assert!(
             snow_shape
                 .cuboids

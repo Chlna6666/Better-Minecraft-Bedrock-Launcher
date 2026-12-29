@@ -109,12 +109,11 @@ fn normal_from_delta(delta:i32,size:vec4<u32>)->vec3<i32> {
     else if(delta==dims.x*dims.y){n.z=1;}else if(delta==-dims.x*dims.y){n.z=-1;}
     return n;
 }
-fn corner_cell_light(cell:u32,delta:i32,local:vec3<f32>,size:vec4<u32>,ao:u32)->vec2<f32> {
+fn corner_cell_light(cell:u32,c:vec3<i32>,delta:i32,local:vec3<f32>,size:vec4<u32>,ao:u32)->vec2<f32> {
     let n=normal_from_delta(delta,size);
     if(all(n==vec3<i32>(0))){return cell_levels(cell,size);}
     if(ao==102u){return cell_levels(u32(i32(cell)+delta),size);}
     let dims=vec3<i32>(size.xyz);
-    let c=vec3<i32>(i32(cell%size.x),i32(cell/size.x%size.y),i32(cell/(size.x*size.y)));
     var steps=array<vec3<i32>,2>(vec3<i32>(0),vec3<i32>(0));
     if(n.x!=0){steps[0]=vec3<i32>(0,select(-1,1,local.y>=0.5),0);steps[1]=vec3<i32>(0,0,select(-1,1,local.z>=0.5));}
     else if(n.y!=0){steps[0]=vec3<i32>(select(-1,1,local.x>=0.5),0,0);steps[1]=vec3<i32>(0,0,select(-1,1,local.z>=0.5));}
@@ -199,6 +198,10 @@ fn vs_generated_runs(@builtin(vertex_index) index:u32, @builtin(instance_index) 
     return generated_vertex(index - first, visible_instances[span + 4u + lane] & 0x00ffffffu);
 }
 
+fn binary_corner(bits:u32)->vec3<f32>{
+    return vec3<f32>((vec3<u32>(bits)>>vec3<u32>(0u,1u,2u))&vec3<u32>(1u));
+}
+
 fn generated_vertex(index:u32, physical_slot:u32)->VoxelOutput {
     let instance = instances[physical_slot];
     // The normal matrix is unused by unlit voxel expansion. Two exact
@@ -216,7 +219,15 @@ fn generated_vertex(index:u32, physical_slot:u32)->VoxelOutput {
     let unit=generated_templates[template_id].vertices[corner_id];
     var vertex=unit;
     let rectangle=descriptor.cell!=0xffffffffu && (descriptor.cell&0x80000000u)!=0u;
-    let cell=descriptor.cell&0x7fffffffu;
+    let info=generated_templates[template_id].info;
+    let delta=bitcast<i32>(info.y);
+    let canonical=(info.z&0x80000000u)!=0u;
+    var attributes=0u;
+    if(canonical){
+        vertex.color_rgba8=generated_templates[template_id].vertices[0].color_rgba8;
+        attributes=generated_templates[template_id].vertices[1].color_rgba8;
+    }
+    var cell=descriptor.cell&0x7fffffffu;
     // Only tagged rectangles interpret the third descriptor word as two
     // packed u8 extents. Regular instance height is still a true f32.
     let packed=select(257u,u32(descriptor.height),rectangle);
@@ -225,24 +236,39 @@ fn generated_vertex(index:u32, physical_slot:u32)->VoxelOutput {
     let merged=span_u>1u || span_v>1u;
     let model_height=select(descriptor.height,1.0,rectangle);
     var position=vec3<f32>(0.0);
+    var grid=vec3<u32>(0u);
     if(descriptor.cell!=0xffffffffu){
-        position=origin.xyz+vec3<f32>(f32(cell%size.x),f32(cell/size.x%size.y),f32(cell/size.x/size.y));
+        if(all(size.xyz<=vec3<u32>(1024u))){
+            grid=(vec3<u32>(cell)>>vec3<u32>(0u,10u,20u))&vec3<u32>(1023u);
+            cell=(grid.z*size.y+grid.y)*size.x+grid.x;
+        }else{
+            let yz=cell/size.x;
+            let z=yz/size.y;
+            grid=vec3<u32>(cell-yz*size.x,yz-z*size.y,z);
+        }
+        position=origin.xyz+vec3<f32>(grid);
     }
     if(merged){
         // Unit-cube face tangents: X-normal=>Z/Y, Y-normal=>X/Z,
         // Z-normal=>X/Y. Scale both tangents without stretching texture
         // texels; existing face UV rotation or mirroring stays intact.
-        let delta=bitcast<i32>(generated_templates[template_id].info.y);
         let along_z=abs(delta)==1;
         let normal_y=abs(delta)==i32(size.x);
         var uv_u=vec2<f32>(0.0);
         var uv_v=vec2<f32>(0.0);
-        for(var i=0u;i<4u;i++){
-            let corner=generated_templates[template_id].vertices[i];
-            let u=select(corner.position_x,corner.position_z,along_z);
-            let v=select(corner.position_y,corner.position_z,normal_y);
-            uv_u+=corner.uv*select(-0.5,0.5,u>=0.5);
-            uv_v+=corner.uv*select(-0.5,0.5,v>=0.5);
+        if((attributes&0x10000000u)!=0u){
+            let packed_uv=(vec4<u32>(attributes)>>vec4<u32>(12u,16u,20u,24u))&vec4<u32>(15u);
+            let gradients=vec4<f32>(packed_uv)*0.5-vec4<f32>(2.0);
+            uv_u=gradients.xy;
+            uv_v=gradients.zw;
+        }else{
+            for(var i=0u;i<4u;i++){
+                let corner=generated_templates[template_id].vertices[i];
+                let u=select(corner.position_x,corner.position_z,along_z);
+                let v=select(corner.position_y,corner.position_z,normal_y);
+                uv_u+=corner.uv*select(-0.5,0.5,u>=0.5);
+                uv_v+=corner.uv*select(-0.5,0.5,v>=0.5);
+            }
         }
         let u=select(vertex.position_x,vertex.position_z,along_z);
         let v=select(vertex.position_y,vertex.position_z,normal_y);
@@ -264,16 +290,27 @@ fn generated_vertex(index:u32, physical_slot:u32)->VoxelOutput {
     if(frame.voxel_settings.x==2.0){
         shaded.quad_uv=quad_coordinates(corner_id);
         if(rectangle){
-            let axis=abs(bitcast<i32>(generated_templates[template_id].info.y));
+            let axis=abs(delta);
             shaded.quad_uv=vec2<f32>(select(unit.position_x,unit.position_z,axis==1),
                 select(unit.position_y,unit.position_z,axis==i32(size.x)));
         }
     }
     if(frame.voxel_settings.y==1.0){return shaded;}
-    let a=template_position(generated_templates[template_id].vertices[0],model_height);
-    let b=template_position(generated_templates[template_id].vertices[1],model_height);
-    let c=template_position(generated_templates[template_id].vertices[2],model_height);
-    if(frame.voxel_settings.y==2.0){shaded.surface_normal=quad_normal(a,b,c,instance.model);}
+    var a=vec3<f32>(0.0);
+    var b=vec3<f32>(0.0);
+    var c=vec3<f32>(0.0);
+    if(frame.voxel_settings.y==2.0 || (size.w!=0u && descriptor.cell==0xffffffffu)){
+        if(canonical){
+            a=binary_corner(attributes);
+            b=binary_corner(attributes>>3u);
+            c=binary_corner(attributes>>6u);
+        }else{
+            a=template_position(generated_templates[template_id].vertices[0],model_height);
+            b=template_position(generated_templates[template_id].vertices[1],model_height);
+            c=template_position(generated_templates[template_id].vertices[2],model_height);
+        }
+        if(frame.voxel_settings.y==2.0){shaded.surface_normal=quad_normal(a,b,c,instance.model);}
+    }
     let ao=select(255u,(descriptor.padding>>(corner_id*8u))&255u,descriptor.padding!=0u);
     if(size.w!=0u){
         var light=vec2<f32>(0.0);
@@ -283,11 +320,10 @@ fn generated_vertex(index:u32, physical_slot:u32)->VoxelOutput {
             light=max(static_levels(center-n,origin,size),static_levels(center+n,origin,size));
         }else if(merged){
             // The mesher proved every sample on the front plane identical.
-            light=cell_levels(cell+generated_templates[template_id].info.y,size);
+            light=cell_levels(cell+bitcast<u32>(delta),size);
         }else{
-            let delta=bitcast<i32>(generated_templates[template_id].info.y);
             let local=template_position(unit,model_height);
-            light=corner_cell_light(cell,delta,local,size,ao);
+            light=corner_cell_light(cell,vec3<i32>(grid),delta,local,size,ao);
         }
         let sky=select(1.0,frame.voxel_settings.z,frame.voxel_settings.w!=0.0);
         let brightness=max(light.x,light.y*sky);

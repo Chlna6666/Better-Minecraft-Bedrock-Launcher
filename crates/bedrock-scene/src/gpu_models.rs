@@ -36,7 +36,7 @@ impl Hash for QueryKey {
 #[derive(Eq, PartialEq, Hash)]
 enum ModelKey {
     Cube(MaterialName, [[u32; 4]; 6], bool),
-    Detail(usize, MaterialName, [u32; 4], bool, Option<QueryKey>),
+    Detail(usize, MaterialName, [u32; 4], bool, u8, Option<QueryKey>),
     Fluid(MaterialName, [u32; 4], bool),
 }
 
@@ -132,18 +132,20 @@ impl ModelPlan {
                 if !custom && skip_cell(block.key.y, true) {
                     continue;
                 }
+                let hidden = builder.hidden_snow_sides(block);
                 let key = ModelKey::Detail(
                     Arc::as_ptr(&block.shape) as usize,
                     block.material.clone(),
                     block.color.map(f32::to_bits),
                     glass,
+                    hidden,
                     builder.detail_shape_query(block).map(QueryKey),
                 );
                 let range = match models.entry(key) {
                     Entry::Occupied(entry) => entry.get().clone(),
                     Entry::Vacant(entry) => {
                         let start = plan.faces.len() as u32;
-                        let ModelKey::Detail(_, _, _, _, query) = entry.key() else {
+                        let ModelKey::Detail(_, _, _, _, _, query) = entry.key() else {
                             unreachable!("only detail keys are inserted by this loop");
                         };
                         let inferred = query
@@ -159,6 +161,9 @@ impl ModelPlan {
                         let unshaded = block.normalized_name.ends_with("redstone_wire")
                             || is_unshaded_detail(&block.normalized_name);
                         for mut face in detail_faces.drain(..) {
+                            if hidden & super::neighbors::snow_side(face.normal) != 0 {
+                                continue;
+                            }
                             if unshaded {
                                 face.shade = 1.0;
                             }

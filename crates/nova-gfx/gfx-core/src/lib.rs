@@ -2919,6 +2919,7 @@ pub struct DrawRunPlan {
     limit: u32,
     packed: bool,
     compressed: bool,
+    native: Option<BackendKind>,
     logical_draw_count: usize,
 }
 
@@ -2963,7 +2964,7 @@ impl DrawRunPlan {
             runs.push(count);
             cursor += count as usize;
         }
-        Self { source: std::sync::Arc::downgrade(commands), runs, indirect_only, limit, packed, compressed: false, logical_draw_count: commands.len() }
+        Self { source: std::sync::Arc::downgrade(commands), runs, indirect_only, limit, packed, compressed: false, native: None, logical_draw_count: commands.len() }
     }
 
     /// Exact allocation identity and native limit, not a content hash.
@@ -2990,11 +2991,28 @@ impl DrawRunPlan {
     pub fn from_representatives(
         commands: &std::sync::Arc<[RenderCommand]>, runs: Vec<u32>, limit: u32,
     ) -> Result<Self> {
+        Self::representatives(commands, runs, limit, None)
+    }
+
+    /// Contiguous DX12 records with two root constants followed by DRAW or
+    /// DRAW_INDEXED and zero padding to 32 bytes. All records share the
+    /// argument buffer, draw kind and optional index binding.
+    pub fn from_dx12_records(
+        commands: &std::sync::Arc<[RenderCommand]>, runs: Vec<u32>, limit: u32,
+    ) -> Result<Self> {
+        Self::representatives(commands, runs, limit, Some(BackendKind::Dx12))
+    }
+
+    fn representatives(
+        commands: &std::sync::Arc<[RenderCommand]>, runs: Vec<u32>, limit: u32,
+        native: Option<BackendKind>,
+    ) -> Result<Self> {
         if commands.len() != runs.len() || limit == 0 {
             return Err(Error::InvalidInput("compact draw run metadata length mismatch".into()));
         }
         let mut indirect_only = !commands.is_empty();
         let mut logical_draw_count = 0usize;
+        let mut next = None;
         for (command, &length) in commands.iter().zip(&runs) {
             if length == 0 || length > limit {
                 return Err(Error::InvalidInput("compact draw run exceeds native limit".into()));
@@ -3006,7 +3024,19 @@ impl DrawRunPlan {
                 RenderCommand::DrawIndexedIndirect(draw) => Some((draw.offset, 20u64)),
                 _ => { indirect_only = false; None }
             };
-            if let Some((offset, stride)) = span {
+            if native.is_some() {
+                let record = match command {
+                    RenderCommand::DrawIndirect(draw) => (draw.arguments, None, draw.offset),
+                    RenderCommand::DrawIndexedIndirect(draw) => (draw.arguments, Some(draw.index_buffer), draw.offset),
+                    _ => return Err(Error::InvalidInput("native stream requires indirect draws".into())),
+                };
+                if record.2 % 4 != 0 || next.is_some_and(|expected| record != expected) {
+                    return Err(Error::InvalidInput("incompatible native indirect records".into()));
+                }
+                let end = record.2.checked_add(u64::from(length) * 32)
+                    .ok_or_else(|| Error::InvalidInput("native indirect span overflow".into()))?;
+                next = Some((record.0, record.1, end));
+            } else if let Some((offset, stride)) = span {
                 if offset % 4 != 0 || offset.checked_add(u64::from(length) * stride).is_none() {
                     return Err(Error::InvalidInput("compact indirect draw span overflow".into()));
                 }
@@ -3015,11 +3045,26 @@ impl DrawRunPlan {
             }
         }
         Ok(Self { source: std::sync::Arc::downgrade(commands), runs, indirect_only,
-            limit, packed: false, compressed: true, logical_draw_count })
+            limit, packed: false, compressed: true, native, logical_draw_count })
     }
 
     /// Validate the exact representative allocation and device limit.
     pub fn matches_representatives(&self, commands: &std::sync::Arc<[RenderCommand]>, limit: u32) -> bool {
+        self.native.is_none() && self.matches_stream(commands, limit)
+    }
+
+    /// Native records must never be interpreted as portable arguments.
+    pub fn native_backend(&self) -> Option<BackendKind> {
+        self.native
+    }
+
+    /// Verify a compact stream for a consumer supporting this native layout
+    /// as well as the portable layout.
+    pub fn matches_backend(&self, commands: &std::sync::Arc<[RenderCommand]>, limit: u32, backend: BackendKind) -> bool {
+        self.native.is_none_or(|kind| kind == backend) && self.matches_stream(commands, limit)
+    }
+
+    fn matches_stream(&self, commands: &std::sync::Arc<[RenderCommand]>, limit: u32) -> bool {
         self.compressed && self.limit <= limit
             && self.source.ptr_eq(&std::sync::Arc::downgrade(commands))
     }
@@ -3061,6 +3106,22 @@ mod draw_run_plan_tests {
             pipeline: RenderPipelineId::from_parts(1, 1), bind_groups: bind_group_list([]),
             arguments: BufferId::from_parts(1, 1), offset, scissor: None,
         })
+    }
+
+    #[test]
+    fn native_records_require_contiguous_same_buffer_and_matching_backend() {
+        let commands: Arc<[RenderCommand]> = vec![draw(64), draw(128)].into();
+        let plan = DrawRunPlan::from_dx12_records(&commands, vec![2, 1], 8).unwrap();
+        assert!(plan.matches_backend(&commands, 8, BackendKind::Dx12));
+        assert!(!plan.matches_backend(&commands, 8, BackendKind::Dx11));
+        assert!(!plan.matches_representatives(&commands, 8));
+        assert!(DrawRunPlan::from_dx12_records(&commands, vec![1, 1], 8).is_err());
+        let mut other = draw(128);
+        if let RenderCommand::DrawIndirect(command) = &mut other {
+            command.arguments = BufferId::from_parts(2, 1);
+        }
+        let mixed = Arc::from([draw(64), other]);
+        assert!(DrawRunPlan::from_dx12_records(&mixed, vec![2, 1], 8).is_err());
     }
 
     #[test]

@@ -75,8 +75,12 @@ pub(crate) fn ladder_shape(state: &BlockStateQuery) -> ModelShape {
         .with_uv(upright_full_texture_uv())])
 }
 
-pub(crate) fn carpet_shape(name: &str) -> ModelShape {
-    let height = if name == "snow_layer" { 0.125 } else { 0.0625 };
+pub(crate) fn carpet_shape(name: &str, state: &BlockStateQuery) -> ModelShape {
+    let height = if name == "snow_layer" {
+        (state_i64(state, "height").unwrap_or(0).clamp(0, 7) + 1) as f32 / 8.0
+    } else {
+        0.0625
+    };
     ModelShape::from_cuboids([detail_cuboid_with_local_uv(stair_cuboid_with_slots(
         [0.0, 0.0, 0.0],
         [1.0, height, 1.0],

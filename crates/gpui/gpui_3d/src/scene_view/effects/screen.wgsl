@@ -391,17 +391,23 @@ struct SurfaceRadiance {
     distance_limit:f32,
 }
 fn surface_radiance(input:ScreenOutput)->SurfaceRadiance{
-    let uv=input.uv;let at=pixel(uv);let depth=textureLoad(surface_depth,at,0).r;let p=world(select(uv,sampled_uv(at),depth<1.0),min(depth,0.99999));let plane=cross(dpdx(p),dpdy(p));let plane_length=length(plane);let covered=select(0.0,1.0,depth<1.0);let continuous_coverage=abs(dpdx(covered))+abs(dpdy(covered))==0.0;let receiver_normal=plane/max(plane_length,0.000001);let footprint=max(length(dpdx(p).xz),length(dpdy(p).xz));let ray=normalize(p-frame.eye.xyz);var color=vec3<f32>(0.0);var distance_limit=4096.0;
+    let uv=input.uv;let at=pixel(uv);let depth=textureLoad(surface_depth,at,0).r;let p=world(select(uv,sampled_uv(at),depth<1.0),select(depth,0.99999,depth>=1.0));let plane=cross(dpdx(p),dpdy(p));let plane_length=length(plane);let covered=select(0.0,1.0,depth<1.0);let continuous_coverage=abs(dpdx(covered))+abs(dpdy(covered))==0.0;let receiver_normal=plane/max(plane_length,0.000001);let footprint=max(length(dpdx(p).xz),length(dpdy(p).xz));let ray=normalize(p-frame.eye.xyz);var color=vec3<f32>(0.0);var distance_limit=4096.0;
     let layers=textureSampleLevel(scene,linear_sampler,uv,0.0);
     if(depth>=1.0){
         // Resolved alpha includes opaque MSAA coverage and any blended
         // layers. Sample zero can be clear at a partly covered edge.
         color=layers.rgb+atmosphere(ray)*(1.0-clamp(layers.a,0.0,1.0));
     }
-    if(depth<1.0){distance_limit=length(p-frame.eye.xyz);var material=textureLoad(surfaces,at,0);if(frame.origin.w>1.5){material.w+=uncovered_samples(at);}
-        var n=normal(material.xy);var albedo=load_material_albedo(at);let v=-ray;
+    if(depth<1.0){distance_limit=length(p-frame.eye.xyz);var material=textureLoad(surfaces,at,0);
+        // The combined MRT pass clears all attributes to zero. Recover
+        // material values before testing roughness or metalness. Sample
+        // zero is covered here, so at least one sample contributes.
+        var surface_coverage=1.0;
+        if(frame.origin.w>1.5){surface_coverage=1.0-uncovered_samples(at);}
+        material=material/surface_coverage;
+        var n=normal(material.xy);var albedo=load_material_albedo(at)/surface_coverage;let v=-ray;
         if(material.w<0.0){color=layers.rgb;}else{
-        let water=material.w>=2.0 && material.w<4.0;let glass=material.w>=4.0 && material.w<6.0;let blended=material.w>=6.0;let metallic=select(select(clamp(material.w,0.0,1.0),clamp(material.w-6.0,0.0,1.0),blended),0.0,water||glass);let coverage=select(1.0,albedo.a,blended);var roughness=material.z;
+        let water=material.w>=2.0 && material.w<4.0;let glass=material.w>=4.0 && material.w<6.0;let blended=material.w>=6.0;let metallic=select(select(clamp(material.w,0.0,1.0),clamp(material.w-6.0,0.0,1.0),blended),0.0,water||glass);let coverage=select(surface_coverage,albedo.a,blended);var roughness=material.z;
         let geometric=n;
         if(water && frame.flags.y>0.5){n=water_normal(p,n,footprint);roughness=0.08;
             if(frame.water_animation.x>0.0){albedo=vec4<f32>(albedo.rgb*water_albedo(p,geometric,n).rgb,albedo.a);}}

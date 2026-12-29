@@ -1036,6 +1036,10 @@ impl CullResources {
                 });
             }
         }
+        let mut staging = Vec::new();
+        if self.backend == BackendKind::Dx11 && canonical_tail {
+            super::uploads::coalesce_adjacent(&mut writes, &mut staging);
+        }
         let write_result = if writes.is_empty() {
             Ok(())
         } else {
@@ -1740,10 +1744,10 @@ fn run_storage(linear: bool, instances: usize, batches: usize) -> bool {
     linear && instances == batches && (4096..=131_072).contains(&instances)
 }
 
-// The DX12 ordered suffix holds up to one 20-byte indexed record per
+// The DX12 ordered suffix holds up to one 32-byte native record per
 // candidate. DX11 stores the fifth word in an unused continuation slot.
 fn argument_bytes(batches: usize, packed: bool, ordered: bool) -> u64 {
-    let stride = if ordered { 36 } else if packed { 32 } else { ARGUMENT_STRIDE };
+    let stride = if ordered { 48 } else if packed { 32 } else { ARGUMENT_STRIDE };
     batches as u64 * stride
 }
 

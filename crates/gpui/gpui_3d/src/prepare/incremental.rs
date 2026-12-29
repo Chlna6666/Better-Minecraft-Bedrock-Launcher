@@ -3,6 +3,10 @@ use super::*;
 use std::collections::HashSet;
 
 impl PreparedScene {
+    pub(super) fn candidate_slot(&self, logical: usize) -> usize {
+        if self.candidate_order.is_empty() { logical } else { self.candidate_order[logical] }
+    }
+
     /// The resident draw list is a stable partition, even while the camera
     /// moves. Move unchanged rows instead of cloning and dropping both Arcs
     /// of every draw for each small Section publication.
@@ -11,7 +15,7 @@ impl PreparedScene {
         debug_assert_eq!(delta.previous_count, self.draws.len());
         let count = self.candidates.len();
         let blends = self.candidate_groups.iter().map(|g| g.blends as usize).sum::<usize>();
-        let indices = &mut self.next_visible_candidates;
+        let mut indices = std::mem::take(&mut self.next_visible_candidates);
         // The edit ranges are already partitioned into opaque and blended
         // runs. Only changed roots need the candidate -> draw translation.
         let mut groups = self.changed_asset_draws.iter()
@@ -23,7 +27,7 @@ impl PreparedScene {
         for blend in [false, true] {
             for &group in &groups {
                 let group = &self.candidate_groups[group];
-                indices.extend((group.start..group.end).filter(|&i| {
+                indices.extend((group.start..group.end).map(|i| self.candidate_slot(i)).filter(|&i| {
                     (self.candidates[i].material.alpha_mode == AlphaMode::Blend) == blend
                 }));
             }
@@ -33,7 +37,7 @@ impl PreparedScene {
         if indices.len() != delta.edits.iter().map(|edit| edit.new.len()).sum::<usize>() {
             indices.clear();
             for blend in [false, true] {
-                indices.extend((0..count).filter(|&i| {
+                indices.extend((0..count).map(|i| self.candidate_slot(i)).filter(|&i| {
                     (self.candidates[i].material.alpha_mode == AlphaMode::Blend) == blend
                 }));
             }
@@ -43,24 +47,42 @@ impl PreparedScene {
                 cursor += edit.new.len();
             }
         }
+        // A single inserted prefix or a few tail edits can use bulk
+        // memmoves. Bound their total cost; fragmented edits still merge
+        // in one pass, never shifting the whole scene per changed root.
+        let moved = delta.edits.iter()
+            .filter(|edit| edit.old.len() != edit.new.len())
+            .map(|edit| delta.previous_count - edit.old.end)
+            .sum::<usize>();
         let mut inserted = indices.iter();
-        let next = &mut self.candidate_scratch;
-        next.clear();
-        next.reserve(count);
-        let mut previous = self.draws.drain(..);
-        let mut cursor = 0;
-        for edit in &delta.edits {
-            next.extend(previous.by_ref().take(edit.old.start - cursor));
-            debug_assert_eq!(next.len(), edit.new.start);
-            previous.by_ref().take(edit.old.len()).for_each(drop);
-            next.extend(inserted.by_ref().take(edit.new.len()).map(|&i| self.candidates[i].clone()));
-            cursor = edit.old.end;
+        if moved <= delta.previous_count + blends {
+            self.draws.reserve(count.saturating_sub(self.draws.len()));
+            for edit in &delta.edits {
+                let start = edit.new.start;
+                let replacement = inserted.by_ref().take(edit.new.len())
+                    .map(|&i| self.candidates[i].clone());
+                self.draws.splice(start..start + edit.old.len(), replacement);
+            }
+        } else {
+            let next = &mut self.candidate_scratch;
+            next.clear();
+            next.reserve(count);
+            let mut previous = self.draws.drain(..);
+            let mut cursor = 0;
+            for edit in &delta.edits {
+                next.extend(previous.by_ref().take(edit.old.start - cursor));
+                debug_assert_eq!(next.len(), edit.new.start);
+                previous.by_ref().take(edit.old.len()).for_each(drop);
+                next.extend(inserted.by_ref().take(edit.new.len()).map(|&i| self.candidates[i].clone()));
+                cursor = edit.old.end;
+            }
+            next.extend(previous);
+            std::mem::swap(&mut self.draws, next);
         }
-        next.extend(previous);
-        debug_assert_eq!(next.len(), count);
-        std::mem::swap(&mut self.draws, next);
-        self.visible_candidates.clear();
-        self.visible_candidates.extend(0..count);
+        debug_assert_eq!(self.draws.len(), count);
+        // A dirty CPU publication always invalidates visibility. The GPU
+        // fast path never consults the previous CPU visibility list.
+        self.next_visible_candidates = indices;
         self.gpu_candidates_dirty = false;
         self.resident_prefix_order = true;
         self.opaque_resident_order = blends == 0;
@@ -103,16 +125,31 @@ impl PreparedScene {
             previous.node(id).is_some_and(|node| node.light.is_some())
                 || scene.node(id).is_some_and(|node| node.light.is_some())
         });
+        self.resident_lights_changed = lights_changed;
         if lights_changed {
             if scene.roots().len() != scene.len() {
                 return None;
             }
-            self.lights.clear();
-            self.lights.extend(scene.roots().iter().rev().filter_map(|&id| {
+            let light_at = |&id: &NodeId| {
                 let node = scene.node(id)?;
                 let light = node.light?;
                 node.visible.then(|| transform_light(light, transform * node.transform.matrix()))
-            }));
+            };
+            // Root traversal is reversed. Newly appended roots contribute
+            // a prefix; an existing light edit or removal needs the full walk.
+            if let Some(added) = scene.roots().strip_prefix(previous.roots())
+                && nodes.iter().all(|&id| {
+                    previous.node(id).is_none_or(|node| {
+                        node.light.is_none() && scene.node(id).is_none_or(|node| node.light.is_none())
+                    })
+                })
+            {
+                let prefix = added.iter().rev().filter_map(light_at).collect::<Vec<_>>();
+                self.lights.splice(..0, prefix);
+            } else {
+                self.lights.clear();
+                self.lights.extend(scene.roots().iter().rev().filter_map(light_at));
+            }
         }
         let changed = nodes.iter().copied().collect::<HashSet<_>>();
         let mut partial = Self::default();
@@ -167,7 +204,6 @@ impl PreparedScene {
         // Empty/hidden roots have no GPU rows. Preserve the blended tail's
         // resident order too. Camera updates still refresh its permutation.
         if structural_ready && groups.is_empty() && inserted.is_empty() {
-            self.resident_lights_changed = lights_changed;
             self.changed_asset_draws.clear();
             for id in &changed {
                 self.occluders.remove(id);
@@ -230,7 +266,10 @@ impl PreparedScene {
                     dirty.extend(range.clone());
                     self.draws[range.clone()].clone_from_slice(&replacement);
                 }
-                self.candidates[range].clone_from_slice(&replacement);
+                for (logical, draw) in range.zip(replacement) {
+                    let slot = self.candidate_slot(logical);
+                    self.candidates[slot] = draw;
+                }
             }
             for id in &changed {
                 self.occluders.remove(id);
@@ -365,45 +404,63 @@ impl PreparedScene {
                 }));
             }
         }
-        // Repeated Vec::splice shifts the entire suffix for every changed section.
-        // Merge the retained candidates once instead, moving unchanged draws and
-        // replacement draws in O(total_draws + changed_nodes). Keep the spare vector
-        // allocated across updates so section streaming does not churn the allocator.
         self.changed_asset_draws.clear();
         self.changed_asset_draws.extend(partial.candidates);
         if fixed_layout {
             for (_, range, id) in groups {
-                self.candidates[range].clone_from_slice(&replacements[&id]);
-            }
-        } else {
-            self.candidate_scratch.clear();
-            self.candidate_scratch.reserve(next_start);
-            self.candidate_scratch.extend(prefix);
-            let mut previous = self.candidates.drain(..);
-            let mut changed_groups = groups.into_iter().peekable();
-            for (index, group) in self.candidate_groups.iter().enumerate() {
-                let current = previous.by_ref().take(group.end - group.start);
-                if changed_groups
-                    .peek()
-                    .is_some_and(|(changed_index, _, _)| *changed_index == index)
-                {
-                    let (_, _, id) = changed_groups.next()?;
-                    // The old root has been replaced or removed.
-                    for _ in current {}
-                    self.candidate_scratch
-                        .extend(replacements.remove(&id).unwrap_or_default());
-                } else {
-                    self.candidate_scratch.extend(current);
+                for (logical, draw) in range.zip(replacements.remove(&id).unwrap()) {
+                    let slot = self.candidate_slot(logical);
+                    self.candidates[slot] = draw;
                 }
             }
-            debug_assert!(previous.next().is_none());
-            drop(previous);
-            std::mem::swap(&mut self.candidates, &mut self.candidate_scratch);
-            // Inserted/removed Sections shift offsets. Rebuild the lookup once.
+        } else {
+            // Rebuild only the permutation. Recycle removed slots before
+            // growing the dense array; a shrinking tail moves at most one
+            // retained record per unfilled hole. Never retain stale Arcs.
+            if self.candidate_order.is_empty() {
+                self.candidate_order.extend(0..self.candidates.len());
+            }
+            let mut free = Vec::new();
+            for (_, range, _) in &groups {
+                free.extend_from_slice(&self.candidate_order[range.clone()]);
+            }
+            let mut order = std::mem::take(&mut self.next_visible_candidates);
+            order.clear();
+            order.reserve(next_start);
+            let mut place = |draw| {
+                if let Some(slot) = free.pop() {
+                    self.candidates[slot] = draw;
+                    slot
+                } else {
+                    self.candidates.push(draw);
+                    self.candidates.len() - 1
+                }
+            };
+            order.extend(prefix.into_iter().map(&mut place));
+            let mut cursor = 0;
+            for (_, range, id) in groups {
+                order.extend_from_slice(&self.candidate_order[cursor..range.start]);
+                if let Some(draws) = replacements.remove(&id) {
+                    order.extend(draws.into_iter().map(&mut place));
+                }
+                cursor = range.end;
+            }
+            order.extend_from_slice(&self.candidate_order[cursor..]);
+            debug_assert_eq!(order.len(), next_start);
+            if !free.is_empty() {
+                let mut holes = free.into_iter().filter(|&slot| slot < next_start);
+                for slot in order.iter_mut().filter(|slot| **slot >= next_start) {
+                    let hole = holes.next().expect("a retained tail row needs a free slot");
+                    self.candidates.swap(hole, *slot);
+                    *slot = hole;
+                }
+                debug_assert!(holes.next().is_none());
+                self.candidates.truncate(next_start);
+            }
+            self.next_visible_candidates = std::mem::replace(&mut self.candidate_order, order);
             self.candidate_group_index.clear();
             for (index, group) in next_groups.iter().enumerate() {
-                self.candidate_group_index
-                    .insert(self.candidates[group.start].node, index);
+                self.candidate_group_index.insert(group.node, index);
             }
         }
         for id in &changed {
@@ -435,6 +492,7 @@ fn candidate_group(draws: &[PreparedDraw], start: usize) -> Option<CandidateGrou
         blends += u32::from(draw.material.alpha_mode == AlphaMode::Blend);
     }
     Some(CandidateGroup {
+        node: first.node,
         start,
         end: start + draws.len(),
         blends,
@@ -483,6 +541,14 @@ mod tests {
         assert_eq!(prepared.lights, PreparedScene::new(&hidden, camera, 1.).unwrap().lights);
         assert!(prepared.resident_lights_changed);
         assert_eq!(prepared.resident_delta_draws(), Some([].as_slice()));
+
+        let mut appended = hidden.fork();
+        appended.insert(None, emitter(7.)).unwrap();
+        appended.insert(None, emitter(8.)).unwrap();
+        let changes = appended.changed_nodes(&hidden).unwrap();
+        prepared.update_nodes(&hidden, &appended, &changes, Mat4::IDENTITY).unwrap();
+        prepared.update_camera(camera, 1.).unwrap();
+        assert_eq!(prepared.lights, PreparedScene::new(&appended, camera, 1.).unwrap().lights);
     }
 
     #[test]
@@ -626,10 +692,8 @@ mod tests {
             prepared.update_camera(camera, 1.).unwrap();
             let full = PreparedScene::new(&next, camera, 1.).unwrap();
             assert_eq!(
-                prepared
-                    .candidates
-                    .iter()
-                    .map(|draw| draw.node)
+                (0..prepared.candidates.len())
+                    .map(|i| prepared.candidates[prepared.candidate_slot(i)].node)
                     .collect::<Vec<_>>(),
                 full.candidates
                     .iter()
@@ -648,7 +712,12 @@ mod tests {
                     .collect::<Vec<_>>(),
             );
             assert_eq!(prepared.draws.len(), full.draws.len());
-            assert!(prepared.candidate_scratch.capacity() >= full.candidates.len());
+            // Removing earlier logical groups must not move retained rows.
+            assert_eq!(prepared.candidates[100].node, ids[411]);
+            assert_eq!(prepared.candidates.len(), full.candidates.len());
+            let mut slots = prepared.candidate_order.clone();
+            slots.sort_unstable();
+            assert_eq!(slots, (0..full.candidates.len()).collect::<Vec<_>>());
             assert!(
                 prepared
                     .changed_asset_draws
@@ -694,7 +763,7 @@ mod tests {
             assert_eq!(
                 prepared
                     .candidate_group_index
-                    .get(&prepared.candidates[group.start].node),
+                    .get(&prepared.candidates[prepared.candidate_slot(group.start)].node),
                 Some(&index)
             );
         }

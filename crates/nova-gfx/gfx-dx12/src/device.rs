@@ -858,6 +858,7 @@ mod platform {
             desc.validate()?;
             let resource = create_buffer_resource(&self.device, desc)?;
             Ok(self.buffers.insert(Dx12Buffer {
+                creation_fence: self.next_fence_value,
                 upload: None,
                 desc: desc.clone(),
                 resource: Some(resource),
@@ -973,10 +974,25 @@ mod platform {
         }
 
         fn upload_fresh_arrays(&mut self, copies: &[Dx12TextureCopyOwned]) -> Result<()> {
+            self.upload_fresh(None, |commands, owners| {
+                for copy in copies {
+                    owners.extend([copy.upload.clone(), copy.texture.clone()]);
+                    record_texture_region(commands, copy);
+                }
+            })
+        }
+
+        // Only resources created after the last submission may skip the
+        // primary input wait. The join still protects staging and consumers.
+        fn upload_fresh(
+            &mut self,
+            tag: Option<gfx_core::GpuTimestampTag>,
+            record: impl FnOnce(&ID3D12GraphicsCommandList, &mut Vec<ID3D12Resource>),
+        ) -> Result<()> {
             let encoder = self.create_copy_command_encoder()?;
             let result = (|| {
                 self.begin_texture_command_encoder(encoder, None)?;
-                let queries = if trace_queue_timeline() {
+                let queries = if trace_queue_timeline() || tag.is_some() {
                     let queries = copy_timestamp_queries(&self.device);
                     if queries.is_none() {
                         eprintln!("gfx-dx12 timeline copy timestamps unavailable");
@@ -985,17 +1001,12 @@ mod platform {
                 } else { None };
                 let recorded = self.command_encoders.get_mut(encoder)?;
                 let commands = recorded.command_list.as_ref()
-                    .ok_or_else(|| Error::Backend("missing texture COPY command list".into()))?;
+                    .ok_or_else(|| Error::Backend("missing upload COPY command list".into()))?;
                 if let Some(query) = &queries {
                     // SAFETY: the COPY heap has two slots and the encoder owns it until the join.
                     unsafe { commands.EndQuery(&query.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0); }
                 }
-                // COMMON is promoted on COPY and decays on completion. Later
-                // sampling can promote it for read-only access on DIRECT.
-                for copy in copies {
-                    recorded.native_buffer_owners.extend([copy.upload.clone(), copy.texture.clone()]);
-                    record_texture_region(commands, copy);
-                }
+                record(commands, &mut recorded.native_buffer_owners);
                 if let Some(query) = queries {
                     // SAFETY: the 16-byte readback is COPY_DEST and retained with the list.
                     unsafe {
@@ -1003,14 +1014,15 @@ mod platform {
                         commands.ResolveQueryData(&query.heap, D3D12_QUERY_TYPE_TIMESTAMP,
                             0, 2, &query.readback, 0);
                     }
+                    if let Some(hz) = self.async_transfer.as_ref().and_then(|q| q.timestamp_frequency_hz) {
+                        recorded.gpu_work_tag = tag;
+                        recorded.gpu_work_frequency_hz = Some(hz);
+                    }
                     recorded.timestamps = Some(query);
                 }
                 self.finish_texture_command_encoder(encoder)?;
                 let (_, join) = self.submit_typed_lists(encoder, Dx12SubmissionQueue::Transfer, false)?;
                 self.upload_ring.retire_used_pages(join);
-                if std::env::var_os("GFX_DX12_TRACE_TIMINGS").is_some() {
-                    eprintln!("gfx-dx12 fresh_array_copy regions={} join={join}", copies.len());
-                }
                 Ok(())
             })();
             if result.is_err() {
@@ -1490,21 +1502,19 @@ mod platform {
             let mut owned_buffers = Vec::new();
             let mut sampler_index_table = None;
             let result = (|| {
-                for binding in &desc.entries {
+                // Normalize once to root signature order. Callers may supply
+                // bindings in any order, including interleaved samplers.
+                for (position, entry) in layout.entries.iter().enumerate() {
+                    let binding = desc.entries.get(position)
+                        .filter(|binding| binding.binding == entry.binding)
+                        .or_else(|| desc.entries.iter().find(|binding| binding.binding == entry.binding))
+                        .ok_or_else(|| Error::InvalidInput(format!(
+                            "bind group is missing binding {}", entry.binding
+                        )))?;
                     match binding.resource {
                         BindingResource::Buffer(buffer_binding) => {
                             let buffer = self.buffers.get(buffer_binding.buffer)?;
                             buffer_binding.validate_against(buffer.desc.size)?;
-                            let entry = layout
-                                .entries
-                                .iter()
-                                .find(|entry| entry.binding == binding.binding)
-                                .ok_or_else(|| {
-                                    Error::InvalidInput(format!(
-                                        "bind group layout is missing binding {}",
-                                        binding.binding
-                                    ))
-                                })?;
                             let resource = buffer.resource.as_ref().ok_or_else(|| {
                                 Error::Backend("DX12 buffer has no native resource".to_string())
                             })?;
@@ -1662,16 +1672,6 @@ mod platform {
                             });
                         }
                         BindingResource::Texture(texture_binding) => {
-                            let entry = layout
-                                .entries
-                                .iter()
-                                .find(|entry| entry.binding == binding.binding)
-                                .ok_or_else(|| {
-                                    Error::InvalidInput(format!(
-                                        "bind group layout is missing binding {}",
-                                        binding.binding
-                                    ))
-                                })?;
                             let view = self.texture_views.get(texture_binding.texture_view)?;
                             let texture = self.textures.get(view.texture)?;
                             let resource = texture.resource.as_ref().ok_or_else(|| {
@@ -1892,6 +1892,9 @@ mod platform {
             let resources = Dx12ResourceSet {
                 layout: desc.layout,
                 desc: desc.clone(),
+                sampler_root: layout.entries.iter()
+                    .position(|entry| entry.binding_type == BindingType::Sampler)
+                    .unwrap_or(resource_tables.len()),
                 resource_tables,
                 sampler_tables,
                 sampler_index_table,
@@ -3342,10 +3345,12 @@ mod platform {
                     return true;
                 }
                 if pending._encoder.command_type == D3D12_COMMAND_LIST_TYPE_COPY
+                    && trace_queue_timeline()
                     && let (Some(queue), Some(query)) = (transfer, pending._encoder.timestamps.as_ref())
                     && let Ok((start, end)) = read_dx12_timestamp_ticks(&query.readback)
                 {
-                    trace_interval("copy", &queue.queue, start, end);
+                    let kind = if pending._encoder.gpu_work_tag.is_some() { "buffer_copy" } else { "copy" };
+                    trace_interval(kind, &queue.queue, start, end);
                 }
                 if pending._encoder.frame_probe
                     && let (Some(queries), Some(frequency)) =
@@ -4377,7 +4382,44 @@ mod platform {
                 }
             }
             let record_started = recording::start();
-            let staged = self.stage_indirect(encoder_id, &command_list, steps, counts, run_plan)?;
+            // The immutable native plan proves one contiguous argument range
+            // and one optional index binding. Validate live handles once.
+            let native = run_plan.filter(|plan| plan.native_backend() == Some(BackendKind::Dx12))
+                .filter(|_| !steps.is_empty());
+            let mut native_arguments = None;
+            let staged = if let Some(plan) = native {
+                let (id, offset, indices) = match &steps[0] {
+                    RenderCommand::DrawIndirect(draw) => (draw.arguments, draw.offset, None),
+                    RenderCommand::DrawIndexedIndirect(draw) => (draw.arguments, draw.offset, Some(draw.index_buffer)),
+                    _ => unreachable!("validated native indirect plan"),
+                };
+                let buffer = self.buffers.get(id)?;
+                if !buffer.desc.usage.contains(BufferUsage::INDIRECT)
+                    || plan.logical_draw_count() as u64 > buffer.desc.size.saturating_sub(offset) / 32
+                {
+                    return Err(Error::InvalidInput("invalid native DX12 indirect range or usage".into()));
+                }
+                native_arguments = Some(buffer.resource.as_ref()
+                    .ok_or_else(|| Error::Backend("missing native indirect buffer".into()))?.clone());
+                for input in std::iter::once(id).chain(indices.map(|index| index.buffer)) {
+                    let buffer = self.buffers.get(input)?;
+                    let state = buffer.state;
+                    if state != D3D12_RESOURCE_STATE_GENERIC_READ {
+                        let resource = buffer.resource.as_ref().ok_or_else(|| Error::Backend("missing indirect input".into()))?;
+                        self.command_encoders.get_mut(encoder_id)?.buffer_states.entry(input).or_insert(state);
+                        record_transition_barrier(&command_list, resource, state, D3D12_RESOURCE_STATE_GENERIC_READ);
+                        self.buffers.get_mut(input)?.state = D3D12_RESOURCE_STATE_GENERIC_READ;
+                    }
+                }
+                if let Some(index) = indices {
+                    let view = self.index_buffer_view(index, 0, 1)?;
+                    // SAFETY: the plan has the same validated index binding throughout.
+                    unsafe { command_list.IASetIndexBuffer(Some(&view)); }
+                }
+                None
+            } else {
+                self.stage_indirect(encoder_id, &command_list, steps, counts, run_plan)?
+            };
             // Transition native packed arguments and GPU count words before the
             // draw loop. The encoder records original states for failure rollback.
             for count in counts {
@@ -4518,7 +4560,31 @@ mod platform {
                     step.bind_groups(),
                     &mut binding_state,
                 )?;
-                if let Some(count) = count {
+                if let (Some(arguments), Some(plan)) = (&native_arguments, native) {
+                    let pipeline = self.render_pipelines.get(step.pipeline())?;
+                    let (signature, offset) = match step {
+                        RenderCommand::DrawIndirect(draw) => (pipeline.indirect_signature.as_ref(), draw.offset),
+                        RenderCommand::DrawIndexedIndirect(draw) => (pipeline.indirect_signature_indexed.as_ref(), draw.offset),
+                        _ => unreachable!("validated native indirect plan"),
+                    };
+                    let signature = signature.ok_or_else(|| Error::Backend("missing native indirect signature".into()))?;
+                    let mut length = plan.runs()[command_index];
+                    // GPU workgroup boundaries are not graphics state changes.
+                    // Validation proved contiguous, homogeneous records.
+                    while let Some(&(next_index, next)) = step_iter.peek() {
+                        if next.pipeline() != step.pipeline() || next.bind_groups() != step.bind_groups()
+                            || next.scissor() != step.scissor() {
+                            break;
+                        }
+                        let Some(total) = length.checked_add(plan.runs()[next_index]) else { break; };
+                        length = total;
+                        planned_runs.next();
+                        step_iter.next();
+                    }
+                    // SAFETY: signature matches the producer layout and all
+                    // records are within the validated, transitioned span.
+                    unsafe { command_list.ExecuteIndirect(signature, length, arguments, offset, None, 0); }
+                } else if let Some(count) = count {
                     staged_index = None;
                     let pipeline = self.render_pipelines.get(step.pipeline())?;
                     let (signature, arguments, offset, index_view) = match step {
@@ -6818,7 +6884,7 @@ mod platform {
             }
             let limit = PresentationDevice::compact_draw_run_limit(self);
             if supplied.iter().zip(owners).any(|(plan, owner)| plan.as_ref().is_some_and(|plan|
-                !plan.matches_representatives(owner, limit)))
+                !plan.matches_backend(owner, limit, BackendKind::Dx12)))
             { return Err(Error::InvalidInput("DX12 representative stream identity or limit mismatch".into())); }
             if supplied.iter().all(Option::is_none) {
                 return self.render_to_textures_owned_profiled(passes, owners, tables, tags);
@@ -7493,6 +7559,10 @@ mod platform {
     fn initial_buffer_state(desc: &BufferDescriptor) -> D3D12_RESOURCE_STATES {
         match desc.memory_location {
             MemoryLocation::CpuToGpu => D3D12_RESOURCE_STATE_GENERIC_READ,
+            // Immutable shader inputs may be populated on COPY. Promotion
+            // from COMMON and decay at the join allow a later DIRECT read.
+            MemoryLocation::GpuOnly if desc.usage == (BufferUsage::STORAGE | BufferUsage::COPY_DST) =>
+                D3D12_RESOURCE_STATE_COMMON,
             MemoryLocation::GpuToCpu | MemoryLocation::GpuOnly => D3D12_RESOURCE_STATE_COPY_DEST,
         }
     }
@@ -8124,61 +8194,22 @@ mod platform {
         {
             let set = device.bind_groups.get(*bind_group)?;
             validate_resource_set_layout_id(set_index, *expected_layout, set.layout)?;
-            let layout = device.bind_group_layouts.get(*expected_layout)?;
-            let mut sampler_bound = false;
-            for entry in &layout.desc.entries {
-                match entry.binding_type {
-                    BindingType::UniformBuffer
-                    | BindingType::StorageBuffer
-                    | BindingType::StorageBufferReadWrite
-                    | BindingType::SampledTexture
-                    | BindingType::StorageTexture { .. } => {
-                        let table = set
-                            .resource_tables
-                            .iter()
-                            .find(|table| table.binding == entry.binding)
-                            .ok_or_else(|| {
-                                Error::InvalidInput(format!(
-                                    "DX12 bind group is missing binding {}",
-                                    entry.binding
-                                ))
-                            })?;
-                        // SAFETY: Root parameter index follows create_root_signature order.
-                        bind_root_table(command_list, state, root_index, table);
-                        root_index += 1;
-                    }
-                    BindingType::Sampler => {
-                        if sampler_bound {
-                            // All samplers in one bind group share the sampler heap and index
-                            // buffer; only the first sampler entry binds the root parameters.
-                            continue;
-                        }
-                        sampler_bound = true;
-                        let table = set
-                            .sampler_tables
-                            .iter()
-                            .find(|table| table.binding == entry.binding)
-                            .or_else(|| set.sampler_tables.first())
-                            .ok_or_else(|| {
-                                Error::InvalidInput(format!(
-                                    "DX12 bind group is missing sampler binding {}",
-                                    entry.binding
-                                ))
-                            })?;
-                        // SAFETY: Root parameter index follows create_root_signature order.
-                        bind_root_table(command_list, state, root_index, table);
-                        root_index += 1;
-                        let index_table = set.sampler_index_table.as_ref().ok_or_else(|| {
-                            Error::InvalidInput(
-                                "DX12 bind group is missing sampler index table".to_string(),
-                            )
-                        })?;
-                        // SAFETY: Root parameter index follows create_root_signature order.
-                        bind_root_table(command_list, state, root_index, index_table);
-                        root_index += 1;
-                    }
-                }
+            device.bind_group_layouts.get(*expected_layout)?;
+            // Only the first sampler consumes root parameters. All samplers
+            // share its heap and the index table, independent of binding ID.
+            let (before, after) = set.resource_tables.split_at(set.sampler_root);
+            let mut bind = |table: &Dx12DescriptorTable| {
+                bind_root_table(command_list, state, root_index, table);
+                root_index += 1;
+            };
+            before.iter().for_each(&mut bind);
+            if let Some(sampler) = set.sampler_tables.first() {
+                bind(sampler);
+                bind(set.sampler_index_table.as_ref().ok_or_else(|| {
+                    Error::InvalidInput("DX12 bind group is missing sampler index table".into())
+                })?);
             }
+            after.iter().for_each(bind);
         }
         Ok(())
     }
@@ -8327,6 +8358,7 @@ mod platform {
     }
 
     struct Dx12Buffer {
+        creation_fence: u64,
         desc: BufferDescriptor,
         // Lazily mapped on the first CPU write. The deferred-release queue
         // owns this mapping with the buffer through its last submission.
@@ -8493,6 +8525,7 @@ mod platform {
     struct Dx12ResourceSet {
         layout: BindGroupLayoutId,
         desc: BindGroupDescriptor,
+        sampler_root: usize,
         resource_tables: Vec<Dx12DescriptorTable>,
         sampler_tables: Vec<Dx12DescriptorTable>,
         sampler_index_table: Option<Dx12DescriptorTable>,
@@ -9018,6 +9051,7 @@ mod platform {
         fn registry_rejects_stale_handle() {
             let mut registry = ResourceRegistry::new("buffer");
             let id: BufferId = registry.insert(Dx12Buffer {
+                creation_fence: 0,
                 upload: None,
                 desc: BufferDescriptor {
                     label: None,

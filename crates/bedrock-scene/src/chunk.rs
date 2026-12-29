@@ -85,6 +85,7 @@ pub struct ChunkBlocks {
     pub(super) partial_fluid_heights: FxHashMap<BlockKey, f32>,
     pub(super) connection_kinds: FxHashMap<BlockKey, ConnectionKind>,
     pub(super) stair_states: FxHashMap<BlockKey, StairState>,
+    pub(super) snow_heights: FxHashMap<BlockKey, u8>,
     pub(super) opaque_blocks: Vec<BlockRecord>,
     pub(super) glass_blocks: Vec<BlockRecord>,
     pub(super) detail_blocks: Vec<DetailBlock>,
@@ -118,6 +119,7 @@ pub struct ChunkBoundary {
     pub(super) waterlogged_lava: FxHashSet<BlockKey>,
     pub(super) connection_kinds: FxHashMap<BlockKey, ConnectionKind>,
     pub(super) stair_states: FxHashMap<BlockKey, StairState>,
+    pub(super) snow_heights: FxHashMap<BlockKey, u8>,
     pub(super) coarse_opaque: FxHashSet<BlockKey>,
     pub(super) coarse_glass: FxHashSet<BlockKey>,
     pub(super) coarse_water: FxHashSet<BlockKey>,
@@ -146,6 +148,7 @@ impl ChunkBoundary {
     /// Returns the approximate size of the retained CPU data.
     pub fn estimated_cpu_bytes(&self) -> usize {
         let keys = self.coarse_opaque.len()
+            + self.snow_heights.len()
             + self.coarse_glass.len()
             + self.coarse_water.len()
             + self.coarse_lava.len()
@@ -195,6 +198,7 @@ impl Default for ChunkBlocks {
             partial_fluid_heights: FxHashMap::default(),
             connection_kinds: FxHashMap::default(),
             stair_states: FxHashMap::default(),
+            snow_heights: FxHashMap::default(),
             opaque_blocks: Vec::new(),
             glass_blocks: Vec::new(),
             detail_blocks: Vec::new(),
@@ -407,6 +411,10 @@ impl ChunkBlocks {
                 .collect(),
             connection_kinds: self.connection_kinds.clone(),
             stair_states: self.stair_states.clone(),
+            snow_heights: self.snow_heights.iter().filter_map(|(&key, &height)| {
+                (matches!(key.x.rem_euclid(16), 0 | 15) || matches!(key.z.rem_euclid(16), 0 | 15))
+                    .then_some((key, height))
+            }).collect(),
             coarse_opaque: self
                 .opaque_blocks
                 .iter()
@@ -433,6 +441,7 @@ impl ChunkBlocks {
     pub(super) fn rebuild_neighbor_indexes(&mut self) {
         self.refresh_ambient_exclusions();
         self.stair_states.clear();
+        self.snow_heights.clear();
         // Preserve heights captured before internal-liquid pruning: a
         // culled low-level cell still influences its visible neighbour's
         // exposed upper strip. Chunk collections are immutable after their
@@ -449,6 +458,13 @@ impl ChunkBlocks {
             .iter()
             .chain(self.glass_detail_blocks.iter())
         {
+            if block.normalized_name.as_ref() == "snow_layer"
+                && let [slab] = block.shape.cuboids.as_slice()
+                && block.shape.planes.is_empty() && slab.min == [0.; 3]
+                && slab.max[0] == 1. && slab.max[2] == 1.
+            {
+                self.snow_heights.insert(block.key, (slab.max[1] * 8.) as u8);
+            }
             if let Some(state) = block.stair_state {
                 self.stair_states.insert(block.key, state);
             }

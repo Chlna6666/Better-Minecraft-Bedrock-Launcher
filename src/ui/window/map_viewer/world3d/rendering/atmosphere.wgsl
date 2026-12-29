@@ -6,7 +6,7 @@ fn medium_density(p: vec3<f32>) -> f32 {
 
 fn medium_ambient() -> vec3<f32> {
     if (frame.sky.x < 0.0) { return frame.sky.yzw * 0.5; }
-    return vec3<f32>(0.08, 0.13, 0.22) * frame.sun.w;
+    return vec3<f32>(0.09, 0.14, 0.20) * frame.sun.w;
 }
 
 fn medium_sun(ray: vec3<f32>) -> vec3<f32> {

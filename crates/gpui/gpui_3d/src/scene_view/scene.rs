@@ -200,6 +200,59 @@ fn structural_light_patchable(
         && next.len().is_multiple_of(LIGHT_STRIDE as usize)
 }
 
+// Validated edits partition both tables into replacements and identical
+// survivor intervals. Move right-shifting intervals backwards, left-shifting
+// intervals forwards. Opposite shifts never cross each other's source span.
+fn splice_resident_rows<T: Copy>(
+    rows: &mut Vec<T>,
+    inserted: &[T],
+    delta: &crate::prepare::StructuralDrawDelta,
+    count: usize,
+) {
+    if count > rows.len() {
+        rows.resize(count, inserted[0]);
+    }
+    let mut end = delta.previous_count;
+    for edit in delta.edits.iter().rev() {
+        if edit.old.end < edit.new.end && edit.old.end < end {
+            rows.copy_within(edit.old.end..end, edit.new.end);
+        }
+        end = edit.old.start;
+    }
+    let mut cursor = 0;
+    for (i, edit) in delta.edits.iter().enumerate() {
+        if edit.old.end > edit.new.end {
+            let end = delta.edits.get(i + 1).map_or(delta.previous_count, |next| next.old.start);
+            rows.copy_within(edit.old.end..end, edit.new.end);
+        }
+        cursor += edit.new.len();
+    }
+    debug_assert_eq!(cursor, inserted.len());
+    rows.truncate(count);
+    for edit in delta.edits.iter().rev() {
+        let start = cursor - edit.new.len();
+        rows[edit.new.clone()].copy_from_slice(&inserted[start..cursor]);
+        cursor = start;
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn resident_rows_handle_opposite_shifts_and_tail_growth() {
+    use crate::prepare::{StructuralDrawDelta, StructuralDrawEdit};
+    let mut rows = (0..10).collect::<Vec<_>>();
+    let delta = StructuralDrawDelta {
+        previous_count: rows.len(),
+        edits: vec![
+            StructuralDrawEdit { old: 0..0, new: 0..1 },
+            StructuralDrawEdit { old: 3..6, new: 4..5 },
+            StructuralDrawEdit { old: 8..8, new: 7..9 },
+        ],
+    };
+    splice_resident_rows(&mut rows, &[10, 11, 12, 13], &delta, 11);
+    assert_eq!(rows, [10, 0, 1, 2, 11, 6, 7, 12, 13, 8, 9]);
+}
+
 #[cfg(test)]
 mod structural_light_delta_tests {
     use super::*;
@@ -1582,17 +1635,21 @@ impl SceneResources {
             } else {
                 false
             };
-            if (draw_state_changed || culling_bounds_changed || visibility_changed || wire_changed
-                || node_mask_changed)
+            if (camera_changed || draw_state_changed || culling_bounds_changed || visibility_changed
+                || wire_changed || node_mask_changed)
                 && let Some(culling) = &mut self.culling
             {
                 let hiz_started = trace_timings().then(Instant::now);
+                // Spend the limited proxy budget only on groups which can
+                // reach this view. The filter runs lazily on reselection;
+                // it never rejects a draw or limits the shadow caster set.
+                let in_view = self.prepared.bounds_visibility();
                 culling.hiz.update_prepared(
                     device,
                     self.prepared.occluder_groups_excluding(
                         scene_view.culling_bounds,
                         &scene_view.hidden_nodes,
-                    ),
+                    ).filter(|(_, bounds, _)| in_view(*bounds)),
                     scene_view.camera.eye,
                     scene_view.camera.target - scene_view.camera.eye,
                     occluders_changed || culling_bounds_changed || wire_changed || node_mask_changed,
@@ -1637,7 +1694,7 @@ impl SceneResources {
             && self.gpu_run_base(renderer).is_none()
         {
             let translating = self.camera.is_some_and(|old| old.eye != scene_view.camera.eye);
-            let frustum = self.prepared.command_frustum(translating);
+            let frustum = self.prepared.command_frustum(if translating { 1.0 } else { 0.0 });
             if draw_state_changed
                 || draw_list_changed
                 || culling_bounds_changed
@@ -1749,6 +1806,10 @@ impl SceneResources {
             || voxel_shader_changed
             || wire_changed
             || command_visibility_changed;
+        // A resident update can move bounds without changing a page binding.
+        if draw_list_changed || draw_state_changed {
+            self.generated_runs.blend_frustum = None;
+        }
         self.blend_only_command_change =
             blend_order_changed && !draw_list_changed && !command_inputs_changed;
         if command_inputs_changed || blend_order_changed {
@@ -2000,7 +2061,7 @@ impl SceneResources {
         sampler_changed: bool,
         defer_binding_cleanup: bool,
     ) -> gpui::Result<Option<bool>> {
-        let Some(dirty) = self
+        let Some(mut dirty) = self
             .prepared
             .resident_delta_draws()
             .map(|indices| indices.to_vec())
@@ -2036,6 +2097,9 @@ impl SceneResources {
             bindings_unchanged && self.resident_command_pipelines_unchanged(&dirty);
         let trace_started = trace_timings().then(Instant::now);
         let mut scratch = std::mem::take(&mut self.scratch_packed_draws);
+        if self.backend == BackendKind::Dx12 {
+            order_resident_uploads(mapping, &mut dirty);
+        }
         let draw_result = if self.sampled_textures.is_some() || matches!(self.backend, BackendKind::Dx11 | BackendKind::Dx12) {
             let textures = &self.textures;
             self.draw_record_cache.encode_resident_delta_with_textures(
@@ -2216,7 +2280,7 @@ impl SceneResources {
             .map(|edit| edit.new.start)
             .min()
             .unwrap_or(count);
-        let dirty = delta
+        let mut dirty = delta
             .edits
             .iter()
             .flat_map(|edit| edit.new.clone())
@@ -2250,12 +2314,21 @@ impl SceneResources {
         // and patch bytes stay bounded by the table size.
         // The current frame already carries the live light count. Diff the
         // light rows separately, even when their live prefix has changed.
-        let Some((light_bytes, light_ranges)) = self.light_delta() else {
-            return Ok(false);
+        let changed_lights = self.prepared.resident_lights_changed;
+        let (light_bytes, light_ranges) = if changed_lights {
+            let Some(delta) = self.light_delta() else {
+                return Ok(false);
+            };
+            delta
+        } else {
+            (Vec::new(), Vec::new())
         };
 
         let trace_started = trace_timings().then(Instant::now);
         let mut scratch = std::mem::take(&mut self.scratch_packed_draws);
+        if matches!(self.backend, BackendKind::Dx11 | BackendKind::Dx12) {
+            order_resident_uploads(mapping, &mut dirty);
+        }
         let draw_result = if self.sampled_textures.is_some() || matches!(self.backend, BackendKind::Dx11 | BackendKind::Dx12) {
             let textures = &self.textures;
             self.draw_record_cache.encode_resident_delta_with_textures(
@@ -2337,6 +2410,14 @@ impl SceneResources {
                 },
                 data: &light_bytes[range.clone()],
             });
+        }
+        let mut staging = Vec::new();
+        if self.backend == BackendKind::Dx11 {
+            let before = writes.len();
+            uploads::coalesce_adjacent(&mut writes, &mut staging);
+            if trace_started.is_some() {
+                eprintln!("gpui3d structural_upload rows={before} writes={}", writes.len());
+            }
         }
         let bytes_uploaded = writes.iter().map(|write| write.data.len()).sum::<usize>();
         if !writes.is_empty() {
@@ -2430,8 +2511,11 @@ impl SceneResources {
             // Generated-page deltas above consumed the previous CPU order.
             // Advance that snapshot only now; no second native store is made.
             let (_, mapping) = self.culling.as_ref().expect("shared slot owner").committed_slot_layout();
-            self.uploaded_slot_map.clear();
-            self.uploaded_slot_map.extend(mapping.iter().flat_map(|slot| slot.to_le_bytes()));
+            self.uploaded_slot_map.resize(mapping.len() * 4, 0);
+            let (words, _) = self.uploaded_slot_map.as_chunks_mut::<4>();
+            for (dst, &slot) in words.iter_mut().zip(mapping) {
+                *dst = slot.to_le_bytes();
+            }
         } else {
             self.uploaded_slot_map.resize(count * 4, 0);
             for (offset, bytes) in &slot_patches {
@@ -2440,7 +2524,9 @@ impl SceneResources {
         }
         // Commit the new light snapshot only after all native writes,
         // bindings and generated mappings succeeded.
-        if !light_ranges.is_empty() || self.uploaded_tables[2].len() != light_bytes.len() {
+        if changed_lights
+            && (!light_ranges.is_empty() || self.uploaded_tables[2].len() != light_bytes.len())
+        {
             self.uploaded_tables[2] = light_bytes;
             self.light_revision = self.light_revision.wrapping_add(1);
         }
@@ -3663,36 +3749,15 @@ impl SceneResources {
         sources.clear();
         natives.clear();
         generated.clear();
-        bindings.reserve(count);
-        keys.reserve(count);
-        sources.reserve(count);
-        natives.reserve(count);
-        generated.reserve(count);
+        // Resolve every fallible binding before changing any resident row.
+        let inserted = delta.edits.iter().map(|edit| edit.new.len()).sum::<usize>();
+        bindings.reserve(inserted);
+        keys.reserve(inserted);
+        sources.reserve(inserted);
+        natives.reserve(inserted);
+        generated.reserve(inserted);
         let mut created = HashMap::<DrawResourceKey, BindGroupId>::new();
-        let mut old_cursor = 0usize;
-        let mut inserted = 0usize;
-        let append_survivors =
-            |range: std::ops::Range<usize>,
-             bindings: &mut Vec<BindGroupId>,
-             keys: &mut Vec<DrawResourceKey>,
-             sources: &mut Vec<((MeshId, bool), u64)>,
-             natives: &mut Vec<NativeCommandSource>,
-             generated: &mut Vec<Option<generated::BatchMappingSource>>| {
-                bindings.extend_from_slice(&self.draw_resources[range.clone()]);
-                keys.extend_from_slice(&self.draw_resource_keys[range.clone()]);
-                sources.extend_from_slice(&self.draw_resource_sources[range.clone()]);
-                natives.extend_from_slice(&self.native_command_sources[range.clone()]);
-                generated.extend_from_slice(&self.generated_batch_sources[range]);
-            };
         for edit in &delta.edits {
-            append_survivors(
-                old_cursor..edit.old.start,
-                &mut bindings,
-                &mut keys,
-                &mut sources,
-                &mut natives,
-                &mut generated,
-            );
             for index in edit.new.clone() {
                 let result = self.resolve_structural_binding(
                     device,
@@ -3716,24 +3781,27 @@ impl SceneResources {
                 sources.push(source);
                 natives.push(native);
                 generated.push(mapping);
-                inserted += 1;
             }
-            old_cursor = edit.old.end;
         }
-        append_survivors(
-            old_cursor..old_count,
-            &mut bindings,
-            &mut keys,
-            &mut sources,
-            &mut natives,
-            &mut generated,
-        );
-        debug_assert_eq!(bindings.len(), count);
-        std::mem::swap(&mut self.draw_resources, &mut bindings);
-        std::mem::swap(&mut self.draw_resource_keys, &mut keys);
-        std::mem::swap(&mut self.draw_resource_sources, &mut sources);
-        std::mem::swap(&mut self.native_command_sources, &mut natives);
-        std::mem::swap(&mut self.generated_batch_sources, &mut generated);
+        // The device stays on its owner thread. Split only large, independent
+        // memory moves, after validation and before publishing the new cache.
+        let mut resources = || {
+            splice_resident_rows(&mut self.draw_resource_keys, &keys, &delta, count);
+            splice_resident_rows(&mut self.draw_resources, &bindings, &delta, count);
+        };
+        let mut metadata = || {
+            splice_resident_rows(&mut self.draw_resource_sources, &sources, &delta, count);
+            splice_resident_rows(&mut self.native_command_sources, &natives, &delta, count);
+            splice_resident_rows(&mut self.generated_batch_sources, &generated, &delta, count);
+        };
+        if old_count >= 32_768 && delta.edits.iter().any(|edit| {
+            edit.old.end != edit.new.end && old_count - edit.old.end >= 16_384
+        }) {
+            rayon::join(resources, metadata);
+        } else {
+            resources();
+            metadata();
+        }
         self.spare_draw_resources = bindings;
         self.spare_draw_resource_keys = keys;
         self.spare_draw_resource_sources = sources;
@@ -5615,9 +5683,35 @@ mod streaming_light_headroom_tests {
     }
 }
 
+// A recycled slot can precede the last allocation. DX12 must transition
+// a destination out of COPY_DEST on every reversal. DX11 can merge
+// contiguous rows. Order both tables without changing logical draw order.
+fn order_resident_uploads(mapping: &[u32], dirty: &mut [usize]) {
+    let physical = |&logical: &usize| mapping.get(logical).copied();
+    if dirty.is_sorted_by_key(physical) {
+        return;
+    }
+    if trace_timings() {
+        let reversals = dirty.windows(2).filter(|pair| {
+            physical(&pair[0]) > physical(&pair[1])
+        }).count();
+        eprintln!("gpui3d resident_upload rows={} reversals={reversals}", dirty.len());
+    }
+    dirty.sort_unstable_by_key(physical);
+}
+
 #[cfg(test)]
 mod sparse_upload_budget_tests {
     use super::*;
+
+    #[test]
+    fn recycled_rows_are_uploaded_in_physical_order_without_changing_draws() {
+        let mapping = [7, 2, 5, 1, 4, 6];
+        let mut dirty = [0, 2, 3, 4, 5, 2];
+        order_resident_uploads(&mapping, &mut dirty);
+        assert_eq!(dirty, [3, 4, 2, 2, 5, 0]);
+        assert_eq!(dirty.map(|logical| mapping[logical]), [1, 4, 5, 5, 6, 7]);
+    }
 
     #[test]
     fn high_draw_count_uses_more_ranges_only_for_batched_native_uploads() {

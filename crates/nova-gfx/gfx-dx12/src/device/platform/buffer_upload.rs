@@ -23,6 +23,10 @@ impl Dx12Device {
         let mut stats = BufferUploadStats::default();
         let mut copies = Vec::new();
         let mut staging_size = 0_u64;
+        let mut fresh = None;
+        let mut fresh_bytes = 0;
+        let mut fresh_end = 0;
+        let mut ordered = true;
         for write in writes {
             if write.data.is_empty() {
                 continue;
@@ -52,6 +56,18 @@ impl Dx12Device {
                     ));
                 }
                 MemoryLocation::GpuOnly => {
+                    // Select one new, read-only resource per batch. All
+                    // writes to it must be disjoint and in ascending order.
+                    if self.async_transfer.is_some()
+                        && buffer.creation_fence == self.next_fence_value
+                        && buffer.state == D3D12_RESOURCE_STATE_COMMON
+                        && buffer.desc.usage == (BufferUsage::STORAGE | BufferUsage::COPY_DST)
+                        && *fresh.get_or_insert(id) == id
+                    {
+                        ordered &= write.descriptor.offset >= fresh_end;
+                        fresh_end = write.descriptor.offset + length;
+                        fresh_bytes += length;
+                    }
                     copies.push((write, resource.clone(), buffer.state, staging_size));
                     staging_size = staging_size.checked_add(length).ok_or_else(|| {
                         Error::InvalidInput("buffer staging size overflow".into())
@@ -66,6 +82,47 @@ impl Dx12Device {
         }
         self.poll_cleanup();
         let result = (|| {
+            // Amortize the extra queue submission. Use a separate staging
+            // allocation so a failed DIRECT batch cannot release COPY bytes.
+            if ordered && fresh_bytes >= 64 * 1024 && let Some(id) = fresh {
+                let allocation = self.upload_ring.allocate(fresh_bytes)?;
+                self.ensure_upload_page(allocation.page_index)?;
+                let page = self.upload_pages[allocation.page_index].as_ref()
+                    .ok_or_else(|| Error::Backend("missing DX12 fresh upload page".into()))?;
+                let mut source = allocation.offset;
+                for (write, _, _, _) in &copies {
+                    if write.descriptor.buffer == id {
+                        page.write(source as usize, write.data)?;
+                        source += write.data.len() as u64;
+                    }
+                }
+                let staging = self.upload_page_resource(allocation.page_index)?;
+                let target = self.buffers.get(id)?.resource.as_ref()
+                    .ok_or_else(|| Error::Backend("missing DX12 fresh destination".into()))?.clone();
+                self.upload_fresh(tag, |commands, owners| {
+                    let mut source = allocation.offset;
+                    for (write, _, _, _) in &copies {
+                        if write.descriptor.buffer == id {
+                            let bytes = write.data.len() as u64;
+                            // SAFETY: validated disjoint spans on a new COMMON
+                            // resource. Both resources are held through the join.
+                            unsafe {
+                                commands.CopyBufferRegion(&target, write.descriptor.offset, &staging, source, bytes);
+                            }
+                            source += bytes;
+                        }
+                    }
+                    owners.extend([staging, target]);
+                })?;
+                staging_size = 0;
+                copies.retain_mut(|(write, _, _, offset)| {
+                    if write.descriptor.buffer == id { return false; }
+                    *offset = staging_size;
+                    staging_size += write.data.len() as u64;
+                    true
+                });
+                if copies.is_empty() { return Ok(()); }
+            }
             let allocation = self.upload_ring.allocate(staging_size)?;
             self.ensure_upload_page(allocation.page_index)?;
             let page = self

@@ -6,9 +6,7 @@ use fearless_simd::{Avx2, Level, Simd, dispatch, prelude::*, u32x8};
 static AVX2: std::sync::LazyLock<Option<Avx2>> =
     std::sync::LazyLock::new(|| Level::new().as_avx2());
 
-pub(super) fn unpack(words: &[u8], bits: u8, palette_len: usize) -> Result<Vec<u16>> {
-    // Only this complete 4096-index/4-bit AVX2 path has a measured crossover.
-    // Other widths, CPUs and truncated input retain the original decoder.
+pub(in crate::chunk) fn unpack(words: &[u8], bits: u8, palette_len: usize) -> Result<Vec<u16>> {
     #[cfg(all(feature = "simd", any(target_arch = "x86", target_arch = "x86_64")))]
     if bits == 4
         && words.len() >= 2048
@@ -16,7 +14,60 @@ pub(super) fn unpack(words: &[u8], bits: u8, palette_len: usize) -> Result<Vec<u
     {
         return dispatch!(Level::Avx2(avx2), simd => four_bit(simd, words, palette_len));
     }
-    scalar(words, bits, palette_len)
+    // The generic decoder also preserves the first error for invalid and
+    // truncated palettes. Four-bit AVX2 already checks its own input.
+    match bits {
+        1 => fixed::<32>(words, palette_len),
+        2 => fixed::<16>(words, palette_len),
+        3 => fixed::<10>(words, palette_len),
+        4 => fixed::<8>(words, palette_len),
+        5 => fixed::<6>(words, palette_len),
+        6 => fixed::<5>(words, palette_len),
+        8 => fixed::<4>(words, palette_len),
+        16 => fixed::<2>(words, palette_len),
+        _ => None,
+    }
+    .map_or_else(|| scalar(words, bits, palette_len), Ok)
+}
+
+// Bedrock never straddles words. Split complete words from the one padded
+// tail so the compiler can vectorize a fixed number of shifts and stores.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "palette widths are at most 16 bits"
+)]
+fn fixed<const N: usize>(words: &[u8], palette_len: usize) -> Option<Vec<u16>> {
+    const { assert!(matches!(N, 2 | 4 | 5 | 6 | 8 | 10 | 16 | 32)) };
+    let bits = 32 / N;
+    let mask = (1_u32 << bits) - 1;
+    let words = words.as_chunks::<4>().0;
+    if words.len() < 4096_usize.div_ceil(N) {
+        return None;
+    }
+    let mut indices = vec![0; 4096];
+    let (full, tail) = indices.as_chunks_mut::<N>();
+    for (word, row) in words.iter().zip(full.iter_mut()) {
+        let value = u32::from_le_bytes(*word);
+        for (shift, slot) in row.iter_mut().enumerate() {
+            *slot = ((value >> (shift * bits)) & mask) as u16;
+        }
+    }
+    if !tail.is_empty() {
+        let value = u32::from_le_bytes(words[full.len()]);
+        for (shift, slot) in tail.iter_mut().enumerate() {
+            *slot = ((value >> (shift * bits)) & mask) as u16;
+        }
+    }
+    if (1..=mask as usize).contains(&palette_len)
+        && indices
+            .iter()
+            .copied()
+            .max()
+            .is_some_and(|i| usize::from(i) >= palette_len)
+    {
+        return None;
+    }
+    Some(indices)
 }
 
 #[expect(
@@ -88,6 +139,32 @@ fn four_bit<S: Simd>(simd: S, words: &[u8], palette_len: usize) -> Result<Vec<u1
 #[cfg(test)]
 mod tests {
     use super::{scalar, unpack};
+
+    #[test]
+    fn complete_words_ignore_padding_and_preserve_first_error() {
+        for bits in [1_u8, 2, 3, 4, 5, 6, 8, 16] {
+            let per_word = usize::from(32 / bits);
+            let len = 4096_usize.div_ceil(per_word) * 4;
+            let mut words = (0..len + 1)
+                .map(|i| u8::try_from(i % 251).unwrap())
+                .collect::<Vec<_>>();
+            let canonical = |r: crate::Result<Vec<u16>>| r.map_err(|err| err.to_string());
+            for size in [len - 1, len, len + 1] {
+                for palette_len in [0, 1, 1 << bits, (1 << bits) - 1] {
+                    assert_eq!(
+                        canonical(unpack(&words[..size], bits, palette_len)),
+                        canonical(scalar(&words[..size], bits, palette_len))
+                    );
+                }
+            }
+            if 4096 % per_word != 0 {
+                words.fill(0);
+                let padding = u32::MAX << ((4096 % per_word) * usize::from(bits));
+                words[len - 4..len].copy_from_slice(&padding.to_le_bytes());
+                assert_eq!(unpack(&words, bits, 1).unwrap(), vec![0; 4096]);
+            }
+        }
+    }
 
     #[test]
     fn four_bit_matches_scalar_values_lengths_and_first_error() {

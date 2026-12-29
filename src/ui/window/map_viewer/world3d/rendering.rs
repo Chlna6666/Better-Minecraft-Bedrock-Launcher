@@ -80,7 +80,7 @@ impl RenderSettings {
         (self.lighting == LightingMode::VibrantPreview && self.display == VoxelDisplay::Textured)
             .then_some(gpui_3d::ScreenEffects {
                 shader: Some(gpui_3d::ScreenProgram::new::<vibrant::Vibrant>()),
-                fog_density: if overworld { 0.0014 } else { 0.004 },
+                fog_density: if overworld { 0.00095 } else { 0.004 },
                 cloud_texture,
                 clouds: overworld && self.clouds,
                 reflections: self.reflections,
@@ -107,7 +107,12 @@ impl RenderSettings {
             },
             sky_brightness: 0.08 + 0.92 * daylight,
             sun_direction: sun,
-            sun_color: [1., 0.88 + 0.12 * daylight, 0.7 + 0.3 * daylight],
+            sun_color: if self.lighting == LightingMode::VibrantPreview {
+                let warmth = 1. - sun.y.clamp(0., 1.);
+                [1., 0.96 - 0.24 * warmth, 0.88 - 0.43 * warmth]
+            } else {
+                [1., 0.88 + 0.12 * daylight, 0.7 + 0.3 * daylight]
+            },
             sun_intensity: daylight,
             shadow_strength: if self.shadows
                 && self.lighting == LightingMode::VibrantPreview

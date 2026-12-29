@@ -115,6 +115,14 @@ fn internal_edges(face:Face,cell:u32,extent:vec2<u32>)->u32 {
     }
     return mask;
 }
+// Resolve the grid divisions once per emitted face, not per vertex on
+// every camera and shadow pass. Bit 31 and the static sentinel stay free.
+fn face_cell(cell:u32)->u32 {
+    if(any(params.size.xyz>vec3<u32>(1024u))){return cell;}
+    let yz=cell/params.size.x;
+    let z=yz/params.size.y;
+    return (cell-yz*params.size.x) | ((yz-z*params.size.y)<<10u) | (z<<20u);
+}
 // The high cell bit identifies a canonical cube rectangle. The third
 // descriptor word stores two u8 spans and four edge bits as an exact f32; ordinary
 // quads and arbitrary-model instance heights retain their original layout.
@@ -124,7 +132,7 @@ fn face_descriptor(face:Face,model_face:u32,cell:u32,extent:vec2<u32>)->Generate
     let merged=extent.x>1u || extent.y>1u;
     let edges=internal_edges(face,cell,extent);
     let rectangle=merged || edges!=0u;
-    let tagged=select(cell,cell|0x80000000u,rectangle);
+    let tagged=face_cell(cell) | select(0u,0x80000000u,rectangle);
     let packed=extent.x | (extent.y<<8u) | (edges<<16u);
     let scale=select(1.0,f32(packed),rectangle);
     var ao=0u;
@@ -489,7 +497,7 @@ fn mesh_stage(mode:u32,group:vec3<u32>,groups:vec3<u32>,lane:u32){
                 let cell=(cells[job+2u]*params.size.y+cells[job+1u])*params.size.x+cells[job];
                 let height=bitcast<f32>(cells[job+3u]);
                 var ao=0u;if(height==1.0){ao=face_ao(face,cell,true);}
-                output[(face.info.z&0x7fffffffu)+scratch[index]+emitted]=GeneratedFace(cell,model_face,height,ao);
+                output[(face.info.z&0x7fffffffu)+scratch[index]+emitted]=GeneratedFace(face_cell(cell),model_face,height,ao);
             }
             emitted++;
         }

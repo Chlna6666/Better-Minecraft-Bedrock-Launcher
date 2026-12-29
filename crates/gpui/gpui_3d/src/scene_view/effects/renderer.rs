@@ -34,6 +34,7 @@ pub(in crate::scene_view) struct EffectsRenderer {
     froxel_program: Option<FroxelProgram>,
     scenes: HashMap<SceneViewId, EffectScene>,
     passes: Vec<RendererExtensionPass>,
+    gpu_samples: Vec<gfx_core::GpuTimestampSample>,
     // Mixed work is drained by GPUI's GPU owner between shadow raster and
     // the screen composite, never dispatched early from render_scene.
     compute_passes: Vec<RendererExtensionComputePass>,
@@ -222,6 +223,7 @@ impl EffectsRenderer {
                 froxel_program,
                 scenes: HashMap::new(),
                 passes: Vec::new(),
+                gpu_samples: Vec::new(),
                 compute_passes: Vec::new(),
                 epoch: context.frame_time(),
                 textures: Some(textures),
@@ -246,6 +248,11 @@ impl EffectsRenderer {
         context: &RendererExtensionContext,
         steps: &mut Vec<RenderCommand>,
     ) -> gpui::Result<()> {
+        if crate::gpu_submission_trace::enabled() && device.gpu_work_timestamps_supported() {
+            self.gpu_samples.clear();
+            device.drain_gpu_work_timestamps(&mut self.gpu_samples)?;
+            crate::gpu_submission_trace::report_gpu_samples(context.backend_kind(), &self.gpu_samples);
+        }
         let settings = view
             .screen_effects
             .ok_or_else(|| anyhow::anyhow!("screen settings missing"))?;
