@@ -1132,6 +1132,20 @@ impl View {
         }
     }
 
+    /// A modal with persistent controls above one independently scrollable body.
+    /// Both slots remain ordinary, readable WIT 1.0 nodes on an older host.
+    #[must_use]
+    pub fn dialog_sections(header: Container, body: impl Into<View>) -> Container {
+        let viewport = View {
+            node: ViewNode::ItemList(ListNode {
+                style: ViewStyle { gap: 0, full_width: true, ..default_style() },
+                items: Vec::new(),
+            }),
+            children: vec![body.into()],
+        };
+        View::column().padding(0).gap(12).full_width().child(header).child(viewport)
+    }
+
     #[must_use]
     pub fn column() -> Container {
         Container::new(LayoutDirection::Column)

@@ -3,7 +3,6 @@ use crate::plugins::events::InjectionSlot;
 use crate::tasks::TaskStage;
 use crate::ui::components::color_picker::normalize_hex_color;
 use crate::ui::components::input::{InputEvent, InputState};
-use crate::ui::components::scroll::ScrollableElement as _;
 use crate::ui::navigation::{AppRoute, RouteTarget};
 use crate::ui::state::agreement::AgreementState;
 use crate::ui::state::debug::DebugState;
@@ -952,6 +951,7 @@ impl MainWindowView {
         let close = Rc::new(|cx: &mut App| {
             crate::plugins::runtime::close_modal(cx);
         });
+        use crate::ui::views::plugin::dialog as plugin_dialog;
         let page = {
             let retained = window.use_keyed_state(
                 SharedString::from(format!(
@@ -976,19 +976,13 @@ impl MainWindowView {
                 retained.read(cx).clone()
             };
             if let Some(error) = error {
-                crate::ui::views::plugin::elements::fallback_panel(error.to_string())
-                    .into_any_element()
+                plugin_dialog::Body::plain(crate::ui::views::plugin::elements::fallback_panel(error.to_string())
+                    .into_any_element())
             } else if let Some(tree) = tree {
-                crate::ui::views::plugin::elements::render_validated_view_tree(
-                    &tree,
-                    &modal.plugin_id,
-                    Some(&modal.page_id),
-                    window,
-                    cx,
-                )
+                plugin_dialog::render(&tree, &modal.plugin_id, &modal.page_id, window, cx, model.theme_colors)
             } else {
-                crate::ui::views::plugin::elements::loading_panel(t!("MainWindow.loading_dialog"))
-                    .into_any_element()
+                plugin_dialog::Body::plain(crate::ui::views::plugin::elements::loading_panel(t!("MainWindow.loading_dialog"))
+                    .into_any_element())
             }
         };
         // Plugin pages provide content only. Dialog chrome, sizing, close icon,
@@ -1002,19 +996,10 @@ impl MainWindowView {
             .child(crate::ui::components::dialog::title_bar(
                 colors, modal.title.clone(), move |cx| close_button.dismiss(cx),
             ).pl(inset))
-            .child(
-                div()
-                    .id(SharedString::from(format!("plugin-dialog-scroll/{}/{}", modal.plugin_id, modal.page_id)))
-                    .flex_1()
-                    .w_full()
-                    .min_w(px(0.))
-                    .min_h(px(0.))
-                    .overflow_y_scrollbar()
-                    .px(inset)
-                    .pt(px(4.))
-                    .pb(px(16.))
-                    .child(page),
-            );
+            .child(page.layout(
+                SharedString::from(format!("plugin-dialog-scroll/{}/{}", modal.plugin_id, modal.page_id)),
+                inset,
+            ));
 
         crate::ui::components::modal::dismissible_layer(
             content,

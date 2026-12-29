@@ -1,4 +1,5 @@
 pub(crate) mod elements;
+pub(crate) mod dialog;
 mod workspace;
 
 use std::{sync::Arc, time::Duration};
