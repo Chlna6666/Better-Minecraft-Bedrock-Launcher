@@ -209,6 +209,12 @@ impl Window {
         self.layout_engine = Some(engine);
     }
 
+    /// Native layout geometry used to certify retained-view replay. It omits
+    /// scroll offset, which is independently tracked by RetainedPaintContext.
+    pub(crate) fn view_layout_geometry(&mut self, id: LayoutId) -> Option<[f32; 4]> {
+        self.layout_engine.as_mut()?.unrounded_geometry(id)
+    }
+
     /// Obtain the bounds computed for the given LayoutId relative to the window. This method will usually be invoked by
     /// GPUI itself automatically in order to pass your element its `Bounds` automatically.
     ///

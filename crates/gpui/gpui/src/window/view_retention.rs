@@ -156,6 +156,9 @@ pub(crate) struct RetainedViewRecord<P = Range<PaintIndex>, F = Range<usize>, S 
     pub(crate) prepaint_range: R,
     pub(crate) paint_range: P,
     pub(crate) bounds: Bounds<Pixels>,
+    /// Unrounded device-space origin and extent. Rounded bounds alone cannot
+    /// certify descendant placement during fractional layout animation.
+    pub(crate) layout_geometry: [f32; 4],
     /// The inherited context the ranges were recorded under.
     pub(crate) context: Rc<RetainedPaintContext>,
     pub(crate) rebuild: Option<Rc<ViewRebuild>>,
@@ -344,6 +347,7 @@ impl<P, F, S, R> RetainedViewRecord<P, F, S, R> {
         RetainedViewRecord {
             layout_root: self.layout_root, layout_claims: self.layout_claims,
             prepaint_range, paint_range, bounds: self.bounds,
+            layout_geometry: self.layout_geometry,
             context: self.context, rebuild: self.rebuild, splice_safe: self.splice_safe,
             descendant_count: self.descendant_count, scene_segments,
             layout_state_range,
@@ -381,6 +385,7 @@ impl RetainedViewRecord<RetainedPaintRange, RecordSpan, StoredStateAccessBlocks,
             prepaint_range: self.prepaint_range.resolve(&frame.accessed_element_states, &frame.hitboxes, &frame.dispatch_tree, text)?,
             paint_range: self.paint_range.resolve(frame.scene(), &frame.accessed_element_states, &frame.mouse_listeners, &frame.input_handlers, text)?,
             bounds: self.bounds,
+            layout_geometry: self.layout_geometry,
             context: self.context.clone(),
             rebuild: self.rebuild.clone(),
             splice_safe: self.splice_safe,
@@ -1518,6 +1523,7 @@ mod boundary_update_tests {
             prepaint_range: RetainedPrepaintRange::capture(&StateAccessLog::default(), &HitboxStore::default(), &fixture_dispatch(), TextAccessContext::fixture(), PrepaintStateIndex::default()..PrepaintStateIndex::default()).unwrap(),
             paint_range: RetainedPaintRange::fixture(PaintIndex::default()..PaintIndex::default()),
             bounds,
+            layout_geometry: [0.; 4],
             context: context.clone(),
             rebuild: None,
             splice_safe: true,
@@ -2386,6 +2392,7 @@ impl Window {
         self.commit_view_retention(slot, RetainedViewRecord {
             layout_root: source.layout_root, layout_claims: claims,
             prepaint_range: prepaint, paint_range: paint, bounds: source.bounds,
+            layout_geometry: source.layout_geometry,
             context: source.context.clone(), rebuild: source.rebuild.clone(),
             splice_safe: source.splice_safe, descendant_count: nested.len(),
             scene_segments: scene_segments_start..self.next_frame.retained_scene_segments.len(),
@@ -2460,7 +2467,7 @@ impl Window {
 
     /// The admitted record still describes this view's inherited context.
     pub(crate) fn retained_view_context_matches(
-        &self,
+        &mut self,
         record: &RetainedViewRecord,
         bounds: Bounds<Pixels>,
     ) -> bool {
@@ -2470,6 +2477,7 @@ impl Window {
         !self.force_view_cache_refresh
             && record.bounds == bounds
             && self.retained_paint_context_matches(&record.context)
+            && self.view_layout_geometry(record.layout_root) == Some(record.layout_geometry)
     }
 
     /// Only a fully passive leaf can move without replaying absolute input or scene coordinates.
@@ -2716,6 +2724,7 @@ impl Window {
                     layout_claims,
                     layout_root: nested.layout_root,
                     bounds: nested.bounds,
+                    layout_geometry: nested.layout_geometry,
                     context: nested.context.clone(),
                     rebuild: nested.rebuild.clone(),
                     splice_safe: nested.splice_safe,

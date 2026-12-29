@@ -474,10 +474,13 @@ impl Element for ViewElement {
                 }
             };
             if let Some(slot) = slot {
+                let layout_geometry = window.view_layout_geometry(state.root)
+                    .expect("view layout exists for paint");
                 window.commit_view_retention(&slot, RetainedViewRecord {
                     layout_root: state.root, layout_claims: std::mem::take(&mut state.claims),
                     layout_state_range: std::mem::take(&mut state.states), prepaint_range: range,
                     paint_range: start..window.paint_index(), bounds, descendant_count,
+                    layout_geometry,
                     scene_segments: segments..window.next_frame.retained_scene_segments.len(),
                     splice_safe: state.splice_safe && window.splice_paint_context_matches(&context),
                     context, rebuild: state.rebuild.take(),

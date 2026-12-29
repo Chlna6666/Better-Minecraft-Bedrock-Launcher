@@ -830,7 +830,7 @@ impl Window {
     /// The request-layout proof still holds for a view whose only inherited
     /// change is its placement in the scrolling content.
     pub(crate) fn scroll_view_translation(
-        &self,
+        &mut self,
         previous: &RetainedViewRecord,
         current: &RetainedPaintContext,
         bounds: Bounds<Pixels>,
@@ -842,6 +842,7 @@ impl Window {
             || bounds.size != previous.bounds.size
             || bounds.origin != previous.bounds.origin + offset
             || viewport != previous.context.visual_content_mask
+            || self.view_layout_geometry(previous.layout_root) != Some(previous.layout_geometry)
         {
             return None;
         }

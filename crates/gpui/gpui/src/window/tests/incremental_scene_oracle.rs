@@ -1042,3 +1042,92 @@ fn shared_sibling_context_requires_exact_clip_offsets_and_text_inheritance(cx: &
     visual.update(|window, cx| window.with_critical_draw(|window| window.draw(cx).clear()));
     assert!(ran.get(), "inherited contexts checked during real prepaint");
 }
+
+
+// A centered disclosure moves its existing descendants by fractions of a
+// device pixel. Even when the rounded root bounds do not change, a child
+// edge or glyph can cross a rounding threshold. Retention must be identical
+// to rebuilding at every intermediate sample, including the reverse motion.
+#[gpui::test]
+fn fractional_vertical_disclosure_matches_full_scene(cx: &mut TestAppContext) {
+    use crate::{div, relative};
+    struct FractionalLeaf;
+    impl Render for FractionalLeaf {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().relative().w(px(180.)).h(px(75.)).flex_none()
+                .bg(crate::rgb(0xe7e9ed))
+                .child(
+                    div().absolute().left(px(12.)).top(px(3.3))
+                        .w(px(90.)).h(px(12.4)).bg(crate::rgb(0x1565ff)),
+                )
+                .child(
+                    div().absolute().left(px(14.)).top(px(20.3))
+                        .size(px(38.4)).rounded(px(7.)).overflow_hidden()
+                        .bg(crate::rgb(0xff8800))
+                        .child(div().size_full().bg(crate::rgb(0x22aa66))),
+                )
+                .child(
+                    div().absolute().left(px(64.)).top(px(23.3))
+                        .text_size(px(13.5)).line_height(relative(1.3))
+                        .child("GPUI layout"),
+                )
+        }
+    }
+
+    struct Disclosure {
+        leaf: Entity<FractionalLeaf>,
+        reveal: f32,
+        clip: bool,
+    }
+    impl Render for Disclosure {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().flex().items_center().justify_center()
+                .child(
+                    div().w(px(220.)).h(px(174. + self.reveal))
+                        .flex().flex_col().bg(crate::white())
+                        .border_1().border_color(crate::black())
+                        .rounded(px(12.)).pt(px(6.)).px(px(18.))
+                        .when(self.clip, |panel| panel.overflow_hidden())
+                        .child(div().h(px(19.3)).flex_none())
+                        .child(div().h(px(self.reveal)).flex_none().overflow_hidden())
+                        .child(self.leaf.clone())
+                        .child(div().flex_1().min_h(px(0.)))
+                        .child(div().h(px(24.4)).flex_none().bg(crate::rgb(0xebedf0))),
+                )
+        }
+    }
+
+    let (root, visual) = cx.add_window_view(|_, cx| Disclosure {
+        leaf: cx.new(|_| FractionalLeaf),
+        reveal: 0.,
+        clip: false,
+    });
+    visual.simulate_resize(size(px(540.), px(360.)));
+    for scale in [1., 1.25, 1.5, 2.] {
+        visual.simulate_scale_factor_change(scale);
+        visual.update(|window, cx| {
+            window.text_system = Rc::new(WindowTextSystem::new(Arc::new(TextSystem::new(
+                Arc::new(OracleTextSystem),
+            ))));
+            for clip in [false, true] {
+                root.update(cx, |view, cx| {
+                    view.clip = clip;
+                    view.reveal = 0.;
+                    cx.notify();
+                });
+                let _ = draw_grid(window, cx, &[]);
+                for step in (0..=32).chain((0..32).rev()) {
+                    root.update(cx, |view, cx| {
+                        view.reveal = step as f32 * 0.25;
+                        cx.notify();
+                    });
+                    let (retained, _) = draw_grid(window, cx, &[]);
+                    window.refresh();
+                    window.force_full_redraw.set(true);
+                    let (full, _) = draw_grid(window, cx, &[]);
+                    assert_eq!(retained, full, "scale={scale} clip={clip} step={step}");
+                }
+            }
+        });
+    }
+}

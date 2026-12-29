@@ -2257,6 +2257,15 @@ impl TaffyLayoutEngine {
         self.layout_time
     }
 
+    /// Native geometry before device-pixel rounding. Two roots with identical
+    /// rounded bounds can still round their descendants differently as a
+    /// fractional origin/extent crosses a child's device-pixel boundary.
+    pub(crate) fn unrounded_geometry(&mut self, id: LayoutId) -> Option<[f32; 4]> {
+        let layout = *self.native_layout.layout(id.into()).ok()?;
+        let (x, y) = self.unrounded_layout_origin(id);
+        Some([x, y, layout.size.width, layout.size.height])
+    }
+
     pub fn layout_bounds(&mut self, id: LayoutId, scale_factor: f32) -> Bounds<Pixels> {
         let scale_bits = scale_factor.to_bits();
         if self.bounds_scale_bits != Some(scale_bits) {

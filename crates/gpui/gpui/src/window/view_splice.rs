@@ -365,7 +365,9 @@ impl Window {
             self.with_gap_scope(&record.rebuild.as_ref()?.application_id, &context.text_style, |window| {
                 window.with_content_mask(Some(context.content_mask), |window| {
                     let bounds = window.layout_bounds(gap.layout_id);
-                    if !window.retained_view_context_matches(record, bounds) {
+                    if !window.retained_view_context_matches(record, bounds)
+                        || window.view_layout_geometry(gap.layout_id) != Some(record.layout_geometry)
+                    {
                         return None;
                     }
                     body.prepaint(window, cx);
@@ -763,7 +765,8 @@ impl Window {
         // use the original placement and let ordinary traversal rebuild a
         // moved slot. No second native-subtree ownership scan is needed.
         splice.parts.iter().all(|part| match part {
-            SplicePart::Dirty(old, gap) => self.layout_bounds(gap.layout_id) == old.bounds,
+            SplicePart::Dirty(old, gap) => self.layout_bounds(gap.layout_id) == old.bounds
+                && self.view_layout_geometry(gap.layout_id) == Some(old.layout_geometry),
             SplicePart::Clean(_) | SplicePart::Ancestor(_) => true,
         })
     }
@@ -959,6 +962,7 @@ impl Window {
                             layout_root: ancestor.old.layout_root, layout_claims: std::mem::take(&mut ancestor.claims),
                             prepaint_range: ancestor.prepaint.take().expect("prepaint range"),
                             paint_range: start..end, bounds: ancestor.old.bounds,
+                            layout_geometry: ancestor.old.layout_geometry,
                             context: ancestor.old.context.clone(), rebuild: ancestor.old.rebuild.clone(),
                             splice_safe: ancestor.old.splice_safe, descendant_count: nested.len(),
                             scene_segments: scene_segments_start..window.next_frame.retained_scene_segments.len(),
