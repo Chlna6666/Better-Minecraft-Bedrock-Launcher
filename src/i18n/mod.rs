@@ -414,6 +414,25 @@ mod tests {
     }
 
     #[test]
+    fn map_account_placeholders_substitute_in_every_locale() {
+        catalog::initialize();
+        for locale in Locale::all() {
+            let value = interpolate_args(
+                catalog::lookup(*locale, "MapAccount.available")
+                    .expect("embedded MapAccount.available")
+                    .parts,
+                crate::i18n_args![("name", "World"), ("owner", "Owner")],
+            );
+            assert!(value.contains("World"), "{value}");
+            assert!(value.contains("Owner"), "{value}");
+            assert!(!value.contains("{{name}}"), "{value}");
+            assert!(!value.contains("{{owner}}"), "{value}");
+            assert!(!value.contains("{name}"), "{value}");
+            assert!(!value.contains("{owner}"), "{value}");
+        }
+    }
+
+    #[test]
     fn positional_interpolation_repeats_unicode_arguments() {
         const PARTS: &[TemplatePart<'static>] = &[
             TemplatePart {
