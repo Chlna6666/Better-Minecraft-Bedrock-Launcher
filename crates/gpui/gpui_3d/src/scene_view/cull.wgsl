@@ -7,7 +7,11 @@ struct Bounds {
     origin: vec4<f32>,
 };
 struct Arguments { vertex_count: atomic<u32>, instance_count: atomic<u32>, first_vertex: u32, first_instance: u32 };
-struct Frame { view_projection: mat4x4<f32> };
+struct Frame {
+    view_projection: mat4x4<f32>,
+    eye: vec4<f32>,
+    viewport: vec4<f32>,
+};
 // minimum.w = 1 when Hi-Z has resident occluders, 0 when it is empty.
 // dispatch.x: active batch count; dispatch.y: starting batch of the
 // contiguous singleton tail. The first dispatch handles [0,y), the second
@@ -34,14 +38,22 @@ var<workgroup> largest_mesh: atomic<u32>;
 
 fn is_occluded(box: Bounds) -> bool {
     if (box.bounds_max.w != 0.0) { return false; }
-    var lo=vec2<f32>(1.0);var hi=vec2<f32>(0.0);var nearest=1.0;
+    var lo=vec2<f32>(1e30);var hi=vec2<f32>(-1e30);var nearest=1.0;
     for(var i=0u;i<8u;i++){
         let p=select(box.bounds_min.xyz,box.bounds_max.xyz,vec3<bool>((i&1u)!=0u,(i&2u)!=0u,(i&4u)!=0u));
         let clip=frame.view_projection*vec4<f32>(p,1.0);
         if(clip.w<=0.0001 || clip.z<0.0){return false;}
-        let ndc=clip.xyz/clip.w;let uv=clamp(ndc.xy*vec2<f32>(0.5,-0.5)+vec2<f32>(0.5),vec2<f32>(0.0),vec2<f32>(1.0));
+        let ndc=clip.xyz/clip.w;let uv=ndc.xy*vec2<f32>(0.5,-0.5)+vec2<f32>(0.5);
         lo=min(lo,uv);hi=max(hi,uv);nearest=min(nearest,ndc.z);
     }
+    // Test the unclipped projected extent, so clipping a large plant at
+    // the viewport edge cannot turn it into a subpixel object. Keep shadow
+    // maps, opaque terrain, blended liquids and near-plane crossings intact.
+    if (box.origin.w > 1.5 && all(frame.viewport.zw > vec2<f32>(0.0))
+        && all((hi-lo)*frame.viewport.zw < vec2<f32>(0.85))) { return true; }
+    if (range.minimum.w <= 0.0) { return false; }
+    lo=clamp(lo,vec2<f32>(0.0),vec2<f32>(1.0));
+    hi=clamp(hi,vec2<f32>(0.0),vec2<f32>(1.0));
     // The first level covering at most two cells per axis is either
     // floor(log2(max span)) or one level coarser if an edge straddles
     // a cell boundary. Preserve the old inclusive UV=1 edge until clamping.
@@ -86,9 +98,9 @@ fn is_visible(box: Bounds) -> bool {
         let positive = select(box.bounds_min.xyz, box.bounds_max.xyz, normal.xyz >= vec3<f32>(0.0));
         if (dot(normal.xyz, positive) + normal.w < 0.0) { return false; }
     }
-    // Empty Hi-Z means no occluder can reject a draw. Preserve frustum/range
-    // tests while avoiding eight clip transforms and four depth reads per draw.
-    if (range.minimum.w <= 0.0) { return true; }
+    if (range.minimum.w < 0.0 || (range.minimum.w == 0.0 && box.origin.w <= 1.5)) {
+        return true;
+    }
     return !is_occluded(box);
 }
 

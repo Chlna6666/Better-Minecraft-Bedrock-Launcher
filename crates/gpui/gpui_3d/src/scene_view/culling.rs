@@ -76,6 +76,18 @@ struct BoundsRecordKey([u32; 12]);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct BatchRecordKey([u32; 4]);
 
+// Preserve the origin range test and distinguish masked voxel parts without
+// growing the resident bounds record or adding another GPU buffer.
+fn origin_flag(draw: &PreparedDraw) -> f32 {
+    if draw.culling_origin.is_none() {
+        0.0
+    } else if draw.material.alpha_mode == crate::AlphaMode::Mask && draw.mesh.gpu_voxels().is_some() {
+        2.0
+    } else {
+        1.0
+    }
+}
+
 impl BoundsRecordKey {
     fn from_draw(draw: &PreparedDraw) -> Self {
         let origin = draw.culling_origin;
@@ -95,7 +107,7 @@ impl BoundsRecordKey {
             origin.map_or(0.0, |v| v.x).to_bits(),
             origin.map_or(0.0, |v| v.y).to_bits(),
             origin.map_or(0.0, |v| v.z).to_bits(),
-            (if origin.is_some() { 1.0_f32 } else { 0.0_f32 }).to_bits(),
+            origin_flag(draw).to_bits(),
         ])
     }
 
@@ -1719,7 +1731,7 @@ fn encode_bounds_into(draws: &[PreparedDraw], bounds: &mut Vec<u8>) {
             origin.map_or(0.0, |value| value.x),
             origin.map_or(0.0, |value| value.y),
             origin.map_or(0.0, |value| value.z),
-            if origin.is_some() { 1.0 } else { 0.0 },
+            origin_flag(draw),
         ] {
             bounds.extend_from_slice(&value.to_le_bytes());
         }
