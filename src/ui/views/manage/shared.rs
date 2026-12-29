@@ -304,6 +304,9 @@ pub(super) fn watch_version_mutation_task(
                             VersionMutationUiCompletion::Renamed { new_name } => {
                                 cx.update_global(|state: &mut ManagePageState, _cx| {
                                     if state.selected().is_some_and(|v| v.path == instance) {
+                                        let renamed = std::path::Path::new(instance.as_ref())
+                                            .with_file_name(new_name.as_str());
+                                        state.picked_path = Some(renamed.to_string_lossy().into_owned().into());
                                         state.selected_folder = Some(new_name.clone().into());
                                     }
                                 });

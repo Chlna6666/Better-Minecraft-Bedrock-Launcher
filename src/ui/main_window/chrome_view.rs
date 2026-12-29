@@ -102,6 +102,8 @@ pub(super) struct AppChromeView {
     cover_editor: Option<cover_editor::CoverEditor>,
     panel_focus: FocusHandle,
     return_focus: Option<FocusHandle>,
+    picker_input: Entity<InputState>,
+    picker_search_focus: FocusHandle,
     search: Entity<InputState>,
     search_highlight: usize,
     search_scroll: ScrollHandle,
@@ -112,6 +114,7 @@ pub(super) struct AppChromeView {
 impl AppChromeView {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let window_handle = window.any_window_handle();
+        let picker_input = cx.new(|cx| InputState::new(window, cx));
         let search = cx.new(|cx| InputState::new(window, cx));
         let index = cx.global::<AppChromeState>().index;
         let subscriptions = vec![
@@ -142,6 +145,25 @@ impl AppChromeView {
                 cx.notify();
             }),
             cx.observe_window_bounds(window, |_, _, cx| cx.notify()),
+            cx.subscribe(&picker_input, |this, input, event: &InputEvent, cx| {
+                if this.panel != Panel::Launcher { return; }
+                match event {
+                    InputEvent::Focus => {
+                        // Reversing a visible collapse by focusing its field is
+                        // allowed. A fully hidden field is not mounted.
+                        this.sheet.set_search_open(true);
+                        cx.notify();
+                    }
+                    InputEvent::Change => {
+                        this.sheet.reset_query(!input.read(cx).value().trim().is_empty());
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { secondary: false } if this.sheet.search_is_open() && !input.read(cx).is_composing() => {
+                        this.choose_highlighted(cx);
+                    }
+                    _ => {}
+                }
+            }),
             cx.subscribe(&search, move |this, _, event: &InputEvent, cx| match event {
                 InputEvent::PressEnter { secondary: false } if this.panel == Panel::Search => {
                     let Some(action) = this.highlighted_search_action(cx) else { return };
@@ -176,6 +198,8 @@ impl AppChromeView {
             cover_editor: None,
             panel_focus: cx.focus_handle(),
             return_focus: None,
+            picker_input,
+            picker_search_focus: cx.focus_handle().tab_stop(true),
             search,
             search_highlight: 0,
             search_scroll: ScrollHandle::new(),
@@ -260,7 +284,15 @@ impl AppChromeView {
                     window.focus(&state.focus_handle(cx), cx);
                 });
             }
-            Panel::Launcher => self.sheet.open(self.reduced),
+            Panel::Launcher => {
+                self.sheet.open(self.reduced);
+                self.sheet.set_search_open(false);
+                self.sheet.reset_query(false);
+                self.picker_input.update(cx, |state, cx| {
+                    state.set_text("", cx);
+                    state.set_placeholder(t!("ManagePage.search_placeholder"), cx);
+                });
+            }
             Panel::AddInstance | Panel::InstanceActions | Panel::Notifications => {}
             Panel::InstanceCover => {
                 let target = cx.global::<AppChromeState>().icon_target.as_ref();

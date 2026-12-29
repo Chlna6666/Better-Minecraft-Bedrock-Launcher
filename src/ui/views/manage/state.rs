@@ -245,6 +245,9 @@ pub struct ManagePageState {
     // copying the source catalog or storing process-global pointer caches.
     pub(crate) versions_source: Arc<[crate::core::version::launch_versions::LaunchVersionEntry]>,
     pub selected_folder: Option<SharedString>,
+    // The automatically suggested first entry may change after the warm catalog
+    // acquires history. An explicit choice instead follows the exact instance.
+    pub(crate) picked_path: Option<SharedString>,
     pub search_input: Option<Entity<InputState>>,
     pub search_query: SharedString,
 
@@ -328,7 +331,17 @@ impl ManagePageState {
 
     pub(crate) fn selected(&self) -> Option<&ManagedVersionEntry> {
         let folder = self.selected_folder.as_ref()?;
-        self.versions.iter().find(|entry| entry.folder == *folder)
+        self.versions.iter().find(|entry| {
+            entry.folder == *folder && self.picked_path.as_ref().is_none_or(|p| p == &entry.path)
+        })
+    }
+
+    pub(crate) fn reconcile_picker_selection(&mut self) {
+        if self.picked_path.is_some() && (self.selected().is_some() || self.loading) {
+            return;
+        }
+        self.picked_path = None;
+        self.selected_folder = self.versions.first().map(|entry| entry.folder.clone());
     }
 
     pub(crate) fn select(&mut self, folder: &SharedString, path: &SharedString) -> bool {
@@ -339,7 +352,9 @@ impl ManagePageState {
         {
             return false;
         }
-        if self.selected_folder.as_ref() != Some(folder) {
+        let changed = self.selected().is_none_or(|current| &current.path != path);
+        self.picked_path = Some(path.clone());
+        if changed {
             self.selected_folder = Some(folder.clone());
             self.asset_selection_mode = false;
             self.selected_asset_keys.clear();
@@ -463,6 +478,7 @@ impl Default for ManagePageState {
             versions: Arc::<[ManagedVersionEntry]>::from(Vec::new()),
             versions_source: Arc::default(),
             selected_folder: None,
+            picked_path: None,
             search_input: None,
             search_query: SharedString::from(""),
             asset_search_query: SharedString::from(""),
@@ -620,6 +636,38 @@ mod tests {
         assert!(state.loaded);
         assert_eq!(state.selected_folder.as_deref(), Some("folder"));
         assert!(!state.has_releasable_route_state());
+    }
+
+    #[test]
+    fn explicit_instance_selection_survives_reordering_not_removal() {
+        let entry = |path: &'static str| super::ManagedVersionEntry {
+            folder: "Shared title".into(),
+            name: "Minecraft".into(),
+            version: "1.26".into(),
+            manifest_version: "1.26".into(),
+            path: path.into(),
+            kind: "GDK".into(),
+            icon_path: None,
+            mod_loaders: Arc::from([]),
+            game_info: Arc::default(),
+        };
+        let (a, b) = (entry("root/a"), entry("root/b"));
+        let mut state = ManagePageState {
+            versions: Arc::from([a.clone(), b.clone()]),
+            ..Default::default()
+        };
+        state.reconcile_picker_selection();
+        assert_eq!(state.selected().unwrap().path, a.path);
+        state.versions = Arc::from([b.clone(), a.clone()]);
+        state.reconcile_picker_selection();
+        assert_eq!(state.selected().unwrap().path, b.path); // provisional selection follows rank
+        assert!(state.select(&a.folder, &a.path));
+        state.reconcile_picker_selection();
+        assert_eq!(state.selected().unwrap().path, a.path); // explicit selection follows identity
+        state.versions = Arc::from([b.clone()]);
+        state.reconcile_picker_selection();
+        assert_eq!(state.selected().unwrap().path, b.path);
+        assert!(state.picked_path.is_none());
     }
 
     #[test]

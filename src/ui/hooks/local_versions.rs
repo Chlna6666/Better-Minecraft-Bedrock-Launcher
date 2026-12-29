@@ -93,7 +93,7 @@ pub fn snapshot(cx: &App) -> LocalVersionsSnapshot {
 }
 
 fn managed_versions_from_snapshot(state: &LocalVersionsSnapshot) -> Vec<ManagedVersionEntry> {
-    state
+    let mut versions: Vec<_> = state
         .versions
         .iter()
         .map(|version| ManagedVersionEntry {
@@ -120,7 +120,11 @@ fn managed_versions_from_snapshot(state: &LocalVersionsSnapshot) -> Vec<ManagedV
             ),
             game_info: version.game_info.clone(),
         })
-        .collect()
+        .collect();
+    crate::ui::state::instance_picker::pin_latest(&mut versions, |entry| {
+        entry.game_info.last_play_time
+    });
+    versions
 }
 
 pub(crate) fn update_game_info(path: PathBuf, info: Arc<GameInfo>, cx: &mut App) {
@@ -136,7 +140,8 @@ pub(crate) fn update_game_info(path: PathBuf, info: Arc<GameInfo>, cx: &mut App)
         if previous == &info {
             return None;
         }
-        let reorder = previous.total_sessions != info.total_sessions;
+        let reorder = previous.total_sessions != info.total_sessions
+            || previous.last_play_time != info.last_play_time;
         let versions = Arc::make_mut(&mut state.versions);
         versions[index].game_info = info.clone();
         if reorder {
@@ -197,18 +202,7 @@ fn sync_manage_page_state(cx: &mut App) {
             state.versions_source = snapshot.versions.clone();
         }
 
-        if let Some(selected) = state.selected_folder.clone() {
-            let exists = state
-                .versions
-                .iter()
-                .any(|version| version.folder == selected);
-            if !exists && !state.loading {
-                state.selected_folder =
-                    state.versions.first().map(|version| version.folder.clone());
-            }
-        } else {
-            state.selected_folder = state.versions.first().map(|version| version.folder.clone());
-        }
+        state.reconcile_picker_selection();
     });
 }
 
@@ -980,6 +974,25 @@ mod tests {
             mod_loaders: Arc::from([]),
             game_info: Arc::default(),
         }
+    }
+
+    #[test]
+    fn picker_promotes_one_recent_instance_without_changing_frequency_order() {
+        use chrono::DateTime;
+        let mut entries = [("rare", 1, Some(9)), ("popular", 80, Some(1)),
+            ("middle", 7, Some(6)), ("never", 0, None)].map(|(folder, sessions, started)| {
+            let mut entry = test_version(folder.as_ref(), folder);
+            let info = Arc::make_mut(&mut entry.game_info);
+            info.total_sessions = sessions;
+            info.last_play_time = started.and_then(|s| DateTime::from_timestamp(s, 0));
+            entry
+        });
+        crate::core::version::launch_versions::sort(&mut entries);
+        let source = super::LocalVersionsSnapshot { versions: Arc::from(entries), ..Default::default() };
+        let picker = super::managed_versions_from_snapshot(&source);
+        assert_eq!(picker.iter().map(|v| v.folder.as_ref()).collect::<Vec<_>>(),
+            ["rare", "popular", "middle", "never"]);
+        assert_eq!(source.versions[0].folder.as_ref(), "popular");
     }
 
     fn write_instance_config(instance_path: &std::path::Path, content: &str) {

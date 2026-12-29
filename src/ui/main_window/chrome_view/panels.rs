@@ -1,6 +1,54 @@
 use super::*;
-use crate::ui::components::{button::command, icon::themed_icon, instance};
+use crate::ui::components::input::Input;
+use crate::ui::components::{
+    button::{command, icon_action},
+    icon::themed_icon,
+    instance,
+    tooltip::Tooltip,
+};
 use crate::ui::navigation;
+use crate::ui::views::manage::state::ManagedVersionEntry;
+use std::sync::Arc;
+
+#[derive(Default)]
+struct PickerFilter {
+    revision: Option<u64>,
+    query: SharedString,
+    // No index allocation or catalog scan for the common, unfiltered case.
+    indices: Option<Arc<[usize]>>,
+}
+
+impl PickerFilter {
+    fn update(&mut self, query: SharedString, revision: u64, versions: &[ManagedVersionEntry]) {
+        if self.revision == Some(revision) && self.query == query {
+            return;
+        }
+        let needle = query.trim().to_lowercase();
+        self.indices = (!needle.is_empty()).then(|| {
+            versions
+                .iter()
+                .enumerate()
+                .filter_map(|(i, v)| {
+                    crate::ui::state::instance_picker::matches(
+                        &needle,
+                        [&v.folder, &v.name, &v.version, &v.manifest_version],
+                    )
+                    .then_some(i)
+                })
+                .collect()
+        });
+        self.query = query;
+        self.revision = Some(revision);
+    }
+    fn count(&self, total: usize) -> usize {
+        self.indices.as_ref().map_or(total, |indices| indices.len())
+    }
+    fn source_index(&self, displayed: usize) -> Option<usize> {
+        self.indices
+            .as_ref()
+            .map_or(Some(displayed), |indices| indices.get(displayed).copied())
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Sheet {
@@ -10,12 +58,19 @@ pub(super) struct Sheet {
     velocity: f32,
     last: Option<Instant>,
     detent_motion: Option<crate::ui::animation::SpringValue>,
+    search_open: bool,
+    search_motion: Option<crate::ui::animation::SpringValue>,
     revealed_selection: bool,
+    filter: PickerFilter,
+    highlight: Option<usize>,
     scroll: UniformListScrollHandle,
 }
 
 const SHEET_HEAD: f32 = 59.;
 const SHEET_FOOT: f32 = 65.;
+// Search lives inside the heading. It does not change the dialog detent,
+// list viewport or footer position.
+const PICKER_SEARCH_HEIGHT: f32 = 38.;
 const SHEET_MAX_ROWS: usize = 4;
 const SHEET_BORDER: f32 = 2.;
 const SHEET_TRAVEL: f32 = 8.;
@@ -32,19 +87,59 @@ fn launch_sheet_size(viewport: Size<Pixels>, len: usize) -> LaunchSheetSize {
     let w = viewport.width / px(1.);
     let h = viewport.height / px(1.);
     let row_height = instance::LAUNCHER_ROW_HEIGHT / px(1.);
-    let space = (h * 0.90 - SHEET_HEAD - SHEET_FOOT - SHEET_BORDER).max(row_height);
+    let fixed = SHEET_HEAD + SHEET_FOOT + SHEET_BORDER;
+    let space = (h * 0.90 - fixed).max(row_height);
     let rows = len
         .max(1)
         .min(SHEET_MAX_ROWS)
         .min((space / row_height).floor() as usize);
     LaunchSheetSize {
         width: 472_f32.min((w * 0.94).max(1.)),
-        height: SHEET_HEAD + SHEET_FOOT + SHEET_BORDER + rows as f32 * row_height,
+        height: (fixed + rows as f32 * row_height).min(h * 0.90),
         rows,
     }
 }
 
 impl Sheet {
+    pub(super) fn search_is_open(&self) -> bool {
+        self.search_open
+    }
+
+    pub(super) fn set_search_open(&mut self, open: bool) {
+        self.search_open = open;
+    }
+
+    fn search_progress(&mut self, now: Instant, reduced: bool, physical_span: f32) -> (f32, bool) {
+        let motion = self
+            .search_motion
+            .get_or_insert_with(|| crate::ui::animation::SpringValue::new(0.));
+        let target = if self.search_open { 1. } else { 0. };
+        if reduced {
+            motion.snap_to(target);
+        } else {
+            motion.retarget(target, now);
+        }
+        let sample = motion.sample(now);
+        // SpringValue's generic normalized threshold can keep a short control
+        // rendering long after it has stopped moving a physical pixel. Stop
+        // only once both remaining displacement and velocity are unobservable.
+        let span = physical_span.max(1.);
+        if sample.done
+            || ((target - sample.value).abs() * span <= 0.5 && sample.velocity.abs() * span <= 18.)
+        {
+            motion.snap_to(target);
+            (target, false)
+        } else {
+            (sample.value.clamp(0., 1.), true)
+        }
+    }
+
+    pub(super) fn reset_query(&mut self, filtering: bool) {
+        self.highlight = None;
+        self.revealed_selection = filtering;
+        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+    }
+
     pub(super) fn open(&mut self, reduced: bool) {
         if !self.visible {
             self.y = SHEET_TRAVEL;
@@ -110,16 +205,101 @@ impl AppChromeView {
             )
     }
 
+    fn refresh_picker_filter(&mut self, cx: &App) {
+        let state = cx.global::<ManagePageState>();
+        self.sheet.filter.update(
+            self.picker_input.read(cx).value(),
+            state.versions_revision,
+            &state.versions,
+        );
+    }
+
+    fn picker_cursor(&self, state: &ManagePageState) -> usize {
+        let len = self.sheet.filter.count(state.versions.len());
+        let default = || {
+            if self.sheet.filter.indices.is_some() {
+                return 0;
+            }
+            state
+                .selected()
+                .and_then(|selected| {
+                    state
+                        .versions
+                        .iter()
+                        .position(|item| item.path == selected.path)
+                })
+                .unwrap_or(0)
+        };
+        self.sheet
+            .highlight
+            .unwrap_or_else(default)
+            .min(len.saturating_sub(1))
+    }
+
+    pub(super) fn choose_highlighted(&mut self, cx: &mut Context<Self>) {
+        self.refresh_picker_filter(cx);
+        let state = cx.global::<ManagePageState>();
+        let Some(item) = self
+            .sheet
+            .filter
+            .source_index(self.picker_cursor(state))
+            .and_then(|i| state.versions.get(i))
+        else {
+            return;
+        };
+        let (folder, path) = (item.folder.clone(), item.path.clone());
+        if cx.update_global(|s: &mut ManagePageState, _| s.select(&folder, &path)) {
+            crate::ui::main_window::finish_instance_switch(cx);
+        }
+    }
+
+    fn toggle_picker_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_picker_search(!self.sheet.search_is_open(), window, cx);
+    }
+
+    fn set_picker_search(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.panel != Panel::Launcher {
+            return;
+        }
+        self.sheet.set_search_open(open);
+        if open {
+            self.picker_input
+                .read(cx)
+                .focus_handle(cx)
+                .focus(window, cx);
+        } else {
+            self.picker_input
+                .update(cx, |state, cx| state.set_text("", cx));
+            self.sheet.reset_query(false);
+            if cx.global::<ManagePageState>().versions.is_empty() {
+                self.panel_focus.focus(window, cx);
+            } else {
+                self.picker_search_focus.focus(window, cx);
+            }
+        }
+        cx.notify();
+    }
+
     pub(super) fn launch_sheet(
         &mut self,
         c: &ThemeColors,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.refresh_picker_filter(cx);
         let state = cx.global::<ManagePageState>();
         let len = state.versions.len();
+        let visible_len = self.sheet.filter.count(len);
+        let highlighted = (self.sheet.highlight.is_some() || self.sheet.filter.indices.is_some())
+            .then(|| self.picker_cursor(state));
         let size = launch_sheet_size(window.viewport_size(), len);
         let now = window.animation_time();
+        let (search_progress, search_animating) =
+            self.sheet
+                .search_progress(now, self.reduced, size.width * window.scale_factor());
+        if search_animating {
+            request_layout_frame(window);
+        }
         let detent = self
             .sheet
             .detent_motion
@@ -133,7 +313,11 @@ impl AppChromeView {
         if !detent_sample.done {
             request_layout_frame(window);
         }
-        let height = detent_sample.value;
+        // Only catalog/viewport changes retarget the sheet. Disclosure is
+        // isolated to the heading so neither the virtual list nor footer moves.
+        let height = detent_sample
+            .value
+            .min(window.viewport_size().height / px(1.) * 0.90);
         if self.sheet.advance(window.animation_time(), self.reduced) {
             request_layout_frame(window);
         }
@@ -146,27 +330,115 @@ impl AppChromeView {
         if closing && opacity <= 0. {
             return div().into_any_element();
         }
-        let head = crate::ui::components::dialog::title_bar(c, t!("Dock.select"), close);
-        let list = if len == 0 {
+        let search_action = (len != 0 || self.sheet.search_is_open()).then(|| {
+            let expanded = self.sheet.search_is_open();
+            let quiet = ThemeColors {
+                text_primary: if expanded {
+                    c.text_primary
+                } else {
+                    c.text_muted
+                },
+                ..*c
+            };
+            Tooltip::new(if expanded {
+                t!("Dock.close_search")
+            } else {
+                t!("ManagePage.search_placeholder")
+            })
+            .attach(
+                icon_action(&quiet, "launch-sheet-search", lucide_gpui::icon!(search))
+                    .debug_selector(|| "launch-sheet-search".to_owned())
+                    .track_focus(&self.picker_search_focus)
+                    .size(px(30.))
+                    .rounded_full()
+                    .border_color(transparent_black())
+                    .bg(if expanded { c.surface_hover } else { c.surface })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_picker_search(window, cx);
+                    })),
+            )
+            .into_any_element()
+        });
+        // The heading stays at a fixed height; only the horizontal search
+        // field grows, from the magnifier toward the title. The title and
+        // toolbar share a stable slot, so wrapping cannot resize the modal.
+        let heading = div()
+            .relative()
+            .flex_1()
+            .min_w(px(0.))
+            .h(px(PICKER_SEARCH_HEIGHT))
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .opacity((1. - search_progress * 1.6).max(0.))
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(px(18.))
+                            .line_height(px(26.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(t!("Dock.select")),
+                    ),
+            )
+            .when(
+                self.sheet.search_is_open() || search_progress > 0.,
+                |heading| {
+                    heading.child(
+                        div()
+                            .absolute()
+                            .right_0()
+                            .top_0()
+                            .h_full()
+                            .w(relative(0.15 + search_progress * 0.85))
+                            .opacity(search_progress)
+                            .child(
+                                Input::new(&self.picker_input)
+                                    .w_full()
+                                    .h_full()
+                                    .cleanable(true),
+                            ),
+                    )
+                },
+            );
+        let head = crate::ui::components::dialog::title_bar_with_content(
+            c,
+            heading,
+            search_action,
+            false,
+            close,
+        );
+        let list = if visible_len == 0 {
             center()
-                .h(instance::LAUNCHER_ROW_HEIGHT)
+                .flex_1()
+                .min_h(px(0.))
                 .px(px(12.))
-                .child(state.error.clone().unwrap_or_else(|| {
-                    if state.loading {
-                        t!("common.loading")
-                    } else {
-                        t!("common.no_installed")
-                    }
-                }))
+                .text_size(px(13.))
+                .text_color(c.text_secondary)
+                .child(if len != 0 {
+                    t!("Dock.no_matches")
+                } else {
+                    state.error.clone().unwrap_or_else(|| {
+                        if state.loading {
+                            t!("common.loading")
+                        } else {
+                            t!("common.no_installed")
+                        }
+                    })
+                })
                 .into_any_element()
         } else {
-            let selected = state.selected_folder.clone();
+            let selected = state.selected().map(|v| v.path.clone());
+            let indices = self.sheet.filter.indices.clone();
             if !self.sheet.revealed_selection {
                 self.sheet.revealed_selection = true;
                 if let Some(index) = state
                     .versions
                     .iter()
-                    .position(|entry| selected.as_ref() == Some(&entry.folder))
+                    .position(|entry| selected.as_ref() == Some(&entry.path))
                     .filter(|index| *index >= size.rows)
                 {
                     self.sheet
@@ -181,14 +453,17 @@ impl AppChromeView {
                 .min_h(px(0.))
                 .px(px(24.))
                 .child(
-                    uniform_list_each("launch-items", len, move |index, _, _| {
-                        let entry = &versions[index];
+                    uniform_list_each("launch-items", visible_len, move |index, _, _| {
+                        let entry = &versions[indices.as_ref().map_or(index, |items| items[index])];
                         instance::switch_row(
                             &colors,
                             entry,
-                            selected.as_ref() == Some(&entry.folder),
+                            selected.as_ref() == Some(&entry.path),
                             index > 0,
                         )
+                        .when(highlighted == Some(index), |row| {
+                            row.bg(colors.surface_hover)
+                        })
                     })
                     .with_item_height(instance::LAUNCHER_ROW_HEIGHT)
                     .scrollbar_width(px(6.))
@@ -261,6 +536,57 @@ impl AppChromeView {
             self.layer(backdrop)
         };
         layer
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.panel != Panel::Launcher {
+                    return;
+                }
+                let key = &event.keystroke;
+                if key.key == "f"
+                    && (key.modifiers.control || key.modifiers.platform)
+                    && !key.modifiers.alt
+                    && !key.modifiers.shift
+                    && !cx.global::<ManagePageState>().versions.is_empty()
+                {
+                    this.set_picker_search(true, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                let input = this.picker_input.read(cx);
+                if key.key == "escape" && this.sheet.search_is_open() {
+                    if !input.is_composing() {
+                        this.set_picker_search(false, window, cx);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                if !this.sheet.search_is_open()
+                    || !input.focus_handle(cx).is_focused(window)
+                    || input.is_composing()
+                    || event.keystroke.modifiers.modified()
+                {
+                    return;
+                }
+                let delta = match event.keystroke.key.as_str() {
+                    "up" => -1,
+                    "down" => 1,
+                    _ => return,
+                };
+                this.refresh_picker_filter(cx);
+                let state = cx.global::<ManagePageState>();
+                let count = this.sheet.filter.count(state.versions.len());
+                if count > 0 {
+                    let next = this
+                        .picker_cursor(state)
+                        .saturating_add_signed(delta)
+                        .min(count - 1);
+                    this.sheet.highlight = Some(next);
+                    this.sheet
+                        .scroll
+                        .scroll_to_item(next, ScrollStrategy::Center);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             .child(
                 div()
                     .absolute()
@@ -509,6 +835,68 @@ mod tests {
         let wide = size(px(1366.), px(1200.));
         assert_eq!(launch_sheet_size(wide, 12).rows, 4);
         assert_eq!(launch_sheet_size(wide, 2).rows, 2);
+    }
+
+    #[test]
+    fn search_disclosure_reverses_from_its_current_value_and_settles() {
+        let now = Instant::now();
+        let mut sheet = Sheet::default();
+        assert_eq!(sheet.search_progress(now, false, 472.), (0., false));
+        sheet.set_search_open(true);
+        assert_eq!(sheet.search_progress(now, false, 472.), (0., true));
+        let partial_time = now + Duration::from_millis(100);
+        let (partial, animating) = sheet.search_progress(partial_time, false, 472.);
+        assert!(animating && partial > 0. && partial < 1.);
+        sheet.set_search_open(false);
+        let (reversed, _) = sheet.search_progress(partial_time, false, 472.);
+        assert!((partial - reversed).abs() < 0.0001);
+        let closing_time = partial_time + Duration::from_millis(100);
+        let (closing, _) = sheet.search_progress(closing_time, false, 472.);
+        assert!(closing < partial);
+        sheet.set_search_open(true);
+        let (reopened, _) = sheet.search_progress(closing_time, false, 472.);
+        assert!((closing - reopened).abs() < 0.0001);
+        assert_eq!(
+            sheet.search_progress(now + Duration::from_secs(5), false, 472.),
+            (1., false)
+        );
+        sheet.set_search_open(false);
+        sheet.search_progress(now + Duration::from_secs(5), false, 472.);
+        assert_eq!(
+            sheet.search_progress(now + Duration::from_secs(10), false, 472.),
+            (0., false)
+        );
+    }
+
+    #[test]
+    fn disclosure_stops_when_subpixel_tail_is_no_longer_visible() {
+        let now = Instant::now();
+        for physical_span in [266., 344., 688., 1000.] {
+            let mut sheet = Sheet::default();
+            sheet.set_search_open(true);
+            sheet.search_progress(now, false, physical_span);
+            let settled = now + Duration::from_millis(650);
+            assert_eq!(
+                sheet.search_progress(settled, false, physical_span),
+                (1., false)
+            );
+            sheet.set_search_open(false);
+            sheet.search_progress(settled, false, physical_span);
+            assert_eq!(
+                sheet.search_progress(settled + Duration::from_millis(650), false, physical_span),
+                (0., false)
+            );
+        }
+    }
+
+    #[test]
+    fn reduced_motion_disclosure_changes_without_requesting_frames() {
+        let now = Instant::now();
+        let mut sheet = Sheet::default();
+        sheet.set_search_open(true);
+        assert_eq!(sheet.search_progress(now, true, 472.), (1., false));
+        sheet.set_search_open(false);
+        assert_eq!(sheet.search_progress(now, true, 472.), (0., false));
     }
 
     #[test]
