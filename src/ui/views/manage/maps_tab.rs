@@ -386,7 +386,7 @@ fn render_map_card(
                                 resolve_asset_by_key(cx.global::<ManagePageState>(), &map_id)
                             {
                                 let _ = view
-                                    .update(cx, |_, cx| launch_map_version(&version, &asset, cx));
+                                    .update(cx, |this, cx| launch_map_version(this, &version, &asset, cx));
                             }
                         }
                     }),

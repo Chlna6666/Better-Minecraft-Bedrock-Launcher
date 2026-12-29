@@ -25,6 +25,7 @@ pub struct ManagePageView {
     pub(super) loader_dialog_path: Option<SharedString>,
     pub(super) confirm_dialog: Option<ConfirmDialogState>,
     pub(super) options_editor: Option<Entity<options_editor::Editor>>,
+    pub(super) world_account: Option<world_account::Prompt>,
     pub(super) transfer_dialog: Option<transfer::TransferDialog>,
     pub(super) value_prompt: Option<ValuePromptDialogState>,
     pub(super) mod_type_dialog: Option<ModTypeDialogState>,
@@ -93,6 +94,9 @@ impl ManagePageView {
                     cx.notify();
                 }
             }),
+            cx.observe_global::<crate::ui::state::bedrock_auth::BedrockAuthState>(|this, cx| {
+                if this.world_account.is_some() { cx.notify(); }
+            }),
             cx.observe_global::<ThemeState>(|this, cx| {
                 if this.active {
                     cx.notify();
@@ -138,6 +142,7 @@ impl ManagePageView {
             version_settings_modal: None,
             loader_dialog_path: None,
             confirm_dialog: None,
+            world_account: None,
             transfer_dialog: None,
             options_editor: None,
             value_prompt: None,
@@ -174,6 +179,7 @@ impl ManagePageView {
         }
         self.active = active;
         if !active {
+            self.world_account = None;
             self.screenshot_preview = None;
             self.appearance_preview = None;
         }

@@ -1473,6 +1473,9 @@ pub fn render_manage_overlay(
 ) -> Option<AnyElement> {
     let body_inset = px(if viewport.width <= px(760.) { 16. } else { 24. });
     if let Some(editor) = &view.read(cx).options_editor {return Some(modal::layer(editor.clone(),colors.backdrop));}
+    if let Some(prompt) = view.read(cx).world_account.as_ref() {
+        return Some(world_account::render(prompt, colors, view.downgrade(), viewport, cx));
+    }
     if let Some(draft) = view.read(cx).transfer_dialog.as_ref() {
         return Some(transfer::render(draft, colors, i18n, view.downgrade()));
     }

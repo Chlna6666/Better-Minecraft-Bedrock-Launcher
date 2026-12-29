@@ -437,6 +437,7 @@ impl ManagePageView {
         let config = key.as_ref().and_then(snapshots::cached);
         let instance_changed = self.last_selected_instance_revision.path != identity.path;
         self.last_selected_instance_revision = identity;
+        self.world_account = None;
         self.version_settings_modal = None;
         self.confirm_dialog = None;
         if !self.transfer_dialog.as_ref().is_some_and(|draft| draft.pending) {

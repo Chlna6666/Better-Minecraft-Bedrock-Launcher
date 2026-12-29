@@ -469,7 +469,8 @@ impl ManagePageView {
         let Some(editor) = self.level_dat_editor.as_ref() else {
             return;
         };
-        launch_map_version(&editor.version, &editor.asset, cx);
+        let (version, asset) = (editor.version.clone(), editor.asset.clone());
+        launch_map_version(self, &version, &asset, cx);
     }
 
     pub fn open_code_window(&mut self, cx: &mut Context<Self>) {

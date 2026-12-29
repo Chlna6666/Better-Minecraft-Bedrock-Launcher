@@ -1,6 +1,6 @@
 use super::*;
 use crate::core::minecraft::{
-    assets::transfer::{self, Account, Mode, Request},
+    assets::transfer::{self, Account, Mode, Request, Source},
     paths::{GameDataRoot, GameTargetDir},
     player_directory::{self, Identity},
 };
@@ -14,18 +14,36 @@ struct Player {
 }
 
 #[derive(Clone)]
+struct SourcePlayer {
+    account: Source,
+    label: SharedString,
+}
+
+#[derive(Clone)]
 pub(super) struct TransferDialog {
     instance: SharedString,
     root: GameDataRoot,
-    source: Player,
+    source: SourcePlayer,
     destinations: Vec<Player>,
     destination: Option<usize>,
+    active_destination: Option<u64>,
     kind: GameTargetDir,
     paths: Vec<PathBuf>,
     keys: Vec<SharedString>,
     mode: Mode,
     move_allowed: bool,
     pub(super) pending: bool,
+}
+
+#[cfg(test)]
+impl TransferDialog {
+    pub(super) fn confirmed_target_for_test(&self) -> Option<(u64, bool)> {
+        self.destination.and_then(|i| self.destinations.get(i)).map(|p| (p.account.xuid,self.mode == Mode::Move))
+    }
+}
+
+fn active_target(cx: &App, id: u64) -> bool {
+    super::world_account::active(cx) == Some(id)
 }
 
 fn target_kind(state: &ManagePageState) -> Option<GameTargetDir> {
@@ -62,18 +80,25 @@ fn player(user: &state::ManageGdkUser, cx: &App) -> Option<Player> {
     })
 }
 
-fn source(state: &ManagePageState, cx: &App) -> Option<Player> {
+fn source(state: &ManagePageState, cx: &App, allow_unlinked: bool) -> Option<SourcePlayer> {
     let folder = state.selected_gdk_user.as_deref()?;
     let user = state
         .gdk_users
         .iter()
         .find(|user| user.folder_name.as_ref() == folder)?;
-    player(user, cx)
+    if let Some(player) = player(user, cx) {
+        return Some(SourcePlayer { account: Source::Verified(player.account), label: player.label });
+    }
+    let identity = gdk_player::index(cx).map_or_else(|| user.directory_evidence.identity(), |i| i.resolve(user.directory_evidence));
+    (allow_unlinked && state.tab == ManageTab::Map && identity == Identity::Unknown
+        && transfer::is_unlinked_directory(folder)).then(|| SourcePlayer {
+        account: Source::UnlinkedWorld(folder.to_string()), label: t!("ManagePage.unknown_player"),
+    })
 }
 
-fn private_asset(asset: &ManageAssetEntry, kind: GameTargetDir, source: &Account) -> bool {
+fn private_asset(asset: &ManageAssetEntry, kind: GameTargetDir, source: &Source) -> bool {
     let parent = PathBuf::from("Users")
-        .join(&source.folder)
+        .join(source.folder())
         .join("games")
         .join("com.mojang")
         .join(kind.name());
@@ -82,21 +107,21 @@ fn private_asset(asset: &ManageAssetEntry, kind: GameTargetDir, source: &Account
         .is_some_and(|path| path.ends_with(parent))
 }
 
-fn destination_players(state: &ManagePageState, source: &Account, cx: &App) -> Vec<Player> {
+fn destination_players(state: &ManagePageState, source: &Source, cx: &App) -> Vec<Player> {
     let mut seen = HashSet::new();
     let mut rows: Vec<_> = state
         .gdk_users
         .iter()
         .filter_map(|user| player(user, cx))
         .filter(|p| {
-            p.account.xuid != source.xuid && !p.account.folder.eq_ignore_ascii_case(&source.folder)
+            Some(p.account.xuid) != source.xuid() && !p.account.folder.eq_ignore_ascii_case(source.folder())
         })
         .filter(|p| seen.insert(p.account.xuid))
         .collect();
     if let Some(index) = gdk_player::index(cx) {
         for (xuid, name) in index.known_accounts() {
             let folder = player_directory::folder_id(xuid).to_string();
-            if xuid != source.xuid
+            if Some(xuid) != source.xuid() && !folder.eq_ignore_ascii_case(source.folder())
                 && !seen.contains(&xuid)
                 && !state
                     .gdk_users
@@ -126,18 +151,25 @@ pub(super) fn can_transfer_asset(
     let Some(kind) = target_kind(state) else {
         return false;
     };
-    let Some(source) = source(state, cx) else {
+    let Some(source) = source(state, cx, false) else {
         return false;
     };
     private_asset(asset, kind, &source.account)
         && !destination_players(state, &source.account, cx).is_empty()
 }
 
+pub(super) fn can_transfer_to(state: &ManagePageState, asset: &ManageAssetEntry, xuid: u64, cx: &App) -> bool {
+    target_kind(state).zip(source(state, cx, true)).is_some_and(|(kind, source)| {
+        private_asset(asset, kind, &source.account)
+            && destination_players(state, &source.account, cx).iter().any(|p| p.account.xuid == xuid)
+    })
+}
+
 pub(super) fn can_transfer_selection(state: &ManagePageState, cx: &App) -> bool {
     let Some(kind) = target_kind(state) else {
         return false;
     };
-    let Some(source) = source(state, cx) else {
+    let Some(source) = source(state, cx, false) else {
         return false;
     };
     !state.selected_asset_keys.is_empty()
@@ -153,6 +185,10 @@ pub(super) fn can_transfer_selection(state: &ManagePageState, cx: &App) -> bool 
 
 impl ManagePageView {
     pub(super) fn request_transfer(&mut self, key: Option<SharedString>, cx: &mut Context<Self>) {
+        self.request_transfer_to(key, None, cx);
+    }
+
+    pub(super) fn request_transfer_to(&mut self, key: Option<SharedString>, active_destination: Option<u64>, cx: &mut Context<Self>) {
         if self.transfer_dialog.as_ref().is_some_and(|d| d.pending) {
             return;
         }
@@ -161,7 +197,7 @@ impl ManagePageView {
             state.selected().map(|v| v.path.clone()),
             self.game_root.clone(),
             target_kind(state),
-            source(state, cx),
+            source(state, cx, active_destination.is_some()),
         ) else {
             toast::error(cx, t!("AccountTransfer.unavailable"));
             return;
@@ -180,7 +216,14 @@ impl ManagePageView {
             toast::error(cx, t!("AccountTransfer.unavailable"));
             return;
         }
-        let destinations = destination_players(state, &source.account, cx);
+        let mut destinations = destination_players(state, &source.account, cx);
+        if let Some(xuid) = active_destination {
+            if !active_target(cx, xuid) {
+                toast::error(cx, t!("AccountTransfer.changed"));
+                return;
+            }
+            destinations.retain(|p| p.account.xuid == xuid);
+        }
         if destinations.is_empty() {
             toast::error(cx, t!("AccountTransfer.unavailable"));
             return;
@@ -208,6 +251,7 @@ impl ManagePageView {
             kind,
             paths,
             keys,
+            active_destination,
             destination: (destinations.len() == 1).then_some(0),
             destinations,
             mode: Mode::Copy,
@@ -233,10 +277,11 @@ impl ManagePageView {
         };
         let state = cx.global::<ManagePageState>();
         // Do not execute a stale dialog after a directory/account/instance switch.
-        if state.selected().is_none_or(|v| v.path != draft.instance)
+        if draft.active_destination.is_some_and(|xuid| !active_target(cx, xuid) || target.account.xuid != xuid)
+            || state.selected().is_none_or(|v| v.path != draft.instance)
             || self.game_root.as_ref() != Some(&draft.root)
             || target_kind(state) != Some(draft.kind)
-            || source(state, cx).is_none_or(|p| p.account != draft.source.account)
+            || source(state, cx, draft.active_destination.is_some()).is_none_or(|p| p.account != draft.source.account)
             || !destination_players(state, &draft.source.account, cx)
                 .iter()
                 .any(|p| p.account == target.account)
@@ -353,7 +398,7 @@ pub(super) fn render(
             })
             .collect(),
         draft.destination.unwrap_or(usize::MAX),
-        !draft.pending,
+        !draft.pending && draft.active_destination.is_none(),
         move |index, _, cx| {
             let _ = set_target.update(cx, |this, cx| {
                 if let Some(draft) = this.transfer_dialog.as_mut().filter(|d| !d.pending)
@@ -406,7 +451,7 @@ pub(super) fn render(
     let count = draft.paths.len().to_string();
     let from = SharedString::from(format!(
         "{} · {}",
-        draft.source.label, draft.source.account.folder
+        draft.source.label, draft.source.account.folder()
     ));
     let content = v_stack()
         .gap(px(12.))

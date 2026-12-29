@@ -4408,3 +4408,13 @@ PluginPathPicker.path_encoding=無法表示此路徑，請選擇使用有效 Uni
 PluginPathPicker.file_type=所選檔案類型與目前篩選條件不符，請重新選擇。
 
 Common.input_clear=清空輸入
+
+MapAccount.title=這個世界屬於其他帳號
+MapAccount.available=要使用 {owner} 開啟「{name}」嗎？僅限本次啟動，不會更改啟動器的登入帳號。
+MapAccount.unavailable=無法切換至「{name}」所屬的帳號。你可以將世界移轉至目前帳號。
+MapAccount.checking=正在檢查「{name}」所屬的帳號。
+MapAccount.once=僅本次以所屬帳號啟動
+MapAccount.switch=切換啟動器帳號並啟動
+MapAccount.transfer=移轉至目前帳號
+MapAccount.busy=已有啟動工作，請稍後再試。
+MapAccount.no_target=請登入有效的目標帳號，並確認世界資料夾的歸屬。

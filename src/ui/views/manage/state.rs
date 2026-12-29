@@ -719,15 +719,18 @@ pub struct ManagedVersionEntry {
 
 impl ManagedVersionEntry {
     pub(crate) fn launch(&self, args: Option<SharedString>, cx: &mut gpui::App) {
-        let descriptor = crate::ui::hooks::launcher::LaunchVersionDescriptor {
+        let _ = crate::ui::hooks::launcher::start(self.launch_descriptor(args), cx);
+    }
+
+    pub(super) fn launch_descriptor(&self, args: Option<SharedString>) -> crate::ui::hooks::launcher::LaunchVersionDescriptor {
+        crate::ui::hooks::launcher::LaunchVersionDescriptor {
             folder: self.folder.clone(),
             name: self.name.clone(),
             version: self.version.clone(),
             kind: self.kind.clone(),
             path: self.path.clone(),
             launch_args: args,
-        };
-        let _ = crate::ui::hooks::launcher::start(descriptor, cx);
+        }
     }
 
     pub(crate) fn subtitle(&self) -> SharedString {

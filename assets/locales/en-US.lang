@@ -4731,3 +4731,13 @@ PluginPathPicker.path_encoding=This path cannot be represented. Choose a file wi
 PluginPathPicker.file_type=The selected file type does not match the filter. Choose another file.
 
 Common.input_clear=Clear input
+
+MapAccount.title=This world belongs to another account
+MapAccount.available=Open “{name}” as {owner}? Launching once leaves your launcher account unchanged.
+MapAccount.unavailable=The account that owns “{name}” is unavailable. You can transfer the world to your current account.
+MapAccount.checking=Checking the account that owns “{name}”.
+MapAccount.once=Launch once as the owner
+MapAccount.switch=Switch launcher account and launch
+MapAccount.transfer=Transfer to current account
+MapAccount.busy=Another launch is in progress. Try again shortly.
+MapAccount.no_target=Sign in to a destination account and verify the world folder’s owner.

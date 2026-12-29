@@ -49,6 +49,7 @@ pub(crate) mod level_dat_editor;
 mod level_dat_schema;
 mod lifecycle;
 mod maps_tab;
+mod world_account;
 mod transfer;
 mod options_editor;
 #[cfg(all(windows, debug_assertions))]

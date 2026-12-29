@@ -22,6 +22,17 @@ pub(crate) struct Account {
     pub xuid: u64,
 }
 
+/// A disconnected world's local folder is a file scope, never a sign-in identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Source {
+    Verified(Account),
+    UnlinkedWorld(String),
+}
+impl Source {
+    pub(crate) fn folder(&self) -> &str { match self { Self::Verified(a) => &a.folder, Self::UnlinkedWorld(f) => f } }
+    pub(crate) fn xuid(&self) -> Option<u64> { match self { Self::Verified(a) => Some(a.xuid), Self::UnlinkedWorld(_) => None } }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mode {
     Copy,
@@ -31,7 +42,7 @@ pub(crate) enum Mode {
 #[derive(Clone, Debug)]
 pub(crate) struct Request {
     pub root: GameDataRoot,
-    pub source: Account,
+    pub source: Source,
     pub destination: Account,
     pub kind: GameTargetDir,
     pub paths: Vec<PathBuf>,
@@ -74,6 +85,10 @@ impl From<io::Error> for Error {
 
 type Result<T> = std::result::Result<T, Error>;
 static TRANSFERS: Mutex<()> = Mutex::new(());
+
+pub(crate) fn is_unlinked_directory(name: &str) -> bool {
+    name.parse::<u64>().is_ok_and(|id| id != 0 && id.to_string() == name)
+}
 
 fn plain_component(value: &str) -> Result<()> {
     archive::safe_path(value)?;
@@ -473,10 +488,10 @@ fn copy(item: &Item, staged: &Path) -> Result<()> {
 fn apply(request: &Request, idle: impl Fn() -> Result<()>) -> Result<Vec<PathBuf>> {
     idle()?;
     if request.root.build_type != BuildType::Gdk
-        || request.source.xuid == request.destination.xuid
+        || request.source.xuid() == Some(request.destination.xuid)
         || request
             .source
-            .folder
+            .folder()
             .eq_ignore_ascii_case(&request.destination.folder)
         || request.paths.is_empty()
         || !matches!(
@@ -491,7 +506,27 @@ fn apply(request: &Request, idle: impl Fn() -> Result<()>) -> Result<Vec<PathBuf
         return Err(Error::UnsafePath);
     }
     archive::directories(&request.root.path)?;
-    let source_scope = scope(&request.root.path, &request.source, false)?;
+    let source_scope = match &request.source {
+        Source::Verified(a) => scope(&request.root.path, a, false)?,
+        Source::UnlinkedWorld(folder) => {
+            if request.kind != GameTargetDir::MinecraftWorlds
+                || !is_unlinked_directory(folder)
+                || folder == &player_directory::folder_id(request.destination.xuid).to_string() {
+                return Err(Error::UnsafePath);
+            }
+            let users = request.root.path.join("Users");
+            archive::directories(&users)?;
+            let player = users.join(folder);
+            archive::directories(&player)?;
+            // A conflicting or newly identified owner requires fresh selection.
+            if !matches!(player_directory::read_recorded_xuid(&player), player_directory::RecordedXuid::Missing) {
+                return Err(Error::Changed);
+            }
+            let dir = user_com_mojang_dir(&request.root.path, folder);
+            archive::directories(&dir)?;
+            dir
+        }
+    };
     let target_scope = scope(&request.root.path, &request.destination, true)?;
     let shared = user_com_mojang_dir(&request.root.path, "Shared");
     let source_parent = source_scope.join(request.kind.name());
@@ -673,7 +708,7 @@ mod tests {
                 build_type: BuildType::Gdk,
                 edition: Edition::Release,
             },
-            source,
+            source: Source::Verified(source),
             destination,
             kind: GameTargetDir::MinecraftWorlds,
             paths: vec![world.clone()],
@@ -721,6 +756,27 @@ mod tests {
         req.destination.folder = "Shared".into();
         assert_eq!(apply(&req, || Ok(())), Err(Error::UnsafePath));
         assert!(world.exists());
+    }
+
+    #[test]
+    fn world_account_offline_private_folder_can_only_transfer_local_worlds() {
+        let (_root, mut req, world, to) = fixture();
+        let folder = req.source.folder().to_owned();
+        req.source = Source::UnlinkedWorld(folder.clone());
+        assert!(apply(&req, || Ok(())).unwrap()[0].starts_with(&to));
+        assert!(world.exists()); // copy is default
+        req.kind = GameTargetDir::ResourcePacks;
+        assert_eq!(apply(&req, || Ok(())), Err(Error::UnsafePath));
+        req.kind = GameTargetDir::MinecraftWorlds;
+        for invalid in ["Shared", "../outside", "001", "0"] {
+            req.source = Source::UnlinkedWorld(invalid.into());
+            assert_eq!(apply(&req, || Ok(())), Err(Error::UnsafePath));
+        }
+        req.source = Source::UnlinkedWorld(folder.clone());
+        let options = user_com_mojang_dir(&req.root.path, &folder).join("minecraftpe");
+        fs::create_dir_all(&options).unwrap();
+        fs::write(options.join("options.txt"), "last_xuid:999\n").unwrap();
+        assert_eq!(apply(&req, || Ok(())), Err(Error::Changed));
     }
 
     #[test]

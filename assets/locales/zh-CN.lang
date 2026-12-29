@@ -4731,3 +4731,13 @@ PluginPathPicker.path_encoding=无法表示此路径，请选择使用有效 Uni
 PluginPathPicker.file_type=所选文件类型与当前筛选条件不符，请重新选择。
 
 Common.input_clear=清空输入
+
+MapAccount.title=这张地图属于其他账号
+MapAccount.available=要用 {owner} 打开「{name}」吗？仅本次启动不会更改启动器的登录账号。
+MapAccount.unavailable=无法切换到「{name}」的所属账号。你可以将地图迁移到当前账号。
+MapAccount.checking=正在检查「{name}」的所属账号。
+MapAccount.once=仅本次用所属账号启动
+MapAccount.switch=切换启动器账号并启动
+MapAccount.transfer=迁移到当前账号
+MapAccount.busy=已有启动任务，请稍后重试。
+MapAccount.no_target=请先登录有效的目标账号，并确认地图目录归属。
