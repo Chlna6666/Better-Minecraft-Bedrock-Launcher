@@ -17,7 +17,7 @@ pub(crate) use common::{commit_background_preview, persist_download_api_key};
 
 pub(crate) fn open_installed_plugin(cx: &mut App, id: SharedString) {
     crate::ui::navigation::set_route(cx, crate::ui::navigation::AppRoute::Settings);
-    tabs::select(state::SettingsTab::Plugins, cx);
+    tabs::select_page(state::SettingsTab::Plugins, cx);
     plugins::set_detail(Some(id), cx);
 }
 
@@ -29,6 +29,7 @@ mod launcher;
 pub(crate) use launcher::{apply_onboarding_language, onboarding_language_code, toggle_usage_stats};
 mod layout;
 mod overview;
+mod page_scroll;
 mod plugins;
 mod preview;
 #[cfg(target_os = "linux")]
@@ -37,20 +38,21 @@ mod rows;
 pub mod state;
 mod storage;
 mod tabs;
+pub(crate) use tabs::select_page;
 
 pub(crate) fn open_download_preferences(cx: &mut App) {
-    tabs::select(SettingsTab::Launcher, cx);
+    tabs::select_page(SettingsTab::Launcher, cx);
     launcher::open_panel(state::LauncherPanel::Downloads, cx);
     crate::ui::navigation::navigate_to(cx, crate::ui::navigation::AppRoute::Settings);
 }
 
 pub(crate) fn open_cloud_storage(cx: &mut App) {
-    tabs::select(SettingsTab::CloudStorage, cx);
+    tabs::select_page(SettingsTab::CloudStorage, cx);
     crate::ui::navigation::navigate_to(cx, AppRoute::Settings);
 }
 
 pub(crate) fn open_log_settings(cx: &mut App) {
-    tabs::select(SettingsTab::Launcher, cx);
+    tabs::select_page(SettingsTab::Launcher, cx);
     launcher::open_panel(state::LauncherPanel::Logs, cx);
     crate::ui::navigation::navigate_to(cx, AppRoute::Settings);
 }
@@ -202,9 +204,17 @@ enum SettingsContentProjection {
         keep_downloaded_packages: bool,
         modify_appx_manifest: bool,
         directory_revision: u64,
-        compatibility: bool,
+        scroll_id: usize,
     },
-    About(bool),
+    Compatibility {
+        fix_uwp_minimize: bool,
+        modify_appx_manifest: bool,
+        scroll_id: usize,
+    },
+    About {
+        credits: bool,
+        scroll_id: usize,
+    },
     Conservative(SettingsTab),
 }
 
@@ -217,11 +227,19 @@ impl SettingsContentProjection {
                 keep_downloaded_packages: state.keep_downloaded_packages,
                 modify_appx_manifest: state.modify_appx_manifest,
                 directory_revision: state.directory_revision,
-                compatibility: state.expanded.contains("game-compatibility"),
+                scroll_id: state.page_scroll.id(state.scroll_scope()),
+            },
+            SettingsTab::Compatibility => Self::Compatibility {
+                fix_uwp_minimize: state.fix_uwp_minimize,
+                modify_appx_manifest: state.modify_appx_manifest,
+                scroll_id: state.page_scroll.id(state.scroll_scope()),
             },
             // The About main content depends on UpdateState, ThemeState and I18n.
             // Sponsors/dependencies/agreement dialogs have a separate overlay View.
-            SettingsTab::About => Self::About(state.credits),
+            SettingsTab::About => Self::About {
+                credits: state.credits,
+                scroll_id: state.page_scroll.id(state.scroll_scope()),
+            },
             tab => Self::Conservative(tab),
         }
     }
@@ -234,6 +252,7 @@ impl SettingsContentProjection {
 struct SettingsContentView {
     _subscriptions: Vec<Subscription>,
     gallery: preview::Gallery,
+    last_preview_entry: Option<usize>,
     cloud_storage: Option<Entity<crate::ui::window::cloud_saves::StorageSettings>>,
     last_update_checking: bool,
     last_projection: SettingsContentProjection,
@@ -250,7 +269,9 @@ impl SettingsContentView {
                 if !this.active {
                     return;
                 }
-                let next = SettingsContentProjection::from_state(cx.global::<SettingsPageState>());
+                let state = cx.global::<SettingsPageState>();
+                this.sync_preview_entry(state);
+                let next = SettingsContentProjection::from_state(state);
                 let changed = this.last_projection.should_notify(next);
                 this.last_projection = next;
                 if changed {
@@ -308,6 +329,7 @@ impl SettingsContentView {
         Self {
             _subscriptions: subscriptions,
             gallery: preview::Gallery::new(cx),
+            last_preview_entry: None,
             cloud_storage: None,
             last_update_checking,
             last_projection,
@@ -315,12 +337,23 @@ impl SettingsContentView {
         }
     }
 
+    fn sync_preview_entry(&mut self, state: &SettingsPageState) {
+        if state.tab == SettingsTab::Preview {
+            let entry = state.page_scroll.id(page_scroll::Scope::Detail);
+            if self.last_preview_entry != Some(entry) {
+                self.gallery.reset_entry();
+                self.last_preview_entry = Some(entry);
+            }
+        }
+    }
+
     fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
         if self.active != active {
             self.active = active;
             if active {
-                self.last_projection =
-                    SettingsContentProjection::from_state(cx.global::<SettingsPageState>());
+                let state = cx.global::<SettingsPageState>();
+                self.sync_preview_entry(state);
+                self.last_projection = SettingsContentProjection::from_state(state);
                 cx.notify();
             }
         }
@@ -354,7 +387,7 @@ impl Render for SettingsPageView {
                 SettingsTab::ProtonGdk => {
                     proton_gdk::ensure_runner_snapshot(cx);
                 }
-                SettingsTab::Overview | SettingsTab::Preview | SettingsTab::Game | SettingsTab::Customization | SettingsTab::About | SettingsTab::CloudStorage => {}
+                SettingsTab::Overview | SettingsTab::Preview | SettingsTab::Game | SettingsTab::Compatibility | SettingsTab::Customization | SettingsTab::About | SettingsTab::CloudStorage => {}
             });
         }
 
@@ -721,6 +754,21 @@ mod content_projection_tests {
         assert!(!previous.should_notify(SettingsContentProjection::from_state(&settings)));
         settings.fix_uwp_minimize = !settings.fix_uwp_minimize;
         assert!(previous.should_notify(SettingsContentProjection::from_state(&settings)));
+    }
+
+    #[test]
+    fn compatibility_projection_tracks_only_its_controls_and_entry_identity() {
+        let mut settings = SettingsPageState::default();
+        settings.tab = SettingsTab::Compatibility;
+        let before = SettingsContentProjection::from_state(&settings);
+        settings.directory_revision += 1;
+        settings.keep_downloaded_packages = !settings.keep_downloaded_packages;
+        assert!(!before.should_notify(SettingsContentProjection::from_state(&settings)));
+        settings.fix_uwp_minimize = !settings.fix_uwp_minimize;
+        let changed = SettingsContentProjection::from_state(&settings);
+        assert!(before.should_notify(changed));
+        settings.page_scroll.reset(super::page_scroll::Scope::Detail);
+        assert!(changed.should_notify(SettingsContentProjection::from_state(&settings)));
     }
 
     #[test]

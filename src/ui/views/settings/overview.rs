@@ -5,8 +5,8 @@ use crate::ui::theme::ThemeColors;
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 
-use super::state::{SettingsPageState, SettingsTab};
-use super::{game, tabs};
+use super::state::SettingsTab;
+use super::tabs;
 
 pub(super) use crate::ui::components::page_shell::{
     preference_group as group, preference_group_stack as group_stack, preference_surface as surface,
@@ -110,7 +110,6 @@ fn row(
 
 pub(super) fn render(
     c: &ThemeColors,
-    state: &SettingsPageState,
     account: Option<&AuthSnapshot>,
 ) -> Div {
     use SettingsTab::*;
@@ -135,12 +134,10 @@ pub(super) fn render(
             detail,
             None,
             divided,
-            move |cx| tabs::select(tab, cx),
+            move |cx| tabs::select_page(tab, cx),
         )
     };
     let game = surface(c)
-        .child(game::visibility_setting(c, state))
-        .child(game::keep_package_setting(c, state))
         .child(row(
             c,
             "settings-game-compat",
@@ -148,13 +145,15 @@ pub(super) fn render(
             t!("Settings.compatibility"),
             SharedString::default(),
             Some("UWP".into()),
+            false,
+            |cx| tabs::select_page(Compatibility, cx),
+        ))
+        .child(target(
+            "settings-destination-game",
+            Game,
+            lucide_gpui::icon!(folder_open),
+            t!("SettingsOverview.game_detail"),
             true,
-            |cx| {
-                tabs::select(Game, cx);
-                cx.update_global(|s: &mut SettingsPageState, _| {
-                    s.expanded.insert("game-compatibility");
-                });
-            },
         ));
     #[cfg(target_os = "linux")]
     let game = game.child(target(
@@ -254,10 +253,7 @@ pub(super) fn render(
                     t!("SettingsOverview.credits_detail"),
                     None,
                     true,
-                    |cx| {
-                        tabs::select(About, cx);
-                        cx.update_global(|s: &mut SettingsPageState, _| s.credits = true);
-                    },
+                    tabs::open_credits,
                 ))
                 .child(target(
                     "settings-destination-preview",

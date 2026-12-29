@@ -61,6 +61,11 @@ impl Gallery {
         }
     }
 
+    pub(super) fn reset_entry(&mut self) {
+        self.project = None;
+        self.scroll = ScrollHandle::new();
+    }
+
     pub(super) fn project_is_open(&self) -> bool {
         self.project.is_some()
     }

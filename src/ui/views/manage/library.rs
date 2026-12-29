@@ -595,8 +595,10 @@ fn location_row(colors: &ThemeColors, location: &LibraryLocation) -> Div {
             )
             .text_color(colors.accent_text)
             .on_click(|_, _, cx| {
-                use crate::ui::views::settings::state::{SettingsPageState, SettingsTab};
-                cx.update_global(|state: &mut SettingsPageState, _| state.tab = SettingsTab::Game);
+                crate::ui::views::settings::select_page(
+                    crate::ui::views::settings::state::SettingsTab::Game,
+                    cx,
+                );
                 crate::ui::navigation::set_route(cx, AppRoute::Settings);
             }),
         )

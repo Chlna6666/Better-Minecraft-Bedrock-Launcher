@@ -131,6 +131,16 @@ impl AppChromeView {
                 t!("Settings.tabs.customization"),
             ),
             (
+                SettingsTab::Game,
+                lucide_gpui::icon!(gamepad_2),
+                t!("SettingsOverview.game_title"),
+            ),
+            (
+                SettingsTab::Compatibility,
+                lucide_gpui::icon!(gamepad_2),
+                t!("Settings.compatibility"),
+            ),
+            (
                 SettingsTab::Storage,
                 lucide_gpui::icon!(hard_drive),
                 t!("Settings.tabs.storage"),
@@ -234,7 +244,7 @@ impl AppChromeView {
                 }
             }
             Action::Setting(tab) => {
-                cx.update_global(|settings: &mut SettingsPageState, _| settings.tab = tab);
+                crate::ui::views::settings::select_page(tab, cx);
                 navigation::set_route(cx, AppRoute::Settings);
             }
             Action::Import => {

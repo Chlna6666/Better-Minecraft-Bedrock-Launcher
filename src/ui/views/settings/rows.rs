@@ -3,7 +3,6 @@ use crate::ui::components::dropdown::{Dropdown, DropdownOption};
 use crate::ui::components::{icon::themed_icon, toggle_switch::ToggleSwitch};
 use crate::ui::theme::ThemeColors;
 use crate::ui::views::settings::state::SettingsPageState;
-use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 
 pub(super) fn section_placeholder(

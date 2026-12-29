@@ -317,9 +317,10 @@ pub(super) fn titlebar(
             Tooltip::new(t!("Sidebar.settings")).attach(
                 action("open-settings", lucide_gpui::icon!(settings))
                     .on_click(|_, _, cx| {
-                        cx.update_global(|state: &mut crate::ui::views::settings::state::SettingsPageState, _| {
-                            state.tab = crate::ui::views::settings::state::SettingsTab::Overview;
-                        });
+                        crate::ui::views::settings::select_page(
+                            crate::ui::views::settings::state::SettingsTab::Overview,
+                            cx,
+                        );
                         navigation::set_route(cx, AppRoute::Settings);
                     }),
             ),

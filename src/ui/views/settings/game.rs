@@ -15,8 +15,6 @@ pub(super) fn render_game_tab(
     _i18n: &I18n,
     state: &SettingsPageState,
 ) -> Div {
-    let section = t!("Settings.tabs.game");
-
     group_stack()
         .child(super::game_directories::render(colors))
         .child(group(
@@ -25,28 +23,7 @@ pub(super) fn render_game_tab(
                 .child(visibility_setting(colors, state).border_t(px(0.)))
                 .child(keep_package_setting(colors, state)),
         ))
-        .child(group(
-            t!("Settings.compatibility"),
-            surface(colors)
-                .child(setting_toggle_row(
-                    colors,
-                    section.clone(),
-                    t!("GameSettings.uwp_minimize_fix"),
-                    t!("GameSettings.uwp_minimize_fix_desc"),
-                    state.fix_uwp_minimize,
-                    "settings-uwp-minimize",
-                    |settings| settings.fix_uwp_minimize = !settings.fix_uwp_minimize,
-                ).border_t(px(0.)))
-                .child(setting_toggle_row(
-                    colors,
-                    section,
-                    t!("GameSettings.modify_appx_manifest"),
-                    t!("GameSettings.modify_appx_manifest_desc"),
-                    state.modify_appx_manifest,
-                    "settings-modify-manifest",
-                    |settings| settings.modify_appx_manifest = !settings.modify_appx_manifest,
-                )),
-        ))
+        .child(group(t!("Settings.compatibility"), compatibility_surface(colors, state)))
         .child(group(
             t!("TopNav.support"),
             surface(colors).child(
@@ -67,6 +44,38 @@ pub(super) fn render_game_tab(
                             }),
                     ),
             ),
+        ))
+}
+
+/// The overview's UWP Compatibility entry owns a dedicated detail page.
+/// General Game settings can still show the same controls as a section.
+pub(super) fn render_compatibility_tab(
+    colors: &ThemeColors,
+    state: &SettingsPageState,
+) -> Div {
+    group_stack().child(group("UWP".into(), compatibility_surface(colors, state)))
+}
+
+fn compatibility_surface(colors: &ThemeColors, state: &SettingsPageState) -> Div {
+    let section = t!("Settings.compatibility");
+    surface(colors)
+        .child(setting_toggle_row(
+            colors,
+            section.clone(),
+            t!("GameSettings.uwp_minimize_fix"),
+            t!("GameSettings.uwp_minimize_fix_desc"),
+            state.fix_uwp_minimize,
+            "settings-uwp-minimize",
+            |settings| settings.fix_uwp_minimize = !settings.fix_uwp_minimize,
+        ).border_t(px(0.)))
+        .child(setting_toggle_row(
+            colors,
+            section,
+            t!("GameSettings.modify_appx_manifest"),
+            t!("GameSettings.modify_appx_manifest_desc"),
+            state.modify_appx_manifest,
+            "settings-modify-manifest",
+            |settings| settings.modify_appx_manifest = !settings.modify_appx_manifest,
         ))
 }
 

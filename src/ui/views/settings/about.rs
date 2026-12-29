@@ -65,7 +65,7 @@ impl AboutActions {
                 #[cfg(any(target_os = "windows", target_os = "linux"))]
                 crate::ui::onboarding::reopen(cx);
             }
-            AboutIntent::Credits => cx.update_global(|s: &mut SettingsPageState, _| s.credits = true),
+            AboutIntent::Credits => super::tabs::open_credits(cx),
             AboutIntent::Sponsors => sponsors::open_sponsors_modal(cx),
             AboutIntent::Agreement => cx.update_global(|s: &mut SettingsPageState, _| {
                 s.about_agreement_open = true;

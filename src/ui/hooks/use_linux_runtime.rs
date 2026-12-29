@@ -35,10 +35,9 @@ pub fn dismiss(cx: &mut App) {
 
 pub fn open_proton_gdk_settings(cx: &mut App) {
     dismiss(cx);
-    cx.update_global(
-        |state: &mut crate::ui::views::settings::state::SettingsPageState, _cx| {
-            state.tab = crate::ui::views::settings::state::SettingsTab::ProtonGdk;
-        },
+    crate::ui::views::settings::select_page(
+        crate::ui::views::settings::state::SettingsTab::ProtonGdk,
+        cx,
     );
     crate::ui::navigation::navigate_to(cx, crate::ui::navigation::AppRoute::Settings);
 }

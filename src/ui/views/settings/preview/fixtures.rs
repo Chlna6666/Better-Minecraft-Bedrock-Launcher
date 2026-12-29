@@ -84,20 +84,7 @@ fn progress(c: &ThemeColors, percent: u8) -> Div {
                 .child(sub("progress"))
                 .child(format!("{percent}%")),
         )
-        .child(
-            div()
-                .h(px(8.))
-                .rounded_full()
-                .overflow_hidden()
-                .bg(c.progress_track)
-                .child(
-                    div()
-                        .size_full()
-                        .w(relative(f32::from(percent) / 100.))
-                        .rounded_full()
-                        .bg(c.progress_fill),
-                ),
-        )
+        .child(crate::ui::components::progress::meter(c, f32::from(percent) / 100., px(8.)))
 }
 
 pub(super) fn primary(c: &ThemeColors, choice: Dialog, step: usize) -> AnyElement {

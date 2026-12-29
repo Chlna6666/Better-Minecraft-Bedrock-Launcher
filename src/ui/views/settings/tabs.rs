@@ -51,7 +51,8 @@ pub(super) fn title(tab: SettingsTab, credits: bool) -> SharedString {
     match tab {
         Overview => t!("Sidebar.settings"),
         Preview => t!("TopNav.interface_preview"),
-        Game => t!("Settings.tabs.game"),
+        Game => t!("SettingsOverview.game_title"),
+        Compatibility => t!("Settings.compatibility"),
         Launcher => t!("Settings.tabs.launcher"),
         #[cfg(target_os = "linux")]
         ProtonGdk => "Proton-GDK".into(),
@@ -64,19 +65,63 @@ pub(super) fn title(tab: SettingsTab, credits: bool) -> SharedString {
     }
 }
 
-pub(super) fn select(tab: SettingsTab, cx: &mut App) {
-    cx.update_global(|state: &mut SettingsPageState, cx| {
-        if state.tab == tab {
-            return;
-        }
-        state.tab = tab;
-        state.preview_page = None;
-        state.preview_dialog = None;
-        state.launcher_panel = None;
-        state.storage_directories_open = false;
-        if tab == SettingsTab::About {
-            state.credits = false;
-        }
+// Explicit page entries start a fresh detail at its top. Back restores the
+// overview's own scroll handle instead of re-opening it as a new destination.
+pub(crate) fn select_page(tab: SettingsTab, cx: &mut App) {
+    if tab == SettingsTab::Plugins && cx.global::<SettingsPageState>().selected_plugin_id.is_some() {
+        super::plugins::set_detail(None, cx);
+    }
+    cx.update_global(|state: &mut SettingsPageState, cx| enter_page(state, tab, true, cx));
+}
+
+fn enter_page(state: &mut SettingsPageState, tab: SettingsTab, reset: bool, cx: &mut App) {
+    use super::page_scroll::Scope;
+    let changed = state.tab != tab;
+    state.tab = tab;
+    state.preview_page = None;
+    state.preview_dialog = None;
+    state.launcher_panel = None;
+    state.storage_directories_open = false;
+    state.credits = false;
+    state.credits_return_to_about = false;
+    if reset {
+        state.page_scroll.reset(if tab == SettingsTab::Overview {
+            Scope::Overview
+        } else {
+            Scope::Detail
+        });
+    }
+    if changed {
         super::common::commit_background_preview(state, cx);
+    }
+}
+
+pub(super) fn back_to_overview(cx: &mut App) {
+    cx.update_global(|state: &mut SettingsPageState, cx| {
+        enter_page(state, SettingsTab::Overview, false, cx);
     });
+}
+
+pub(super) fn open_credits(cx: &mut App) {
+    use super::page_scroll::Scope;
+    cx.update_global(|state: &mut SettingsPageState, cx| {
+        let from_about = state.tab == SettingsTab::About && !state.credits;
+        if !from_about {
+            enter_page(state, SettingsTab::About, true, cx);
+        }
+        state.credits = true;
+        state.credits_return_to_about = from_about;
+        state.page_scroll.reset(Scope::Nested);
+    });
+}
+
+pub(super) fn back_from_credits(cx: &mut App) {
+    if cx.global::<SettingsPageState>().credits_return_to_about {
+        cx.update_global(|state: &mut SettingsPageState, _| {
+            state.credits = false;
+            state.credits_return_to_about = false;
+        });
+    } else {
+        back_to_overview(cx);
+    }
 }

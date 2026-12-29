@@ -52,7 +52,9 @@ pub(super) fn render_download_settings(
         ))
         .child(group(
             t!("LauncherSettings.download.proxy.mode"),
-            surface(colors).child(proxy_mode_row(colors, i18n, state)),
+            surface(colors)
+                .child(proxy_mode_row(colors, i18n, state))
+                .child(public_image_auto_proxy_row(colors, state)),
         ))
 }
 
@@ -286,6 +288,20 @@ fn proxy_mode_row(
                 "socks5://host:port",
             ))
         })
+}
+
+fn public_image_auto_proxy_row(colors: &ThemeColors, state: &SettingsPageState) -> impl IntoElement {
+    super::super::rows::setting_toggle_row(
+        colors,
+        t!("Settings.tabs.launcher"),
+        t!("LauncherSettings.download.proxy.public_image_auto"),
+        t!("LauncherSettings.download.proxy.public_image_auto_desc"),
+        state.public_image_auto_proxy,
+        "settings-launcher-public-image-auto-proxy",
+        |settings| {
+            settings.public_image_auto_proxy = !settings.public_image_auto_proxy;
+        },
+    )
 }
 
 fn curseforge_source_row(

@@ -12,6 +12,7 @@ pub enum SettingsTab {
     Overview,
     Preview,
     Game,
+    Compatibility,
     Launcher,
     #[cfg(target_os = "linux")]
     ProtonGdk,
@@ -88,6 +89,8 @@ pub struct ProtonGdkRunnerEntry {
 
 pub struct SettingsPageState {
     pub tab: SettingsTab,
+    pub(super) page_scroll: super::page_scroll::PageScroll,
+    pub(super) credits_return_to_about: bool,
     pub(super) preview_page: Option<super::preview::PreviewPage>,
     pub(crate) preview_share_import: Option<Entity<crate::ui::views::download::curseforge::ShareImport>>,
     pub(super) preview_dialog: Option<(super::preview::Dialog, usize)>,
@@ -138,6 +141,7 @@ pub struct SettingsPageState {
     pub download_auto_thread_count: bool,
     pub download_max_threads: u32,
     pub download_proxy_type: SharedString,
+    pub public_image_auto_proxy: bool,
     pub download_github_source: SharedString,
     pub download_github_custom_mirror: SharedString,
     /// Presence only: never mirror saved secret material into UI state.
@@ -263,9 +267,25 @@ impl Default for SettingsPageState {
 impl Global for SettingsPageState {}
 
 impl SettingsPageState {
+
+    pub(super) fn scroll_scope(&self) -> super::page_scroll::Scope {
+        use super::page_scroll::Scope;
+        if self.tab == SettingsTab::Overview {
+            Scope::Overview
+        } else if (self.tab == SettingsTab::About && self.credits)
+            || (self.tab == SettingsTab::Plugins && self.selected_plugin_id.is_some())
+        {
+            Scope::Nested
+        } else {
+            Scope::Detail
+        }
+    }
+
     fn unconfigured() -> Self {
         Self {
             tab: SettingsTab::Overview,
+            page_scroll: Default::default(),
+            credits_return_to_about: false,
             preview_page: None,
             preview_share_import: None,
             preview_dialog: None,
@@ -316,6 +336,7 @@ impl SettingsPageState {
             download_auto_thread_count: false,
             download_max_threads: 1,
             download_proxy_type: SharedString::from(""),
+            public_image_auto_proxy: false,
             download_github_source: SharedString::from(""),
             download_github_custom_mirror: SharedString::from(""),
             download_github_key_configured: false,
@@ -460,6 +481,7 @@ impl SettingsPageState {
         self.download_multi_thread = config.launcher.download.multi_thread;
         self.download_auto_thread_count = config.launcher.download.auto_thread_count;
         self.download_max_threads = config.launcher.download.max_threads.clamp(1, 256);
+        self.public_image_auto_proxy = config.launcher.download.public_image_auto_proxy;
         self.download_proxy_type =
             SharedString::from(match config.launcher.download.proxy.proxy_type {
                 crate::config::settings::ProxyType::None => "none",

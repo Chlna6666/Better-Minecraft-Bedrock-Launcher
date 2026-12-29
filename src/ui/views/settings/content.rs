@@ -2,7 +2,6 @@ use crate::ui::state::i18n::I18n;
 use crate::ui::state::update::UpdateState;
 use crate::ui::theme::ThemeColors;
 use crate::ui::views::settings::state::{SettingsPageState, SettingsTab};
-use gpui::StatefulInteractiveElement as _;
 use gpui::*;
 
 #[cfg(target_os = "linux")]
@@ -23,8 +22,9 @@ pub(super) fn render_settings_content(
 ) -> impl IntoElement {
     let panel: AnyElement = match state.tab {
         SettingsTab::Preview | SettingsTab::CloudStorage => unreachable!("tab owns isolated component state"),
-        SettingsTab::Overview => super::overview::render(colors, state, account).into_any_element(),
+        SettingsTab::Overview => super::overview::render(colors, account).into_any_element(),
         SettingsTab::Game => game::render_game_tab(colors, i18n, state).into_any_element(),
+        SettingsTab::Compatibility => game::render_compatibility_tab(colors, state).into_any_element(),
         SettingsTab::Launcher => {
             launcher::render_launcher_tab(colors, i18n, state).into_any_element()
         }
@@ -43,21 +43,9 @@ pub(super) fn render_settings_content(
                 .into_any_element()
         }
     };
-    v_stack()
-        .id((
-            "settings-content",
-            2 * state.tab as usize + usize::from(state.tab == SettingsTab::About && state.credits),
-        ))
-        .flex_1()
-        .min_h(px(0.))
-        .min_w(px(0.))
-        .overflow_y_scroll()
-        .scrollbar_width(px(0.))
-        .child(
-            h_stack()
-                .w_full()
-                .flex_none()
-                .justify_center()
-                .child(div().w_full().min_w(px(0.)).max_w(about::content_width(state.tab == SettingsTab::About && state.credits)).child(panel)),
-        )
+    state.page_scroll.render(
+        state.scroll_scope(),
+        panel,
+        about::content_width(state.tab == SettingsTab::About && state.credits),
+    )
 }

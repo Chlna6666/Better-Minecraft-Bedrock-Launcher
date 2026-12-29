@@ -32,11 +32,11 @@ pub(super) fn page(c: &ThemeColors, back_target: RouteTarget, title: SharedStrin
                             if state.tab == SettingsTab::Overview {
                                 navigation::navigate_target(cx, back_target.clone());
                             } else if state.tab == SettingsTab::About && state.credits {
-                                cx.update_global(|state: &mut SettingsPageState, _| state.credits = false);
+                                super::tabs::back_from_credits(cx);
                             } else if state.tab == SettingsTab::Plugins && state.selected_plugin_id.is_some() {
                                 super::plugins::set_detail(None, cx);
                             } else {
-                                super::tabs::select(SettingsTab::Overview, cx);
+                                super::tabs::back_to_overview(cx);
                             }
                         }),
                     )

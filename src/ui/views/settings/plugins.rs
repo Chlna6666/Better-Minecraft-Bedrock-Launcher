@@ -23,7 +23,7 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tracing::warn;
+use crate::ui::window::import::plugin as local_import;
 
 #[derive(Clone)]
 pub(in crate::ui::views) struct PluginSettingsModel {
@@ -487,6 +487,9 @@ pub(super) fn render_plugins_tab(
 
 pub(super) fn set_detail(plugin_id: Option<SharedString>, cx: &mut App) {
     cx.update_global(|state: &mut SettingsPageState, _| {
+        if plugin_id.is_some() {
+            state.page_scroll.reset(super::page_scroll::Scope::Nested);
+        }
         state.selected_plugin_id = plugin_id;
         state.plugin_uninstall_confirmation = None;
         state.plugin_sub_tab = PluginSettingsSubTab::Readme;
@@ -647,6 +650,7 @@ fn plugin_list(colors: &ThemeColors, statuses: &[PluginStatus], compact: bool) -
                     }),
             ),
         )
+        .child(local_import::button(colors, "settings-plugin-import-local"))
         .child(
             ghost_button(
                 colors,
@@ -796,7 +800,7 @@ pub(super) fn render_plugin_list_actions(colors: &ThemeColors) -> AnyElement {
                 .on_click(|event, window, cx| {
                     if event.standard_click() {
                         dismiss(cx);
-                        import_plugin_package_from_picker(window, cx);
+                        local_import::pick(window, cx);
                     }
                 }))
             .child(button::selectable(colors, "settings-plugin-reload-all").h(px(42.)).px(px(10.)).rounded(px(9.))
@@ -1064,10 +1068,15 @@ pub(super) fn render_uninstall_confirmation(
             });
             if !correct_target { return; }
             match crate::plugins::runtime::start_uninstall_plugin_task(cx, plugin_id.clone()) {
-                Ok(task_id) => observe_plugin_task(
-                    cx, task_id, t!("PluginSettings.toast.uninstalled"),
-                    t!("PluginSettings.toast.uninstall_failed"), PluginTaskSelection::Clear(plugin_id.clone()), None,
-                ),
+                Ok(task_id) => {
+                    let id = plugin_id.clone();
+                    crate::ui::views::plugin::observe_task(cx, task_id, t!("PluginSettings.toast.uninstalled"),
+                        t!("PluginSettings.toast.uninstall_failed"), move |cx| {
+                            if cx.global::<SettingsPageState>().selected_plugin_id.as_deref() == Some(id.as_str()) {
+                                set_detail(None, cx);
+                            }
+                        });
+                }
                 Err(error) => {
                     toast::error(cx, t!("PluginSettings.toast.uninstall_failed_detail", error = error.to_string()));
                 }
@@ -1744,117 +1753,6 @@ fn plugin_icon(status: &PluginStatus, colors: &ThemeColors, size: Pixels) -> Any
     crate::ui::components::plugin_icon::render(colors, size, image)
 }
 
-enum PluginTaskSelection {
-    Clear(String),
-    Keep,
-}
-
-fn observe_plugin_task(
-    cx: &mut App,
-    task_id: String,
-    success_message: SharedString,
-    failed_message: SharedString,
-    selection_after_success: PluginTaskSelection,
-    source_for_log: Option<PathBuf>,
-) {
-    let wait_task_id = task_id.clone();
-    let terminal = gpui_tokio::Tokio::spawn_result(cx, async move {
-        crate::tasks::task_manager::wait_for_task(&wait_task_id)
-            .await
-            .map_err(anyhow::Error::msg)
-    });
-    cx.spawn(async move |cx| {
-        let snapshot = terminal.await;
-        cx.update(|cx| match snapshot {
-            Ok(snapshot) if snapshot.status.as_ref() == "completed" => {
-                crate::plugins::runtime::reload_plugins(cx);
-                if let PluginTaskSelection::Clear(removed_id) = &selection_after_success
-                    && cx
-                        .global::<SettingsPageState>()
-                        .selected_plugin_id
-                        .as_deref()
-                        == Some(removed_id.as_str())
-                {
-                    set_detail(None, cx);
-                }
-                toast::success(cx, success_message);
-            }
-            Ok(snapshot) => {
-                let message = snapshot
-                    .message
-                    .as_deref()
-                    .unwrap_or(snapshot.status.as_ref());
-                if let Some(path) = source_for_log.as_ref() {
-                    warn!(
-                        task_id = %task_id,
-                        path = %path.display(),
-                        error = %message,
-                        "plugin task failed"
-                    );
-                }
-                toast::error(
-                    cx,
-                    SharedString::from(format!("{}: {message}", failed_message)),
-                );
-            }
-            Err(error) => {
-                toast::error(
-                    cx,
-                    SharedString::from(format!("{}: {error}", failed_message)),
-                );
-            }
-        })?;
-        Ok::<(), anyhow::Error>(())
-    })
-    .detach();
-}
-
-fn import_plugin_package_from_picker(window: &Window, cx: &mut App) {
-    let Some(selection) =
-        crate::utils::file_picker::prompt_for_file_path(window, "BMCBL Plugin", &["bmcblx"])
-    else {
-        return;
-    };
-    cx.spawn(async move |cx| {
-        if let Some(path) = selection.await {
-            cx.update(|cx| import_plugin_package(cx, path))?;
-        }
-        Ok::<(), anyhow::Error>(())
-    })
-    .detach();
-}
-
-fn import_plugin_package(cx: &mut App, source: PathBuf) {
-    let (success_message, failed_message) = cx.read_global(|_i18n: &I18n, _cx| {
-        (
-            t!("PluginSettings.import_success"),
-            t!("PluginSettings.import_failed"),
-        )
-    });
-    let source_for_log = source.clone();
-    match crate::plugins::runtime::start_import_plugin_task(cx, source) {
-        Ok(task_id) => observe_plugin_task(
-            cx,
-            task_id,
-            success_message,
-            failed_message,
-            PluginTaskSelection::Keep,
-            Some(source_for_log),
-        ),
-        Err(error) => {
-            warn!(
-                error = ?error,
-                path = %source_for_log.display(),
-                "plugin import task submission failed"
-            );
-            toast::error(
-                cx,
-                SharedString::from(format!("{}: {error}", failed_message)),
-            );
-        }
-    }
-}
-
 fn selected_plugin_id(state: &SettingsPageState, statuses: &[PluginStatus]) -> Option<String> {
     state
         .selected_plugin_id
@@ -2105,6 +2003,25 @@ fn log_level_color(colors: &ThemeColors, level: LogLevel) -> Hsla {
 mod tests {
     use super::*;
     use crate::plugins::runtime::PluginLimitStatus;
+
+    struct ListProbe;
+    impl Render for ListProbe {
+        fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            plugin_list(&ThemeColors::new(0., None), &[], window.viewport_size().width < px(760.))
+        }
+    }
+
+    #[gpui::test]
+    fn local_plugin_import_visible_on_empty_settings_list(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(I18n::new()));
+        let (_, visual) = cx.add_window_view(|_, _| ListProbe);
+        for width in [420., 1069.] {
+            visual.simulate_resize(size(px(width), px(460.)));
+            let button = visual.debug_bounds("settings-plugin-import-local").unwrap();
+            assert!(button.left() >= px(0.) && button.right() <= px(width));
+            assert!(button.size.height >= px(34.));
+        }
+    }
 
     struct DetailProbe {
         state: SettingsPageState,

@@ -4,7 +4,7 @@ use crate::ui::navigation::{self, AppRoute, RouteTarget};
 use crate::ui::views::{
     download::{self, state::DownloadTab},
     manage::state::{ManagePageState, ManageTab},
-    settings::state::{SettingsPageState, SettingsTab},
+    settings::state::SettingsTab,
 };
 use gpui::{App, BorrowAppContext as _, Window};
 
@@ -43,13 +43,10 @@ impl Destination {
             }
             Self::Toolbox => navigation::navigate_target(cx, RouteTarget::Tools),
             Self::Appearance | Self::InstallDirectory => {
-                cx.update_global(|settings: &mut SettingsPageState, _| {
-                    settings.tab = if self == Self::Appearance {
-                        SettingsTab::Customization
-                    } else {
-                        SettingsTab::Game
-                    };
-                });
+                crate::ui::views::settings::select_page(
+                    if self == Self::Appearance { SettingsTab::Customization } else { SettingsTab::Game },
+                    cx,
+                );
                 navigation::navigate_to(cx, AppRoute::Settings);
             }
         }

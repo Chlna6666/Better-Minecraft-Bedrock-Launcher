@@ -29,6 +29,7 @@ pub(super) struct SettingsSnapshot {
     pub(super) download_auto_thread_count: bool,
     pub(super) download_max_threads: u32,
     pub(super) download_proxy_type: String,
+    pub(super) public_image_auto_proxy: bool,
     pub(super) download_github_source: String,
     pub(super) download_github_custom_mirror: String,
     pub(super) download_curseforge_api_source: crate::config::settings::CurseForgeSource,
@@ -66,6 +67,7 @@ pub(super) fn snapshot_from_state(state: &SettingsPageState) -> SettingsSnapshot
         download_auto_thread_count: state.download_auto_thread_count,
         download_max_threads: state.download_max_threads.clamp(1, 256),
         download_proxy_type: state.download_proxy_type.to_string(),
+        public_image_auto_proxy: state.public_image_auto_proxy,
         download_github_source: state.download_github_source.to_string(),
         download_github_custom_mirror: state.download_github_custom_mirror.to_string(),
         download_curseforge_api_source: state.download_curseforge_api_source,
@@ -138,6 +140,7 @@ pub(super) fn spawn_persist_settings(
                 cfg.launcher.download.multi_thread = snapshot.download_multi_thread;
                 cfg.launcher.download.auto_thread_count = snapshot.download_auto_thread_count;
                 cfg.launcher.download.max_threads = snapshot.download_max_threads.clamp(1, 256);
+                cfg.launcher.download.public_image_auto_proxy = snapshot.public_image_auto_proxy;
                 cfg.launcher.download.proxy.proxy_type =
                     match snapshot.download_proxy_type.to_lowercase().as_str() {
                         "system" => ProxyType::System,
