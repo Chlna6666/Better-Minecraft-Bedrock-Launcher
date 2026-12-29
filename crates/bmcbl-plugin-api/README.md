@@ -38,9 +38,26 @@ Plugins produce `.bmcblx` packages. The recommended path is a `build.rs` call to
 `bmcbl_plugin_api::pack::auto_pack()`; the `bmcbl-plugin-tools` binary
 (`pack-cli` feature) supports manual packing.
 
-Set `icon = "assets/icon.png"` in `[package.metadata.bmcbl-plugin]` to show a
-packaged icon in BMCBL plugin settings. The registry also publishes static PNG
-icons up to 256 × 256 pixels and 64 KiB.
+The package icon is relative to the plugin crate. The marketplace icon is relative
+to the root of the public release-tagged GitHub repository. They may point to
+the same artwork; the registry returns its URL, not the image bytes. Omit
+`registry_icon_path` when there is no public PNG. No network permission is needed
+to display the marketplace icon.
+
+```toml
+[package.metadata.bmcbl-plugin]
+name = "My Plugin"
+description = "Browse saved worlds."
+icon = "assets/icon.png"
+registry_icon_path = "plugin/assets/icon.png"
+
+[package.metadata.bmcbl-plugin.locales."zh-CN"]
+description = "浏览已保存的地图。"
+```
+
+Locale entries override the display name and/or one-line description. Keep
+the default fields meaningful for users whose locale has no translation.
+Store listing strings do not replace the plugin's runtime language resources.
 
 ## Build and test
 

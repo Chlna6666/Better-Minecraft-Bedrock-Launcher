@@ -33,9 +33,23 @@ SDK 的 `app` 和 `world` 暴露宿主已导出的 Rust 函数，插件清单无
 `bmcbl_plugin_api::pack::auto_pack()`；`pack-cli` feature 提供
 `bmcbl-plugin-tools` 手动打包工具。
 
-在 `[package.metadata.bmcbl-plugin]` 配置 `icon = "assets/icon.png"`，
-即可在 BMCBL 插件设置中显示包内图标。Registry 也会发布最长边 256 像素、
-最大 64 KiB 的静态 PNG 图标。
+`icon` 是相对于插件 crate 的包内图标路径；`registry_icon_path` 则相对于 GitHub 仓库根目录，
+指向发布标签中已有的 PNG。两者可以使用同一张图。商店接口只返回图标 URL，不内嵌图片；
+没有公开图标时省略 `registry_icon_path`。展示商店图标不需要给插件申请网络权限。
+
+```toml
+[package.metadata.bmcbl-plugin]
+name = "My Plugin"
+description = "Browse saved worlds."
+icon = "assets/icon.png"
+registry_icon_path = "plugin/assets/icon.png"
+
+[package.metadata.bmcbl-plugin.locales."zh-CN"]
+description = "浏览已保存的地图。"
+```
+
+每种语言可覆盖显示名称、单行简介或两者。默认名称和简介用于缺少对应翻译时的回退。
+这些字段只描述商店条目，不取代插件本身的界面语言文件。
 
 ## 构建与测试
 

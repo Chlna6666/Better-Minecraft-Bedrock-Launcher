@@ -67,11 +67,27 @@ struct CargoPackageMetadata {
     bmcbl_plugin: Option<BmcblPluginMetadata>,
 }
 
+#[derive(Debug, Default, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct CatalogLocale {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 struct BmcblPluginMetadata {
     id: String,
     #[serde(default)]
     name: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    /// Relative to the release-tagged repository, not the package.
+    #[serde(default)]
+    registry_icon_path: Option<String>,
+    #[serde(default)]
+    locales: BTreeMap<String, CatalogLocale>,
     #[serde(default)]
     capabilities: Vec<String>,
     #[serde(default)]
@@ -246,6 +262,68 @@ fn compiled_wasm_path(
         .join(file_name)
 }
 
+// Mirror the public registry contract here so a typo fails while packaging,
+// not after publishing the release. These paths are metadata, never file inputs.
+fn validate_catalog_metadata(metadata: &BmcblPluginMetadata) -> Result<()> {
+    if let Some(path) = &metadata.registry_icon_path {
+        if path.len() > 256
+            || !path.ends_with(".png")
+            || !path.split('/').all(|segment| {
+                !segment.is_empty()
+                    && segment.len() <= 100
+                    && segment.as_bytes()[0].is_ascii_alphanumeric()
+                    && segment
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            })
+        {
+            bail!("registry_icon_path must be a relative repository PNG path");
+        }
+    }
+    if metadata.locales.len() > 12 {
+        bail!("at most 12 catalog locales are allowed");
+    }
+    for (locale, copy) in &metadata.locales {
+        if !valid_catalog_locale(locale) || (copy.name.is_none() && copy.description.is_none()) {
+            bail!("invalid or empty catalog locale {locale:?}");
+        }
+        for (field, value, limit) in [
+            ("name", &copy.name, 256),
+            ("description", &copy.description, 768),
+        ] {
+            if value.as_ref().is_some_and(|value| {
+                value.trim().is_empty()
+                    || value.len() > limit
+                    || value.bytes().any(|b| b.is_ascii_control())
+            }) {
+                bail!("invalid {field} for catalog locale {locale}");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn valid_catalog_locale(tag: &str) -> bool {
+    let mut parts = tag.split('-');
+    let language = parts.next().unwrap_or_default();
+    if !(2..=3).contains(&language.len()) || !language.bytes().all(|b| b.is_ascii_lowercase()) {
+        return false;
+    }
+    let mut next = parts.next();
+    if next.is_some_and(|script| {
+        script.len() == 4
+            && script.as_bytes()[0].is_ascii_uppercase()
+            && script.bytes().skip(1).all(|b| b.is_ascii_lowercase())
+    }) {
+        next = parts.next();
+    }
+    let region_ok = next.is_none_or(|region| {
+        (region.len() == 2 && region.bytes().all(|b| b.is_ascii_uppercase()))
+            || (region.len() == 3 && region.bytes().all(|b| b.is_ascii_digit()))
+    });
+    region_ok && parts.next().is_none()
+}
+
 fn generate_plugin_manifest(
     cargo_manifest: &CargoManifest,
     metadata: &BmcblPluginMetadata,
@@ -253,7 +331,12 @@ fn generate_plugin_manifest(
 ) -> Result<String> {
     let package = &cargo_manifest.package;
     let name = metadata.name.as_deref().unwrap_or(&package.name);
-    let description = package.description.as_deref().unwrap_or_default();
+    validate_catalog_metadata(metadata)?;
+    let description = metadata
+        .description
+        .as_deref()
+        .or(package.description.as_deref())
+        .unwrap_or_default();
 
     let mut manifest = [
         format!("schema_version = {MANIFEST_SCHEMA_VERSION}"),
@@ -271,6 +354,7 @@ fn generate_plugin_manifest(
         optional_manifest_path("readme", metadata.readme.as_deref()),
         optional_manifest_path_map("readme_locales", &metadata.readme_locales),
         optional_manifest_path("icon", metadata.icon.as_deref()),
+        optional_manifest_string("registry_icon_path", metadata.registry_icon_path.as_deref()),
         optional_manifest_path("lang_dir", metadata.lang_dir.as_deref()),
         optional_manifest_path("config_default", metadata.config_default.as_deref()),
         optional_manifest_path("config_schema", metadata.config_schema.as_deref()),
@@ -288,6 +372,12 @@ fn generate_plugin_manifest(
     .join("\n");
     if !metadata.workspaces.is_empty() {
         manifest.push_str(&toml::to_string(&BTreeMap::from([("workspaces", &metadata.workspaces)]))?);
+    }
+    if !metadata.locales.is_empty() {
+        manifest.push_str(&toml::to_string(&BTreeMap::from([(
+            "locales",
+            &metadata.locales,
+        )]))?);
     }
     if !metadata.game_mods.is_empty() {
         manifest.push_str(&toml::to_string(&BTreeMap::from([("game_mods", &metadata.game_mods)]))?);
@@ -1416,6 +1506,9 @@ mod tests {
                     bmcbl_plugin: Some(BmcblPluginMetadata {
                         id: "bmcbl-essentials".to_string(),
                         name: Some("BMCBL Essentials".to_string()),
+                        description: None,
+                        registry_icon_path: None,
+                        locales: BTreeMap::new(),
                         capabilities: vec!["ui.page".to_string(), "toast".to_string()],
                         website: Some("https://bmcbl.com".to_string()),
                         tags: vec!["essentials".to_string(), "wasm".to_string()],
@@ -1483,6 +1576,65 @@ mod tests {
         assert!(manifest.contains("[limits]"));
         assert!(manifest.contains("max_http_bytes = 524288"));
         assert!(manifest.contains("package_hash = \"sha256:abc123\""));
+    }
+
+    #[test]
+    fn catalog_metadata_round_trip_and_rejection() {
+        let mut cargo: CargoManifest = toml::from_str(
+            r#"
+[package]
+name = "world"
+version = "1.0.0"
+description = "Crate default"
+[package.metadata.bmcbl-plugin]
+id = "world"
+name = "World"
+description = "Store default"
+icon = "assets/icon.png"
+registry_icon_path = "plugin/assets/icon.png"
+[package.metadata.bmcbl-plugin.locales.zh-Hant-TW]
+description = "世界轉換"
+"#,
+        )
+        .unwrap();
+        let meta = cargo.package.metadata.bmcbl_plugin.as_ref().unwrap();
+        let text = generate_plugin_manifest(&cargo, meta, "abc").unwrap();
+        let doc: toml::Table = toml::from_str(&text).unwrap();
+        assert_eq!(doc["description"].as_str(), Some("Store default"));
+        assert_eq!(
+            doc["registry_icon_path"].as_str(),
+            Some("plugin/assets/icon.png")
+        );
+        assert_eq!(doc["icon"].as_str(), Some("assets/icon.png"));
+        assert_eq!(
+            doc["locales"]["zh-Hant-TW"]["description"].as_str(),
+            Some("世界轉換")
+        );
+        assert!(doc["locales"]["zh-Hant-TW"].get("name").is_none());
+        let meta = cargo.package.metadata.bmcbl_plugin.as_mut().unwrap();
+        for path in [
+            "https://example.org/a.png",
+            "../a.png",
+            "/a.png",
+            "a//b.png",
+            "a%2Fb.png",
+            "assets/a.svg",
+        ] {
+            meta.registry_icon_path = Some(path.into());
+            assert!(validate_catalog_metadata(meta).is_err(), "{path}");
+        }
+        meta.registry_icon_path = None;
+        meta.locales
+            .insert("en-US".into(), CatalogLocale::default());
+        assert!(validate_catalog_metadata(meta).is_err());
+        meta.locales.get_mut("en-US").unwrap().name = Some("界".repeat(86));
+        assert!(validate_catalog_metadata(meta).is_err());
+        for tag in ["en", "en-US", "zh-Hant", "zh-Hans-CN", "es-419"] {
+            assert!(valid_catalog_locale(tag), "{tag}");
+        }
+        for tag in ["ZH", "", "en_US", "en-", "en-us", "en-US-extra", "中"] {
+            assert!(!valid_catalog_locale(tag), "{tag}");
+        }
     }
 
     #[test]
