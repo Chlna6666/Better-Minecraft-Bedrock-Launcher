@@ -357,9 +357,9 @@ fn icon(
     image_cache: &Entity<BoundedImageCache>,
     plugin: &registry::Plugin,
 ) -> AnyElement {
-    let icon = plugin.icon_url().and_then(|url| crate::http::gpui_client::registry_icon_uri(&url))
-        .map(|url| img(url).image_cache(image_cache));
-    plugin_icon::render(colors, px(34.), icon)
+    let colors = *colors;
+    shared::icon(plugin, Some(image_cache.clone()), px(34.), px(crate::old_ui::theme::tokens::radius::MD),
+        move || plugin_icon::render(&colors, px(34.), None))
 }
 
 fn plugin_metadata(plugin: &registry::Plugin) -> String {
@@ -462,14 +462,6 @@ pub(super) fn render_details(
     let plugin = &details.plugin;
     let busy = state.plugin_catalog.installing.contains(&plugin.id);
     let image_cache = state.mod_image_cache.as_ref().and_then(|cache| cache.upgrade());
-    let image = plugin.icon_url().and_then(|url| crate::http::gpui_client::registry_icon_uri(&url))
-        .map(|url| {
-            let image = img(url);
-            match &image_cache {
-                Some(cache) => image.image_cache(cache),
-                None => image,
-            }
-        });
     let header = div()
         .flex_none()
         .flex()
@@ -482,7 +474,10 @@ pub(super) fn render_details(
             a: 0.24,
             ..colors.border
         })
-        .child(plugin_icon::render(colors, px(48.), image))
+        .child(shared::icon(plugin, image_cache, px(48.), px(crate::old_ui::theme::tokens::radius::MD), {
+            let colors = *colors;
+            move || plugin_icon::render(&colors, px(48.), None)
+        }))
         .child(summary(colors, plugin).text_size(px(19.)));
     let readme = match &details.readme {
         Readme::Loading => super::common::document_skeleton(colors, t!("common.loading")),

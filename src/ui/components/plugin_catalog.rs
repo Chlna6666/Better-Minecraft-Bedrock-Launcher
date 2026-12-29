@@ -133,3 +133,209 @@ pub(crate) fn load<H: Host>(cx: &mut App, refresh: bool) {
     })
     .detach();
 }
+
+/// Registry icons share the ordinary GPUI image cache. A transient HTTP failure
+/// is allowed one delayed recovery for a visible source, rather than leaving
+/// a permanently ready Err or creating a new URI every animation frame.
+pub(crate) fn icon<F>(
+    plugin: &registry::Plugin,
+    cache: Option<Entity<BoundedImageCache>>,
+    edge: Pixels,
+    radius: Pixels,
+    placeholder: F,
+) -> AnyElement
+where
+    F: FnOnce() -> AnyElement + 'static,
+{
+    let Some(uri) = plugin
+        .icon_url()
+        .and_then(|url| crate::http::gpui_client::registry_icon_uri(&url))
+    else {
+        return placeholder();
+    };
+    RegistryThumbnail {
+        source: AssetLocation::Uri(uri.into()),
+        cache,
+        edge,
+        radius,
+        placeholder,
+    }
+    .into_any_element()
+}
+
+#[derive(IntoElement)]
+struct RegistryThumbnail<F: FnOnce() -> AnyElement + 'static> {
+    source: AssetLocation,
+    cache: Option<Entity<BoundedImageCache>>,
+    edge: Pixels,
+    radius: Pixels,
+    placeholder: F,
+}
+
+impl<F: FnOnce() -> AnyElement + 'static> RenderOnce for RegistryThumbnail<F> {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let result = match &self.cache {
+            Some(cache) => cache.update(cx, |cache, cx| cache.load(&self.source, window, cx)),
+            None => window.use_asset::<ResourceImageLoader>(&self.source, cx),
+        };
+        let content = match result {
+            Some(Ok(ready)) => {
+                if cx
+                    .try_global::<IconRetries>()
+                    .is_some_and(|state| state.entries.contains_key(&self.source))
+                {
+                    cx.global_mut::<IconRetries>().entries.remove(&self.source);
+                }
+                img(ready)
+                    .size_full()
+                    .object_fit(ObjectFit::Contain)
+                    .into_any_element()
+            }
+            Some(Err(error)) => {
+                if let Some(delay) = crate::http::gpui_client::registry_icon_retry_delay(&error) {
+                    schedule_icon_retry(cx, self.source, window.current_view(), delay);
+                }
+                (self.placeholder)()
+            }
+            None => {
+                // If the shared/decoded cache has already been evicted and
+                // another visible consumer started loading the same source,
+                // cancel only the older timer; never interrupt a fresh load.
+                if cx
+                    .try_global::<IconRetries>()
+                    .and_then(|state| state.entries.get(&self.source))
+                    .is_some_and(|entry| matches!(entry, Retry::Waiting { .. }))
+                {
+                    cx.global_mut::<IconRetries>().entries.remove(&self.source);
+                }
+                (self.placeholder)()
+            }
+        };
+        div()
+            .size(self.edge)
+            .flex_none()
+            .rounded(self.radius)
+            .overflow_hidden()
+            .child(content)
+    }
+}
+
+#[derive(Default)]
+struct IconRetries {
+    entries: std::collections::HashMap<AssetLocation, Retry>,
+    next: u64,
+}
+
+impl Global for IconRetries {}
+
+enum Retry {
+    Waiting {
+        token: u64,
+        views: std::collections::HashSet<EntityId>,
+    },
+    Spent,
+}
+
+impl IconRetries {
+    fn arm(&mut self, source: AssetLocation, view: EntityId) -> Option<u64> {
+        if let Some(retry) = self.entries.get_mut(&source) {
+            if let Retry::Waiting { views, .. } = retry {
+                views.insert(view);
+            }
+            return None;
+        }
+        // Bound timer and state count over years of registry-version changes.
+        if self.entries.len() >= 256 {
+            let old = self.entries.iter().find_map(|(source, state)| {
+                matches!(state, Retry::Spent).then(|| source.clone())
+            })?;
+            self.entries.remove(&old);
+        }
+        self.next = self.next.wrapping_add(1);
+        self.entries.insert(
+            source,
+            Retry::Waiting {
+                token: self.next,
+                views: [view].into_iter().collect(),
+            },
+        );
+        Some(self.next)
+    }
+
+    fn complete(
+        &mut self,
+        source: &AssetLocation,
+        expected: u64,
+    ) -> Option<std::collections::HashSet<EntityId>> {
+        let entry = self.entries.get_mut(source)?;
+        if !matches!(entry, Retry::Waiting { token, .. } if *token == expected) {
+            return None;
+        }
+        match std::mem::replace(entry, Retry::Spent) {
+            Retry::Waiting { views, .. } => Some(views),
+            Retry::Spent => None,
+        }
+    }
+}
+
+fn schedule_icon_retry(
+    cx: &mut App,
+    source: AssetLocation,
+    view: EntityId,
+    delay: std::time::Duration,
+) {
+    if cx
+        .try_global::<IconRetries>()
+        .and_then(|state| state.entries.get(&source))
+        .is_some_and(|entry| match entry {
+            Retry::Waiting { views, .. } => views.contains(&view),
+            Retry::Spent => true,
+        })
+    {
+        return;
+    }
+    let token = cx.default_global::<IconRetries>().arm(source.clone(), view);
+    let Some(token) = token else {
+        return;
+    };
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(delay).await;
+        let _ = cx.update(|cx| {
+            let Some(views) = cx.global_mut::<IconRetries>().complete(&source, token) else {
+                return;
+            };
+            // This only evicts the failed decoded result. Network work is
+            // started by a consuming element if it is still on-screen.
+            cx.remove_asset::<ResourceImageLoader>(&source);
+            for view in views {
+                cx.notify(view);
+            }
+        });
+    })
+    .detach();
+}
+
+#[cfg(test)]
+mod icon_retry_tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn icon_retry_coalesces_views_and_is_one_shot() {
+        let mut retry = IconRetries::default();
+        let source = AssetLocation::Uri(
+            "bmcbl-registry-icon://raw.githubusercontent.com/a/b/v1/icon.png".into(),
+        );
+        let a = EntityId::from(1);
+        let b = EntityId::from(2);
+        let token = retry.arm(source.clone(), a).unwrap();
+        assert!(retry.arm(source.clone(), a).is_none());
+        assert!(retry.arm(source.clone(), b).is_none());
+        assert!(retry.complete(&source, token + 1).is_none());
+        let views = retry.complete(&source, token).unwrap();
+        assert_eq!(views.len(), 2);
+        assert!(views.contains(&a) && views.contains(&b));
+        assert!(retry.arm(source.clone(), b).is_none());
+        retry.entries.remove(&source);
+        assert_ne!(retry.arm(source, b), Some(token));
+    }
+}

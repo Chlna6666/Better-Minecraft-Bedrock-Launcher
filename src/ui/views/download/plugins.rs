@@ -522,17 +522,7 @@ fn icon(
     let edge = px(34.);
     let palette = *colors;
     let placeholder = move || plugin_icon::render(&palette, edge, None);
-    match plugin.icon_url().and_then(|url| crate::http::gpui_client::registry_icon_uri(&url)) {
-        Some(url) => catalog::Thumbnail {
-            cache: image_cache.clone(),
-            source: AssetLocation::Uri(url.into()),
-            edge,
-            radius: px(crate::ui::theme::tokens::radius::MD),
-            fit: ObjectFit::Contain,
-            placeholder,
-        }.into_any_element(),
-        None => placeholder(),
-    }
+    shared::icon(plugin, Some(image_cache.clone()), edge, px(crate::ui::theme::tokens::radius::MD), placeholder)
 }
 
 fn channel(plugin: &registry::Plugin) -> SharedString {
@@ -602,10 +592,6 @@ fn render_project(
             } else { review_install(cx, install_target.clone()); }
         });
     let image_cache = state.mod_image_cache.as_ref().and_then(|cache| cache.upgrade());
-    let image = plugin.icon_url().and_then(|url| crate::http::gpui_client::registry_icon_uri(&url)).map(|url| {
-        let image = img(url);
-        match &image_cache { Some(cache) => image.image_cache(cache), None => image }
-    });
     let width = window.viewport_size().width;
     let local = installed.as_ref().map_or_else(|| t!("PluginSettings.project_not_installed"),
         |manifest| manifest.version.clone().into());
@@ -672,7 +658,11 @@ fn render_project(
     let back = project::back(colors, t!("CurseForge.back_to_list"))
         .on_click(|event, _, cx| { if event.standard_click() { close_details(cx); } });
     Some(project::page(colors, width, plugin.name.clone().into(), plugin.description.clone().into(),
-        plugin_icon::render(colors, project::cover_size(width), image),
+        shared::icon(plugin, image_cache, project::cover_size(width), px(crate::ui::theme::tokens::radius::MD), {
+            let colors = *colors;
+            let size = project::cover_size(width);
+            move || plugin_icon::render(&colors, size, None)
+        }),
         control, plugin_metadata(plugin, None).into(), details.section, content, back, None,
         move |section, cx| select_section(&id, section, cx)).into_any_element())
 }
@@ -906,13 +896,12 @@ pub(super) fn render_install_review(colors: &ThemeColors, viewport: Size<Pixels>
     let cancel = handle.clone();
     let actions = colors.system_actions();
     let image_cache = state.mod_image_cache.as_ref().and_then(|cache| cache.upgrade());
-    let image = plugin.icon_url().and_then(|url| crate::http::gpui_client::registry_icon_uri(&url)).map(|url| {
-        let image = img(url);
-        match &image_cache { Some(cache) => image.image_cache(cache), None => image }
-    });
     let header = plugin_install::Header {
         title,
-        icon: plugin_icon::render(colors, px(42.), image),
+        icon: shared::icon(plugin, image_cache, px(42.), px(crate::ui::theme::tokens::radius::MD), {
+            let colors = *colors;
+            move || plugin_icon::render(&colors, px(42.), None)
+        }),
         name: plugin.name.clone().into(),
         metadata: plugin_metadata(plugin, installed.as_ref().map(|m| m.version.as_str())).into(),
     };

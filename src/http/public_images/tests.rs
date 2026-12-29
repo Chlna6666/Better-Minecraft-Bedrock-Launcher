@@ -726,9 +726,141 @@ fn bad_registry_icons_leave_a_short_bounded_failure_not_a_payload_or_redirect() 
         });
         assert_eq!(server.hits(), 1);
         assert!(!cache::path(&temp.path().join("registry-icons"), &url).exists());
-        lock(&session.icon_failures).insert(url.clone(), Instant::now() - Duration::from_secs(1));
+        lock(&session.icon_failures).insert(
+            url.clone(),
+            IconFailure {
+                until: Instant::now() - Duration::from_secs(1),
+                recover_at: None,
+            },
+        );
         assert!(get_icon(&session, url, temp.path()).is_err());
         assert_eq!(server.hits(), 2);
     }
     assert_eq!(redirect_target.hits(), 0);
+}
+
+fn stall_body(mut socket: TcpStream, status: &str) {
+    use std::io::Write as _;
+    // Send valid headers and a partial body, while keeping this connection
+    // alive. request.send() succeeds; only reading the response times out.
+    let head = format!(
+        "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n{IMAGE_HEADERS}\r\n",
+        ICON.len()
+    );
+    let _ = socket.write_all(head.as_bytes());
+    let _ = socket.write_all(&ICON[..12]);
+    let _ = socket.flush();
+    thread::sleep(Duration::from_secs(2));
+}
+
+#[test]
+fn registry_icon_body_timeout_retries_once_on_configured_route() {
+    let origin = Fixture::new(|socket, _, count| {
+        if count == 0 {
+            stall_body(socket, "200 OK");
+        } else {
+            respond(socket, "200 OK", IMAGE_HEADERS, ICON);
+        }
+    });
+    let temp = tempfile::tempdir().unwrap();
+    let mut session = fixture_session(None);
+    session.attempt_timeout = Duration::from_millis(400);
+    let url = origin.url("icon.png");
+    for _ in 0..2 {
+        assert_eq!(
+            get_icon(&session, url.clone(), temp.path()).unwrap().bytes,
+            ICON
+        );
+    }
+    assert_eq!(origin.hits(), 2);
+    assert!(lock(&session.icon_failures).is_empty());
+    let health = lock(&session.health);
+    assert_eq!(health.routes[Route::Configured.index()].failures, 0);
+}
+
+#[test]
+fn registry_icon_body_timeout_can_use_opted_in_fallback() {
+    let origin = Fixture::new(|socket, _, _| stall_body(socket, "200 OK"));
+    let proxy = Fixture::new(|socket, _, _| respond(socket, "200 OK", IMAGE_HEADERS, ICON));
+    let temp = tempfile::tempdir().unwrap();
+    let mut session = fixture_session(Some(&proxy));
+    session.attempt_timeout = Duration::from_millis(400);
+    for path in ["first.png", "second.png"] {
+        assert_eq!(
+            get_icon(&session, origin.url(path), temp.path())
+                .unwrap()
+                .bytes,
+            ICON
+        );
+    }
+    assert_eq!((origin.hits(), proxy.hits()), (1, 2));
+    assert_eq!(
+        lock(&session.health).routes[Route::Configured.index()].failures,
+        1
+    );
+}
+
+#[test]
+fn registry_icon_body_failure_cooldown_recovers_without_stale_partial_bytes() {
+    let origin = Fixture::new(|socket, _, count| {
+        if count < 2 {
+            stall_body(socket, "200 OK");
+        } else {
+            respond(socket, "200 OK", IMAGE_HEADERS, ICON);
+        }
+    });
+    let temp = tempfile::tempdir().unwrap();
+    let mut session = fixture_session(None);
+    session.attempt_timeout = Duration::from_millis(400);
+    let url = origin.url("icon.png");
+    for _ in 0..2 {
+        let error = get_icon(&session, url.clone(), temp.path()).err().unwrap();
+        let retry = error
+            .downcast_ref::<RegistryIconRetry>()
+            .expect("typed transport retry");
+        assert!(retry.delay() <= CIRCUIT_COOLDOWN);
+        assert!(retry.delay() > Duration::from_secs(40));
+    }
+    assert_eq!(origin.hits(), 2);
+    assert!(!cache::path(&temp.path().join("registry-icons"), &url).exists());
+    {
+        let health = lock(&session.health);
+        assert_eq!(health.routes[Route::Configured.index()].failures, 2);
+        assert!(
+            health.routes[Route::Configured.index()]
+                .cooldown_until
+                .is_some()
+        );
+    }
+    // Advance just the protected failure deadlines without a real 45s wait.
+    lock(&session.health).routes[Route::Configured.index()].cooldown_until = Some(Instant::now());
+    lock(&session.icon_failures).insert(
+        url.clone(),
+        IconFailure {
+            until: Instant::now() - Duration::from_secs(1),
+            recover_at: None,
+        },
+    );
+    assert_eq!(get_icon(&session, url, temp.path()).unwrap().bytes, ICON);
+    assert_eq!(origin.hits(), 3);
+}
+
+#[test]
+fn status_error_body_timeout_does_not_switch_routes() {
+    let origin = Fixture::new(|socket, _, _| stall_body(socket, "401 Unauthorized"));
+    let proxy = Fixture::new(|socket, _, _| respond(socket, "200 OK", IMAGE_HEADERS, ICON));
+    let temp = tempfile::tempdir().unwrap();
+    let mut session = fixture_session(Some(&proxy));
+    session.attempt_timeout = Duration::from_millis(400);
+    assert!(get(&session, origin.url("icon.png"), temp.path()).is_err());
+    assert_eq!((origin.hits(), proxy.hits()), (1, 0));
+    let error = get_icon(&session, origin.url("icon.png"), temp.path())
+        .err()
+        .unwrap();
+    assert!(error.downcast_ref::<RegistryIconRetry>().is_none());
+    assert_eq!((origin.hits(), proxy.hits()), (2, 0));
+    assert_eq!(
+        lock(&session.health).routes[Route::Configured.index()].failures,
+        0
+    );
 }

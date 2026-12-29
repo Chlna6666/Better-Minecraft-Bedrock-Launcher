@@ -11,7 +11,6 @@ use anyhow::{Context as _, Result};
 use reqwest::{StatusCode, Url, blocking::Client, header};
 use std::{
     collections::HashMap,
-    error::Error as _,
     io::{self, Read as _},
     path::Path,
     sync::{Arc, Condvar, Mutex, MutexGuard, Weak},
@@ -280,6 +279,27 @@ enum Outcome {
     Other,
 }
 
+#[derive(Clone, Copy)]
+struct IconFailure {
+    until: Instant,
+    recover_at: Option<Instant>,
+}
+
+#[derive(Debug)]
+pub(super) struct RegistryIconRetry(Instant);
+
+impl std::fmt::Display for RegistryIconRetry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("registry icon transport failed")
+    }
+}
+
+impl RegistryIconRetry {
+    pub(super) fn delay(&self) -> Duration {
+        self.0.saturating_duration_since(Instant::now())
+    }
+}
+
 struct Session {
     policy: Policy,
     created: Instant,
@@ -292,7 +312,7 @@ struct Session {
     retry_after: Arc<RateLimit>,
     network: Gate,
     pending: Mutex<HashMap<String, Weak<Gate>>>,
-    icon_failures: Mutex<HashMap<Url, Instant>>,
+    icon_failures: Mutex<HashMap<Url, IconFailure>>,
 }
 static SESSION: Mutex<Option<Arc<Session>>> = Mutex::new(None);
 
@@ -384,6 +404,47 @@ impl Session {
         }
     }
 
+    /// A transport failure during headers or body shares the same two-attempt
+    /// budget and route health. Only anonymous, replayable GETs reach this layer.
+    fn retry_route(
+        &self,
+        route: Route,
+        attempt: usize,
+        error: &(dyn std::error::Error + 'static),
+        deadline: Instant,
+        policy_current: &impl Fn() -> bool,
+    ) -> Option<Route> {
+        let retry = transport_retry(error);
+        let mut state = lock(&self.health);
+        let now = Instant::now();
+        state.finish(
+            route,
+            if retry == Retry::AlternateAllowed {
+                Outcome::Transient
+            } else {
+                Outcome::Other
+            },
+            now,
+        );
+        if attempt != 0
+            || retry == Retry::Never
+            || !policy_current()
+            || self.retry_after.blocked()
+            || remaining(deadline).is_err()
+        {
+            return None;
+        }
+        if retry == Retry::AlternateAllowed
+            && self.fallback.is_some()
+            && state.admit(route.other(), now)
+        {
+            return Some(route.other());
+        }
+        // Strict modes may repeat once on the same route, never implicitly
+        // select a different proxy.
+        state.admit(route, now).then_some(route)
+    }
+
     fn fetch(
         &self,
         url: Url,
@@ -394,13 +455,15 @@ impl Session {
     ) -> Result<ImageResponse> {
         let key_gate = self.coalesce(&url);
         let _key = key_gate.acquire(deadline)?;
-        if representation == Representation::RegistryIcon {
-            anyhow::ensure!(
-                !lock(&self.icon_failures)
-                    .get(&url)
-                    .is_some_and(|until| Instant::now() < *until),
-                "registry icon is temporarily unavailable"
-            );
+        if representation == Representation::RegistryIcon
+            && let Some(failure) = lock(&self.icon_failures).get(&url).copied()
+            && Instant::now() < failure.until
+        {
+            let error = anyhow::anyhow!("registry icon is temporarily unavailable");
+            return Err(match failure.recover_at {
+                Some(when) => error.context(RegistryIconRetry(when)),
+                None => error,
+            });
         }
         let result = self.fetch_admitted(
             &url,
@@ -409,21 +472,38 @@ impl Session {
             deadline,
             policy_current,
         );
-        if representation == Representation::RegistryIcon && result.is_err() {
+        if representation == Representation::RegistryIcon
+            && let Err(error) = &result
+        {
             // Only in-memory, per-URL, bounded and short-lived. The gate above
             // makes concurrent consumers see the first failure, not issue N GETs.
             let now = Instant::now();
             let mut failures = lock(&self.icon_failures);
-            failures.retain(|_, until| now < *until);
+            failures.retain(|_, failure| now < failure.recover_at.unwrap_or(failure.until));
             if failures.len() >= 256
                 && let Some(oldest) = failures
                     .iter()
-                    .min_by_key(|(_, until)| **until)
+                    .min_by_key(|(_, failure)| failure.until)
                     .map(|(key, _)| key.clone())
             {
                 failures.remove(&oldest);
             }
-            failures.insert(url, now + Duration::from_secs(30));
+            // Respect both per-resource backoff and route circuit recovery.
+            // Invalid PNGs/statuses/certificate errors do not get a visible retry.
+            let recover_at =
+                (transport_retry(error.as_ref()) != Retry::Never).then_some(now + CIRCUIT_COOLDOWN);
+            failures.insert(
+                url,
+                IconFailure {
+                    until: now + Duration::from_secs(30),
+                    recover_at,
+                },
+            );
+            if let Some(when) = recover_at {
+                return result.context(RegistryIconRetry(when));
+            }
+        } else if representation == Representation::RegistryIcon {
+            lock(&self.icon_failures).remove(&url);
         }
         result
     }
@@ -475,8 +555,12 @@ impl Session {
                 Ok(response) => {
                     let status = response.status();
                     let headers = response.headers().clone();
-                    let mut state = lock(&self.health);
-                    state.finish(route, Outcome::Reachable(false), Instant::now());
+                    // Headers alone are not proof that the route can deliver
+                    // a successful image. Leave half-open probes and failure
+                    // counters intact until the body has completed.
+                    if status != StatusCode::OK {
+                        lock(&self.health).finish(route, Outcome::Reachable(false), Instant::now());
+                    }
                     let retry_after = headers.get(header::RETRY_AFTER).and_then(parse_retry_after);
                     if status == StatusCode::TOO_MANY_REQUESTS {
                         self.retry_after
@@ -486,7 +570,6 @@ impl Session {
                             self.retry_after.pause(delay);
                         }
                     }
-                    drop(state);
                     if status == StatusCode::NOT_MODIFIED {
                         let mut entry = cached.take().context("unsolicited public image 304")?;
                         if !entry.revalidate(&headers) {
@@ -510,14 +593,27 @@ impl Session {
                     } else {
                         4096
                     };
-                    if status == StatusCode::OK {
-                        anyhow::ensure!(
-                            response.content_length().is_none_or(|len| len <= limit),
-                            "public image exceeds size limit"
-                        );
+                    if status == StatusCode::OK
+                        && response.content_length().is_some_and(|len| len > limit)
+                    {
+                        lock(&self.health).finish(route, Outcome::Reachable(false), Instant::now());
+                        anyhow::bail!("public image exceeds size limit");
                     }
                     let mut bytes = Vec::new();
-                    response.take(limit + 1).read_to_end(&mut bytes)?;
+                    if let Err(error) = response.take(limit + 1).read_to_end(&mut bytes) {
+                        // Reqwest wraps body timeouts/resets in io::Error.
+                        // Never retry a known HTTP error or redirect merely
+                        // because reading its diagnostic body failed.
+                        if status == StatusCode::OK
+                            && let Some(next) =
+                                self.retry_route(route, attempt, &error, deadline, &policy_current)
+                        {
+                            route = next;
+                            continue;
+                        }
+                        return Err(error.into());
+                    }
+                    lock(&self.health).finish(route, Outcome::Reachable(false), Instant::now());
                     anyhow::ensure!(
                         bytes.len() as u64 <= limit,
                         "public image response exceeds size limit"
@@ -544,35 +640,11 @@ impl Session {
                     return Ok(response);
                 }
                 Err(error) => {
-                    let retry = transport_retry(&error);
-                    let mut state = lock(&self.health);
-                    state.finish(
-                        route,
-                        if retry == Retry::AlternateAllowed {
-                            Outcome::Transient
-                        } else {
-                            Outcome::Other
-                        },
-                        Instant::now(),
-                    );
-                    if attempt == 0
-                        && retry != Retry::Never
-                        && policy_current()
-                        && !self.retry_after.blocked()
-                        && remaining(deadline).is_ok()
+                    if let Some(next) =
+                        self.retry_route(route, attempt, &error, deadline, &policy_current)
                     {
-                        if retry == Retry::AlternateAllowed
-                            && self.fallback.is_some()
-                            && state.admit(route.other(), Instant::now())
-                        {
-                            route = route.other();
-                            continue;
-                        }
-                        // Strict modes may repeat once on the same route,
-                        // but must never implicitly select another route.
-                        if state.admit(route, Instant::now()) {
-                            continue;
-                        }
+                        route = next;
+                        continue;
                     }
                     return Err(error.into());
                 }
@@ -602,10 +674,10 @@ enum Retry {
 /// protocol failure as a signal to try a different route. A local software
 /// abort may repeat on the same route, but must not trip an alternate-route
 /// circuit or lead an Auto request to change proxy.
-fn transport_retry(error: &reqwest::Error) -> Retry {
-    let mut timeout_or_reset = error.is_timeout();
+fn transport_retry(error: &(dyn std::error::Error + 'static)) -> Retry {
+    let mut timeout_or_reset = false;
     let mut local_abort = false;
-    let mut source = error.source();
+    let mut source = Some(error);
     while let Some(cause) = source {
         let description = cause.to_string().to_ascii_lowercase();
         if [
@@ -631,6 +703,9 @@ fn transport_retry(error: &reqwest::Error) -> Retry {
         {
             return Retry::Never;
         }
+        if let Some(error) = cause.downcast_ref::<reqwest::Error>() {
+            timeout_or_reset |= error.is_timeout();
+        }
         if let Some(error) = cause.downcast_ref::<io::Error>() {
             if error.kind() == io::ErrorKind::PermissionDenied
                 || (cfg!(windows)
@@ -646,6 +721,12 @@ fn transport_retry(error: &reqwest::Error) -> Retry {
                 io::ErrorKind::TimedOut | io::ErrorKind::ConnectionReset
             );
             local_abort |= error.kind() == io::ErrorKind::ConnectionAborted;
+            // io::Error::source may delegate past its direct wrapped error;
+            // inspect it too so reqwest's private timeout kind stays visible.
+            if let Some(inner) = error.get_ref() {
+                source = Some(inner);
+                continue;
+            }
         }
         source = cause.source();
     }

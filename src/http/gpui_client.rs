@@ -11,6 +11,18 @@ pub(crate) fn registry_icon_uri(url: &str) -> Option<String> {
     public_images::registry_icon_uri(url)
 }
 
+/// Only the typed transport failure may reopen a failed decoded registry icon.
+pub(crate) fn registry_icon_retry_delay(
+    error: &gpui::ImageCacheError,
+) -> Option<std::time::Duration> {
+    let gpui::ImageCacheError::Other(error) = error else {
+        return None;
+    };
+    error
+        .downcast_ref::<public_images::RegistryIconRetry>()
+        .map(|retry| retry.delay())
+}
+
 pub fn create() -> Arc<dyn HttpClient> {
     Arc::new(ReqwestClient::new())
 }
