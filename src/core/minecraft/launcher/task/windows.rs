@@ -54,6 +54,7 @@ pub struct LaunchRequest {
     pub version: Arc<str>,
     pub package_folder: Arc<str>,
     pub auto_start: bool,
+    pub(crate) world_account: Option<crate::core::bedrock_auth::world_launch::Account>,
     pub launch_args: Option<Arc<str>>,
 }
 
@@ -70,6 +71,7 @@ impl LaunchRequest {
             version: Arc::from(version.into()),
             package_folder: Arc::from(package_folder.into()),
             auto_start: true,
+            world_account: None,
             launch_args: None,
         }
     }
@@ -557,8 +559,13 @@ pub fn embedded_dll_version_string() -> Option<String> {
 
 async fn prepare_direct_win32_auth(
     task_id: &str,
+    world_account: Option<crate::core::bedrock_auth::world_launch::Account>,
 ) -> Result<(Option<Vec<(String, String)>>, Option<String>), String> {
-    let launch_auth = crate::core::bedrock_auth::prepare_launch_windows().await?;
+    let launch_auth = match world_account {
+        Some(account) => crate::core::bedrock_auth::world_launch::prepare(account).await?,
+        None => crate::core::bedrock_auth::prepare_launch_windows().await?,
+    };
+    check_cancelled(task_id)?;
     let launch_gamertag = launch_auth.as_ref().map(|auth| auth.gamertag.clone());
     let Some(auth) = launch_auth.as_ref() else {
         append_task_log(
@@ -631,6 +638,9 @@ async fn launch_game(
             .await
             .map_err(|error| format!("Manifest 解析失败: {error}"))?;
     let is_win32 = platform::is_win32_version(&identity_version);
+    if request.world_account.is_some() && !is_win32 {
+        return Err("此地图的账号选择不适用于当前安装类型".into());
+    }
     *detected_platform = if is_win32 { "gdk" } else { "uwp" };
     let bloader_support = platform::bloader_support(&identity_version);
     let legacy_uwp_runtime_injection_only =
@@ -934,7 +944,7 @@ async fn launch_game(
             None
         };
 
-        let (mut secure_launch_metadata, gamertag) = prepare_direct_win32_auth(task_id).await?;
+        let (mut secure_launch_metadata, gamertag) = prepare_direct_win32_auth(task_id, request.world_account).await?;
         launch_gamertag = gamertag;
         // Only the launcher process selects an activated, version-approved DLL.
         // This is a shared BMCBL/plugins path, not a copy into a game Mod folder.

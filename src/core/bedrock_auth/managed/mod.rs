@@ -311,120 +311,44 @@ pub(crate) fn remove_account(account_id: String) -> Result<(), String> {
     }
 }
 
-#[cfg(target_os = "linux")]
-pub(crate) async fn prepare_launch() -> Result<Option<PreparedLaunchAuth>, String> {
-    let generation = FLOW_GENERATION.load(Ordering::Acquire);
-    let active_account = crate::tasks::runtime::blocking::run_io(|| {
-        let _guard = ACCOUNT_LOCK
-            .lock()
-            .map_err(|_| "Microsoft 登录凭证锁已损坏".to_string())?;
-        secret_store::load_active_account()
-    })
-    .await
-    .map_err(|error| AuthError::Runtime(error).user_message())?
-    .map_err(|error| AuthError::Storage(error).user_message())?;
-    let Some((_catalog, expected_profile, refresh_token)) = active_account else {
-        return Ok(None);
-    };
-
-    let cached_device_json = {
-        let cache = PREAUTH_CACHE.lock().unwrap();
-        cache
-            .as_ref()
-            .and_then(|(cached_xuid, cached_json, timestamp)| {
-                if cached_xuid == &expected_profile.xuid
-                    && timestamp.elapsed().as_secs() < 7200
-                    && wine_bridge::session_is_current(cached_json, &expected_profile.xuid)
-                {
-                    Some(cached_json.clone())
-                } else {
-                    None
-                }
-            })
-    };
-
-    if let Some(device_json) = cached_device_json {
-        let profile_for_storage = expected_profile.clone();
-        let _ = refresh_token;
-
-        let prepared = crate::tasks::runtime::blocking::run_io(move || {
-            let _guard = ACCOUNT_LOCK
-                .lock()
-                .map_err(|_| "Microsoft 登录凭证锁已损坏".to_string())?;
-            if !current_generation(generation) {
-                return Err("Microsoft 登录状态已在启动期间发生变化".to_string());
-            }
-            let prepared = wine_bridge::prepare(
-                &profile_for_storage.xuid,
-                &profile_for_storage.gamertag,
-                &device_json,
-            )?;
-            Ok(prepared)
-        })
-        .await
-        .map_err(|error| AuthError::Runtime(error).user_message())?
-        .map_err(|error| AuthError::Storage(error).user_message())?;
-
-        return Ok(Some(prepared));
-    }
-
-    let client = msa::client().map_err(|error| error.user_message())?;
-    let token = msa::refresh(&client, &refresh_token)
-        .await
-        .map_err(|error| error.user_message())?;
-    let preauth = xbox::authenticate(&client, &token.access_token)
-        .await
-        .map_err(|error| error.user_message())?;
-    let profile = preauth.profile.clone();
-    if profile.xuid != expected_profile.xuid {
-        return Err("Microsoft 刷新凭证返回了不匹配的 Xbox 账号".to_string());
-    }
-    let device_json = preauth
-        .winegdk_json()
-        .map_err(|error| error.user_message())?;
-    let profile_for_storage = profile.clone();
-    let prepared = crate::tasks::runtime::blocking::run_io(move || {
-        let _guard = ACCOUNT_LOCK
-            .lock()
-            .map_err(|_| "Microsoft 登录凭证锁已损坏".to_string())?;
-        if !current_generation(generation) {
-            return Err("Microsoft 登录状态已在启动期间发生变化".to_string());
-        }
-        let catalog = secret_store::store_account(&profile_for_storage, &token.refresh_token)?;
-        let prepared = wine_bridge::prepare(
-            &profile_for_storage.xuid,
-            &profile_for_storage.gamertag,
-            &device_json,
-        )?;
-        Ok((catalog, prepared))
-    })
-    .await
-    .map_err(|error| AuthError::Runtime(error).user_message())?
-    .map_err(|error| AuthError::Storage(error).user_message())?;
-    publish(AuthSnapshot::from_catalog(
-        AuthPhase::SignedIn,
-        &prepared.0,
-        Some(profile),
-    ));
-    Ok(Some(prepared.1))
+pub(super) async fn has_saved_login(xuid: u64) -> bool {
+    crate::tasks::runtime::blocking::run_io(move || {
+        let _guard = ACCOUNT_LOCK.lock().map_err(|_| "账号状态不可用".to_string())?;
+        secret_store::load_existing_account(&xuid.to_string()).map(|_| ())
+    }).await.is_ok_and(|v| v.is_ok())
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) async fn prepare_launch_windows(
-    selected_xuid: Option<&str>,
-) -> Result<Option<PreparedLaunchAuth>, String> {
+use gdk_bridge as launch_bridge;
+#[cfg(target_os = "linux")]
+use wine_bridge as launch_bridge;
+
+pub(super) enum SessionAccount<'a> {
+    Default(Option<&'a str>),
+    Specific(&'a str),
+}
+
+pub(super) async fn prepare_account_launch(account: SessionAccount<'_>) -> Result<Option<PreparedLaunchAuth>, String> {
     let generation = FLOW_GENERATION.load(Ordering::Acquire);
-    let active_account = crate::tasks::runtime::blocking::run_io(|| {
+    let (selected_xuid, scoped_id) = match account {
+        SessionAccount::Default(expected) => (expected, None),
+        SessionAccount::Specific(id) => (Some(id), Some(id.to_owned())),
+    };
+    let request_scoped = scoped_id.is_some();
+    let active_account = crate::tasks::runtime::blocking::run_io(move || {
         let _guard = ACCOUNT_LOCK
             .lock()
             .map_err(|_| "Microsoft 登录凭证锁已损坏".to_string())?;
-        secret_store::load_active_account()
+        match scoped_id {
+            Some(id) => secret_store::load_existing_account(&id).map(Some),
+            None => secret_store::load_active_account(),
+        }
     })
     .await
     .map_err(|error| AuthError::Runtime(error).user_message())?
     .map_err(|error| AuthError::Storage(error).user_message())?;
     let Some((_catalog, expected_profile, refresh_token)) = active_account else {
-        return Ok(None);
+        return if request_scoped { Err("所选账号已不可用".into()) } else { Ok(None) };
     };
 
     if selected_xuid.is_some_and(|id| id != expected_profile.xuid) {
@@ -438,7 +362,7 @@ pub(crate) async fn prepare_launch_windows(
             .and_then(|(cached_xuid, cached_json, timestamp)| {
                 if cached_xuid == &expected_profile.xuid
                     && timestamp.elapsed().as_secs() < 7200
-                    && gdk_bridge::session_is_current(cached_json, cached_xuid)
+                    && launch_bridge::session_is_current(cached_json, cached_xuid)
                 {
                     Some(cached_json.clone())
                 } else {
@@ -457,7 +381,10 @@ pub(crate) async fn prepare_launch_windows(
             if !current_generation(generation) {
                 return Err("Microsoft 登录状态已在启动期间发生变化".to_string());
             }
-            let prepared = gdk_bridge::prepare(
+            if request_scoped {
+                secret_store::load_existing_account(&profile_for_storage.xuid)?;
+            }
+            let prepared = launch_bridge::prepare(
                 &profile_for_storage.xuid,
                 &profile_for_storage.gamertag,
                 &device_json,
@@ -493,8 +420,12 @@ pub(crate) async fn prepare_launch_windows(
         if !current_generation(generation) {
             return Err("Microsoft 登录状态已在启动期间发生变化".to_string());
         }
-        let catalog = secret_store::store_account(&profile_for_storage, &token.refresh_token)?;
-        let prepared = gdk_bridge::prepare(
+        let catalog = if request_scoped {
+            secret_store::renew_existing_account(&profile_for_storage, &token.refresh_token)?
+        } else {
+            secret_store::store_account(&profile_for_storage, &token.refresh_token)?
+        };
+        let prepared = launch_bridge::prepare(
             &profile_for_storage.xuid,
             &profile_for_storage.gamertag,
             &device_json,
@@ -504,11 +435,9 @@ pub(crate) async fn prepare_launch_windows(
     .await
     .map_err(|error| AuthError::Runtime(error).user_message())?
     .map_err(|error| AuthError::Storage(error).user_message())?;
-    publish(AuthSnapshot::from_catalog(
-        AuthPhase::SignedIn,
-        &prepared.0,
-        Some(profile),
-    ));
+    if !request_scoped {
+        publish(AuthSnapshot::from_catalog(AuthPhase::SignedIn, &prepared.0, Some(profile)));
+    }
     Ok(Some(prepared.1))
 }
 

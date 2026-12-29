@@ -136,6 +136,23 @@ pub(super) fn load_account_refresh_token(account_id: &str) -> Result<Option<Secr
     }
 }
 
+pub(super) fn load_existing_account(id: &str) -> Result<(AccountCatalog, XboxProfile, SecretString), String> {
+    let catalog = load_account_catalog()?;
+    let profile = catalog.profile(id).cloned().ok_or("所选账号不在启动器中")?;
+    let token = load_account_refresh_token(id)?.ok_or("所选账号需要重新登录")?;
+    Ok((catalog, profile, token))
+}
+
+/// A request-scoped login may rotate its own credential, but never creates
+/// an account or changes which account the launcher selects.
+pub(super) fn renew_existing_account(profile: &XboxProfile, token: &SecretString) -> Result<AccountCatalog, String> {
+    let (catalog, _, _) = load_existing_account(&profile.xuid)?;
+    if token.expose_secret().is_empty() { return Err("无法更新所选账号".into()); }
+    refresh_token_entry(&profile.xuid)?.set_password(token.expose_secret())
+        .map_err(|_| "无法更新所选账号".to_string())?;
+    Ok(catalog)
+}
+
 pub(super) fn load_active_account()
 -> Result<Option<(AccountCatalog, XboxProfile, SecretString)>, String> {
     let catalog = load_account_catalog()?;

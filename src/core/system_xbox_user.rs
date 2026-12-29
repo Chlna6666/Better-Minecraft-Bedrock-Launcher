@@ -46,6 +46,12 @@ pub(crate) fn probe_default_user_xuid() -> Option<u64> {
     read_registry_profile().ok().flatten().map(|user| user.xuid)
 }
 
+/// Require the signed-in WAM/Xbox identity, without downloading a profile picture.
+pub(crate) fn verify_default_user(expected: u64) -> bool {
+    probe_default_user_xuid() == Some(expected) && wam::verify_xuid(expected)
+        && probe_default_user_xuid() == Some(expected)
+}
+
 pub(crate) fn probe_default_user() -> SystemXboxUserProbe {
     let mut diagnostics = Vec::new();
 

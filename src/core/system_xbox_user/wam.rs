@@ -86,7 +86,11 @@ struct ProfileRequest<'a> {
     settings: [&'static str; 1],
 }
 
-pub(super) fn gamer_picture_for_xuid(expected_xuid: u64) -> Result<Option<Vec<u8>>, String> {
+pub(super) fn verify_xuid(expected_xuid: u64) -> bool {
+    verified_session(expected_xuid).is_ok()
+}
+
+fn verified_session(expected_xuid: u64) -> Result<(reqwest::blocking::Client, DeviceIdentity, XboxTokenWithClaims), String> {
     if expected_xuid == 0 {
         return Err("本地 Xbox XUID 为空".to_string());
     }
@@ -120,6 +124,11 @@ pub(super) fn gamer_picture_for_xuid(expected_xuid: u64) -> Result<Option<Vec<u8
         ));
     }
 
+    Ok((client, identity, xsts))
+}
+
+pub(super) fn gamer_picture_for_xuid(expected_xuid: u64) -> Result<Option<Vec<u8>>, String> {
+    let (client, identity, xsts) = verified_session(expected_xuid)?;
     let avatar_url = fetch_avatar_url(&client, &identity.signing_key, expected_xuid, &xsts)?;
     let Some(avatar_url) = avatar_url else {
         return Ok(None);

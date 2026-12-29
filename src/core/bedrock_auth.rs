@@ -1,4 +1,5 @@
 mod managed;
+pub(crate) mod world_launch;
 
 #[cfg(target_os = "linux")]
 pub(crate) use managed::PreparedLaunchAuth;
@@ -184,7 +185,7 @@ pub(crate) fn remove_account(account_id: String) -> Result<(), String> {
 #[cfg(target_os = "linux")]
 pub(crate) async fn prepare_launch() -> Result<Option<PreparedLaunchAuth>, String> {
     initialize();
-    managed::prepare_launch().await
+    managed::prepare_account_launch(managed::SessionAccount::Default(None)).await
 }
 
 #[cfg(target_os = "windows")]
@@ -200,7 +201,7 @@ pub(crate) async fn prepare_launch_windows() -> Result<Option<PreparedLaunchAuth
         );
         return Ok(None);
     }
-    let auth = managed::prepare_launch_windows(selected.as_deref()).await?;
+    let auth = managed::prepare_account_launch(managed::SessionAccount::Default(selected.as_deref())).await?;
     let current = windows_launch_account()?;
     if current.as_deref() != auth.as_ref().map(|auth| auth.xuid.as_str()) {
         return Err("启动期间 Xbox 账号已更改，请重新启动游戏".into());

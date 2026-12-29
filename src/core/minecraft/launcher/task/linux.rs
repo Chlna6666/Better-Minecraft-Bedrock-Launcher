@@ -44,6 +44,7 @@ pub struct LaunchRequest {
     pub version: Arc<str>,
     pub package_folder: Arc<str>,
     pub auto_start: bool,
+    pub(crate) world_account: Option<crate::core::bedrock_auth::world_launch::Account>,
     pub launch_args: Option<Arc<str>>,
 }
 
@@ -60,6 +61,7 @@ impl LaunchRequest {
             version: Arc::from(version.into()),
             package_folder: Arc::from(package_folder.into()),
             auto_start: true,
+            world_account: None,
             launch_args: None,
         }
     }
@@ -91,6 +93,10 @@ fn proton_wine_prefix_path(compatibility_path: &Path) -> PathBuf {
 
 fn runner_supports_managed_xuser(kind: RunnerKind) -> bool {
     kind == RunnerKind::Umu
+}
+
+pub(crate) fn supports_world_account_runner() -> bool {
+    resolve_runner().is_ok_and(|runner| runner_supports_managed_xuser(runner.kind))
 }
 
 fn proton_steam_client_path(
@@ -731,6 +737,9 @@ async fn launch_game(
     let runner = crate::tasks::runtime::blocking::run_io(resolve_runner)
         .await
         .map_err(|error| format!("检测 Proton/Wine 任务失败：{error}"))??;
+    if request.world_account.is_some() && !runner_supports_managed_xuser(runner.kind) {
+        return Err("当前运行器不支持按账号打开地图，请选择支持托管 Xbox 会话的 UMU / Proton-GDK 运行器".into());
+    }
     append_task_log(
         task_id,
         format!("使用 {:?}：{}", runner.kind, runner.executable.display()),
@@ -857,7 +866,10 @@ async fn launch_game(
     };
 
     let launch_auth = if runner_supports_managed_xuser(runner.kind) {
-        let launch_auth = crate::core::bedrock_auth::prepare_launch().await?;
+        let launch_auth = match request.world_account {
+            Some(account) => crate::core::bedrock_auth::world_launch::prepare(account).await?,
+            None => crate::core::bedrock_auth::prepare_launch().await?,
+        };
         append_task_log(
             task_id,
             if launch_auth.is_some() {
