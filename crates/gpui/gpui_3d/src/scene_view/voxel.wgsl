@@ -477,7 +477,15 @@ fn voxel_color(input:VoxelOutput,draw:DrawParams)->vec4<f32> {
     if (frame.voxel_settings.x==0.0 && (draw.texture_flags & TEXTURE_FLAG_ALBEDO) != 0u) {
         var texel=vec4<f32>(1.0);
         if ((draw.texture_flags & TEXTURE_FLAG_UV) != 0u) {
-            texel = textureSampleGrad(albedo_texture,material_sampler,voxel_tiled_uv(input),dpdx(input.uv),dpdy(input.uv));
+            let dx = dpdx(input.uv);
+            let dy = dpdy(input.uv);
+            // A binary cutout only a few pixels wide can toggle a whole pixel
+            // per frame. Blend toward its area-averaged mip as its UV footprint
+            // grows. Magnified texels and opaque or blended surfaces stay exact.
+            let footprint = max(dot(dx, dx), dot(dy, dy));
+            let bias = select(1.0, 1.0 + smoothstep(0.0625, 0.25, footprint),
+                draw.alpha_mode == ALPHA_MODE_MASK);
+            texel = textureSampleGrad(albedo_texture,material_sampler,voxel_tiled_uv(input),dx*bias,dy*bias);
         } else {
             texel = textureSample(albedo_texture, material_sampler, vec2<f32>(0.5, 0.5));
         }
