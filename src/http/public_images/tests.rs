@@ -34,6 +34,9 @@ impl Fixture {
                         let serve = serve.clone();
                         let task_hits = task_hits.clone();
                         thread::spawn(move || {
+                            // Accepted Winsock streams may inherit the listener's
+                            // nonblocking mode before the client has written its GET.
+                            socket.set_nonblocking(false).unwrap();
                             socket
                                 .set_read_timeout(Some(Duration::from_secs(2)))
                                 .unwrap();
@@ -130,7 +133,13 @@ fn fixture_session(fallback: Option<&Fixture>) -> Session {
 }
 
 fn get(session: &Session, url: Url, cache: &Path) -> Result<ImageResponse> {
-    session.fetch(url, cache, Instant::now() + Duration::from_secs(5), || true)
+    session.fetch(
+        url,
+        Representation::Raster,
+        cache,
+        Instant::now() + Duration::from_secs(5),
+        || true,
+    )
 }
 
 #[test]
@@ -263,7 +272,7 @@ fn age_reduces_remaining_cache_lifetime() {
     cache::write(&path, &entry);
     // Allow the one-second remainder to expire.
     thread::sleep(Duration::from_millis(1100));
-    assert!(!cache::read(&path).unwrap().fresh());
+    assert!(!cache::read(&path, Representation::Raster).unwrap().fresh());
 }
 
 #[test]
@@ -411,6 +420,7 @@ fn revoking_the_auto_mode_prevents_pending_fallback() {
         session
             .fetch(
                 origin.url("icon.png"),
+                Representation::Raster,
                 temp.path(),
                 Instant::now() + Duration::from_secs(5),
                 || reads.fetch_add(1, Ordering::SeqCst) < 2
@@ -540,8 +550,185 @@ fn expired_budget_does_not_open_a_connection() {
     let session = fixture_session(None);
     assert!(
         session
-            .fetch(origin.url("icon.png"), temp.path(), Instant::now(), || true)
+            .fetch(
+                origin.url("icon.png"),
+                Representation::Raster,
+                temp.path(),
+                Instant::now(),
+                || true
+            )
             .is_err()
     );
     assert_eq!(origin.hits(), 0);
+}
+
+const ICON: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+    0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x60, 0x64, 0x62, 0xfe,
+    0x0f, 0x00, 0x01, 0x14, 0x01, 0x06, 0xd6, 0xb9, 0xa6, 0x45, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
+    0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+];
+
+fn get_icon(session: &Session, url: Url, cache: &Path) -> Result<ImageResponse> {
+    session.fetch(
+        url,
+        Representation::RegistryIcon,
+        cache,
+        Instant::now() + Duration::from_secs(5),
+        || true,
+    )
+}
+
+#[test]
+fn registry_asset_uses_only_canonical_anonymous_raw_get() {
+    let url = "https://raw.githubusercontent.com/BMCBL/WorldPort/v0.0.16/plugin/assets/icon.png";
+    let uri = registry_icon_uri(url).unwrap();
+    // Round-trip through the same http::Request builder used by GPUI's image GET.
+    let request = gpui::http_client::Request::get(&uri).body(()).unwrap();
+    assert_eq!(request.uri().to_string(), uri);
+    let headers = request.headers().clone();
+    let get = request.method().clone();
+    assert_eq!(
+        registry_icon_request(&uri, &get, &headers, true)
+            .unwrap()
+            .unwrap()
+            .as_str(),
+        url
+    );
+    for value in [
+        "https://raw.githubusercontent.com/a/b/v0/../icon.png",
+        "https://raw.githubusercontent.com/a/b/v0/%2e%2e/icon.png",
+        "https://raw.githubusercontent.com/a/b/v0//icon.png",
+        "https://raw.githubusercontent.com/a/b/v0/icon.png?token=test",
+        "https://raw.githubusercontent.com/a/b/v0/icon.png#fragment",
+        "https://raw.githubusercontent.com/b/v0/icon.png",
+        "https://raw.githubusercontent.com/a/b/v0/icon.svg",
+        "https://user@raw.githubusercontent.com/a/b/v0/icon.png",
+        "http://raw.githubusercontent.com/a/b/v0/icon.png",
+        "https://example.invalid/a/b/v0/icon.png",
+    ] {
+        assert!(registry_icon_uri(value).is_none(), "{value}");
+    }
+    assert!(
+        registry_icon_request(
+            "bmcbl-registry-icon://127.0.0.1/example.png",
+            &get,
+            &headers,
+            true
+        )
+        .unwrap()
+        .is_err()
+    );
+    assert!(
+        registry_icon_request(&uri, &reqwest::Method::POST, &headers, true)
+            .unwrap()
+            .is_err()
+    );
+    assert!(
+        registry_icon_request(&uri, &get, &headers, false)
+            .unwrap()
+            .is_err()
+    );
+    for key in [
+        header::COOKIE,
+        header::AUTHORIZATION,
+        header::REFERER,
+        header::PROXY_AUTHORIZATION,
+    ] {
+        let mut headers = headers.clone();
+        headers.insert(key, header::HeaderValue::from_static("fixture"));
+        assert!(
+            registry_icon_request(&uri, &get, &headers, true)
+                .unwrap()
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn registry_icon_is_bounded_and_static() {
+    assert!(registry_icon::valid("image/png", ICON));
+    assert!(!registry_icon::valid("text/plain", ICON));
+    assert!(!registry_icon::valid("image/png", PNG));
+    for (offset, value) in [(16, 0u32), (16, 257), (20, u32::MAX)] {
+        let mut b = ICON.to_vec();
+        b[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
+        assert!(!registry_icon::valid("image/png", &b));
+    }
+    for chunk in [b"acTL", b"fcTL", b"fdAT", b"zTXt", b"iTXt", b"iCCP"] {
+        let mut b = ICON.to_vec();
+        b[37..41].copy_from_slice(chunk);
+        assert!(!registry_icon::valid("image/png", &b));
+    }
+    assert!(!registry_icon::valid("image/png", &ICON[..ICON.len() - 1]));
+    assert!(!registry_icon::valid("image/png", &[0; 65537]));
+}
+
+#[test]
+fn registry_icon_keeps_the_positive_cache_separate_and_bounded() {
+    let server = Fixture::new(|socket, request, _| {
+        assert!(!request.to_ascii_lowercase().contains("authorization:"));
+        assert!(!request.to_ascii_lowercase().contains("cookie:"));
+        respond(socket, "200 OK", IMAGE_HEADERS, ICON)
+    });
+    let temp = tempfile::tempdir().unwrap();
+    let url = server.url("icon.png");
+    let session = fixture_session(None);
+    assert_eq!(get(&session, url.clone(), temp.path()).unwrap().bytes, ICON);
+    for _ in 0..2 {
+        assert_eq!(
+            get_icon(&session, url.clone(), temp.path()).unwrap().bytes,
+            ICON
+        );
+    }
+    assert_eq!(server.hits(), 2);
+    // A prior general-raster cache entry cannot smuggle invalid data into
+    // the stricter asset cache, even with an otherwise fresh expiry.
+    let general = cache::path(temp.path(), &url);
+    let strict = cache::path(&temp.path().join("registry-icons"), &url);
+    let mut bad = std::fs::read(&general).unwrap();
+    let hdr = 4 + u32::from_le_bytes(bad[..4].try_into().unwrap()) as usize;
+    bad[hdr + 16..hdr + 20].copy_from_slice(&500u32.to_be_bytes());
+    std::fs::write(strict, bad).unwrap();
+    assert_eq!(get_icon(&session, url, temp.path()).unwrap().bytes, ICON);
+    assert_eq!(server.hits(), 3);
+}
+
+#[test]
+fn bad_registry_icons_leave_a_short_bounded_failure_not_a_payload_or_redirect() {
+    let redirect_target =
+        Fixture::new(|socket, _, _| respond(socket, "200 OK", IMAGE_HEADERS, ICON));
+    for (status, headers, bytes) in [
+        (
+            "302 Found",
+            format!("Location: {}\r\n", redirect_target.url("never")),
+            Vec::new(),
+        ),
+        (
+            "200 OK",
+            "Content-Type: text/plain\r\n".into(),
+            ICON.to_vec(),
+        ),
+        ("200 OK", IMAGE_HEADERS.into(), PNG.to_vec()),
+        ("200 OK", IMAGE_HEADERS.into(), vec![0; 65537]),
+        ("206 Partial Content", IMAGE_HEADERS.into(), ICON.to_vec()),
+        ("404 Not Found", String::new(), Vec::new()),
+    ] {
+        let server = Fixture::new(move |socket, _, _| respond(socket, status, &headers, &bytes));
+        let temp = tempfile::tempdir().unwrap();
+        let session = fixture_session(None);
+        let url = server.url("icon.png");
+        thread::scope(|scope| {
+            for _ in 0..6 {
+                scope.spawn(|| assert!(get_icon(&session, url.clone(), temp.path()).is_err()));
+            }
+        });
+        assert_eq!(server.hits(), 1);
+        assert!(!cache::path(&temp.path().join("registry-icons"), &url).exists());
+        lock(&session.icon_failures).insert(url.clone(), Instant::now() - Duration::from_secs(1));
+        assert!(get_icon(&session, url, temp.path()).is_err());
+        assert_eq!(server.hits(), 2);
+    }
+    assert_eq!(redirect_target.hits(), 0);
 }

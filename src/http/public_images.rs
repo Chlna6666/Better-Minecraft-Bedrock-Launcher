@@ -2,6 +2,9 @@
 //! separate request budget, connection pools, and HTTP cache. No global proxy
 //! settings are changed, and no arbitrary URLs or credentials are routed here.
 mod cache;
+mod registry_icon;
+
+pub(super) use registry_icon::uri as registry_icon_uri;
 
 use crate::config::settings::{self, ProxyConfig, ProxyType};
 use anyhow::{Context as _, Result};
@@ -30,13 +33,52 @@ pub(super) struct ImageResponse {
     pub bytes: Vec<u8>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Representation {
+    Raster,
+    RegistryIcon,
+}
+
+impl Representation {
+    fn max_bytes(self) -> u64 {
+        match self {
+            Self::Raster => MAX_BYTES,
+            Self::RegistryIcon => registry_icon::MAX_BYTES,
+        }
+    }
+}
+
+pub(super) fn registry_icon_request(
+    uri: &str,
+    method: &reqwest::Method,
+    headers: &header::HeaderMap,
+    empty_body: bool,
+) -> Option<Result<Url>> {
+    if !uri
+        .split_once(':')
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("bmcbl-registry-icon"))
+    {
+        return None;
+    }
+    // A malformed tagged source must never fall through to arbitrary HTTP.
+    Some(
+        (method == reqwest::Method::GET && empty_body && anonymous_headers(headers))
+            .then(|| registry_icon::remote_url(uri))
+            .flatten()
+            .context("invalid registry icon request"),
+    )
+}
+
+fn anonymous_headers(headers: &header::HeaderMap) -> bool {
+    headers
+        .iter()
+        .all(|(name, value)| *name == header::USER_AGENT && value.as_bytes() == b"BMCBL")
+}
+
 /// Only unsigned, explicitly public GitHub Raw raster paths are eligible.
 /// Query strings and private/unknown hosts remain on the configured client.
 pub(super) fn eligible_url(url: &str, headers: &header::HeaderMap) -> Option<Url> {
-    if headers
-        .iter()
-        .any(|(name, value)| *name != header::USER_AGENT || value.as_bytes() != b"BMCBL")
-    {
+    if !anonymous_headers(headers) {
         return None;
     }
     let url = Url::parse(url).ok()?;
@@ -250,6 +292,7 @@ struct Session {
     retry_after: Arc<RateLimit>,
     network: Gate,
     pending: Mutex<HashMap<String, Weak<Gate>>>,
+    icon_failures: Mutex<HashMap<Url, Instant>>,
 }
 static SESSION: Mutex<Option<Arc<Session>>> = Mutex::new(None);
 
@@ -318,6 +361,7 @@ impl Session {
             retry_after: Arc::new(RateLimit::default()),
             network: Gate::new(HOST_CONCURRENCY),
             pending: Mutex::new(HashMap::new()),
+            icon_failures: Mutex::default(),
         }
     }
 
@@ -343,14 +387,62 @@ impl Session {
     fn fetch(
         &self,
         url: Url,
+        representation: Representation,
         cache_directory: &Path,
         deadline: Instant,
         policy_current: impl Fn() -> bool,
     ) -> Result<ImageResponse> {
         let key_gate = self.coalesce(&url);
         let _key = key_gate.acquire(deadline)?;
-        let path = cache::path(cache_directory, &url);
-        let mut cached = cache::read(&path);
+        if representation == Representation::RegistryIcon {
+            anyhow::ensure!(
+                !lock(&self.icon_failures)
+                    .get(&url)
+                    .is_some_and(|until| Instant::now() < *until),
+                "registry icon is temporarily unavailable"
+            );
+        }
+        let result = self.fetch_admitted(
+            &url,
+            representation,
+            cache_directory,
+            deadline,
+            policy_current,
+        );
+        if representation == Representation::RegistryIcon && result.is_err() {
+            // Only in-memory, per-URL, bounded and short-lived. The gate above
+            // makes concurrent consumers see the first failure, not issue N GETs.
+            let now = Instant::now();
+            let mut failures = lock(&self.icon_failures);
+            failures.retain(|_, until| now < *until);
+            if failures.len() >= 256
+                && let Some(oldest) = failures
+                    .iter()
+                    .min_by_key(|(_, until)| **until)
+                    .map(|(key, _)| key.clone())
+            {
+                failures.remove(&oldest);
+            }
+            failures.insert(url, now + Duration::from_secs(30));
+        }
+        result
+    }
+
+    fn fetch_admitted(
+        &self,
+        url: &Url,
+        representation: Representation,
+        cache_directory: &Path,
+        deadline: Instant,
+        policy_current: impl Fn() -> bool,
+    ) -> Result<ImageResponse> {
+        let path = match representation {
+            Representation::Raster => cache::path(cache_directory, url),
+            Representation::RegistryIcon => {
+                cache::path(&cache_directory.join("registry-icons"), url)
+            }
+        };
+        let mut cached = cache::read(&path, representation);
         if cached.as_ref().is_some_and(cache::Entry::fresh) {
             return Ok(cached.take().expect("fresh entry").response());
         }
@@ -405,10 +497,16 @@ impl Session {
                         lock(&self.health).finish(route, Outcome::Reachable(true), Instant::now());
                         return Ok(entry.response());
                     }
+                    if representation == Representation::RegistryIcon {
+                        anyhow::ensure!(
+                            status == StatusCode::OK,
+                            "registry icon returned HTTP {status}"
+                        );
+                    }
                     // Error status is returned to the asset loader without
                     // route switching; bounded error bodies are sufficient.
                     let limit = if status == StatusCode::OK {
-                        MAX_BYTES
+                        representation.max_bytes()
                     } else {
                         4096
                     };
@@ -424,6 +522,12 @@ impl Session {
                         bytes.len() as u64 <= limit,
                         "public image response exceeds size limit"
                     );
+                    if representation == Representation::RegistryIcon {
+                        anyhow::ensure!(
+                            registry_icon::valid_response(&headers, &bytes),
+                            "invalid registry PNG"
+                        );
+                    }
                     let response = ImageResponse {
                         status,
                         headers,
@@ -554,7 +658,11 @@ fn transport_retry(error: &reqwest::Error) -> Retry {
     }
 }
 
-pub(super) fn fetch(url: Url, deadline: Instant) -> Result<ImageResponse> {
+pub(super) fn fetch(
+    url: Url,
+    representation: Representation,
+    deadline: Instant,
+) -> Result<ImageResponse> {
     remaining(deadline)?;
     let policy = Policy::read()?;
     let session = {
@@ -576,7 +684,7 @@ pub(super) fn fetch(url: Url, deadline: Instant) -> Result<ImageResponse> {
         }
     };
     let directory = crate::utils::file_ops::cache_subdir("catalog-images-v2");
-    session.fetch(url, &directory, deadline, || {
+    session.fetch(url, representation, &directory, deadline, || {
         Policy::read().is_ok_and(|current| current == policy)
     })
 }

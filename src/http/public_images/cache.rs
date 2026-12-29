@@ -1,6 +1,6 @@
 //! Disk cache for anonymous public image GETs. This format is independent of
 //! the previous URL-only cache, which did not preserve HTTP freshness rules.
-use super::{ImageResponse, MAX_BYTES};
+use super::{ImageResponse, MAX_BYTES, Representation, registry_icon};
 use reqwest::{StatusCode, Url, blocking::RequestBuilder, header};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -229,9 +229,10 @@ impl Entry {
     }
 }
 
-pub(super) fn read(path: &Path) -> Option<Entry> {
+pub(super) fn read(path: &Path, representation: Representation) -> Option<Entry> {
+    let limit = representation.max_bytes();
     let mut file = fs::File::open(path).ok()?;
-    if file.metadata().ok()?.len() > MAX_BYTES + MAX_METADATA_BYTES as u64 + 4 {
+    if file.metadata().ok()?.len() > limit + MAX_METADATA_BYTES as u64 + 4 {
         return None;
     }
     let mut len = [0; 4];
@@ -252,8 +253,12 @@ pub(super) fn read(path: &Path) -> Option<Entry> {
         return None;
     }
     let mut bytes = Vec::new();
-    file.take(MAX_BYTES + 1).read_to_end(&mut bytes).ok()?;
-    if !valid_image(&metadata.content_type, &bytes) {
+    file.take(limit + 1).read_to_end(&mut bytes).ok()?;
+    let valid = match representation {
+        Representation::Raster => valid_image(&metadata.content_type, &bytes),
+        Representation::RegistryIcon => registry_icon::valid(&metadata.content_type, &bytes),
+    };
+    if !valid {
         return None;
     }
     Some(Entry { metadata, bytes })

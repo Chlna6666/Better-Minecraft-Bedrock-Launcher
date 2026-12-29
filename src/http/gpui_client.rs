@@ -6,6 +6,11 @@ use gpui::http_client;
 use gpui::http_client::HttpClient;
 use std::sync::Arc;
 
+/// Translate a validated registry URL into a stable, policy-scoped GPUI cache key.
+pub(crate) fn registry_icon_uri(url: &str) -> Option<String> {
+    public_images::registry_icon_uri(url)
+}
+
 pub fn create() -> Arc<dyn HttpClient> {
     Arc::new(ReqwestClient::new())
 }
@@ -74,11 +79,19 @@ fn build_blocking_response(
     body_bytes: Vec<u8>,
     deadline: std::time::Instant,
 ) -> anyhow::Result<http_client::Response<http_client::AsyncBody>> {
+    if let Some(icon) =
+        public_images::registry_icon_request(&url, &method, &headers, body_bytes.is_empty())
+    {
+        let response =
+            public_images::fetch(icon?, public_images::Representation::RegistryIcon, deadline)?;
+        return build_response(response.status, &response.headers, response.bytes.into());
+    }
     if method == reqwest::Method::GET
         && body_bytes.is_empty()
         && let Some(public_url) = public_images::eligible_url(&url, &headers)
     {
-        let response = public_images::fetch(public_url, deadline)?;
+        let response =
+            public_images::fetch(public_url, public_images::Representation::Raster, deadline)?;
         return build_response(response.status, &response.headers, response.bytes.into());
     }
 
