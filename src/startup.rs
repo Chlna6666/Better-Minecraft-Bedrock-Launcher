@@ -699,6 +699,8 @@ fn spawn_noncritical_startup_work() {
             crate::utils::updater_child::clean_old_versions();
             #[cfg(target_os = "windows")]
             crate::utils::registry::register_file_associations();
+            #[cfg(target_os = "windows")]
+            crate::utils::registry::register_launcher_location();
             log_system_info();
         })
         .await

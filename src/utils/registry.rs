@@ -25,6 +25,42 @@ const EXTENSIONS: &[&str] = &[
 const REG_APP_PATH_KEY: &str = "AppPath";
 const REG_VERSION_KEY: &str = "AssocVersion";
 const ASSOC_VERSION: u32 = 3; // 关联版本号，格式变更时可递增强制刷新
+const LAUNCHER_REG_KEY: &str = "Software\\BMCBL";
+const LAUNCHER_REG_PATH_VALUE: &str = "LauncherPath";
+
+/// Expose the current launcher executable location so the external crash
+/// logger can bring the BMCBL game crash window back up after a game crash.
+pub fn register_launcher_location() {
+    #[cfg(target_os = "windows")]
+    if let Err(e) = register_launcher_location_safe() {
+        error!("Failed to register launcher location: {:?}", e);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn register_launcher_location_safe() -> std::io::Result<()> {
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let exe_path = env::current_exe()?;
+    let exe_path_str = exe_path.to_str().unwrap_or("");
+    if exe_path_str.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Invalid EXE path",
+        ));
+    }
+    let existing: std::io::Result<String> = hkcu
+        .open_subkey(LAUNCHER_REG_KEY)
+        .and_then(|key| key.get_value(LAUNCHER_REG_PATH_VALUE));
+    if let Ok(saved) = existing
+        && normalize_path_for_compare(&saved) == normalize_path_for_compare(exe_path_str)
+    {
+        return Ok(());
+    }
+    let (app_key, _) = hkcu.create_subkey(LAUNCHER_REG_KEY)?;
+    app_key.set_value(LAUNCHER_REG_PATH_VALUE, &exe_path_str)?;
+    info!("Registered launcher location: {}", exe_path_str);
+    Ok(())
+}
 
 /// 注册文件关联 (仅在 Windows 下有效)
 /// 包含检查机制，仅在路径变更、版本变更或未注册时执行写入
