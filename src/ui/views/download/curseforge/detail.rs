@@ -339,7 +339,7 @@ impl DetailNavigation {
             .child(actions);
 
         let body = match self.active {
-            DetailTab::Overview => overview(colors, i18n, state, project, compact, behavior),
+            DetailTab::Overview => overview(colors, i18n, state, project, compact, behavior, image_cache),
             DetailTab::Files => files(colors, state, project, compact, behavior),
         };
         let scroll = match self.active {
@@ -430,50 +430,40 @@ fn overview(
     project: &CurseForgeModEntry,
     compact: bool,
     behavior: DetailBehavior,
+    image_cache:Option<&Entity<BoundedImageCache>>,
 ) -> Div {
     let document = &state.curseforge_mod_page_document;
     let summary = project.summary.as_ref().filter(|text| !text.trim().is_empty());
     let categories = category_labels(state, i18n, project);
-    let about = v_stack()
-        .w_full()
-        .min_w(px(0.))
-        .gap(px(14.))
+    // Known metadata belongs above the document in every phase; neither the
+    // category labels nor summary move when the description becomes available.
+    let metadata = v_stack().gap(px(7.)).w_full().min_w(px(0.)).debug_selector(||"cf-overview-metadata".to_string())
         .when_some(summary, |area, text| {
             area.child(div().text_size(px(14.)).line_height(relative(1.5)).child(text.clone()))
         })
-        .when(state.curseforge_mod_page_loading, |area| {
-            area.child(crate::ui::views::download::common::document_skeleton(
-                colors,
-                t!("CurseForgeMod.loading"),
-            ))
-        })
-        .when_some(state.curseforge_mod_page_error.as_ref(), |area, error| {
-            area.child(status_card(
-                colors,
-                &t!("CurseForgeMod.load_failed", message = error),
-                Some(colors.danger),
-            ))
-        })
-        .when(
-            !state.curseforge_mod_page_loading && state.curseforge_mod_page_error.is_none(),
-            |area| {
-                if !document.blocks.is_empty() {
-                    area.child(render_document(document, colors, i18n, None))
-                } else if summary.is_none() {
-                    area.child(
-                        div()
-                            .text_size(px(14.))
-                            .text_color(colors.text_secondary)
-                            .child(t!("CurseForgeMod.no_detailed_description")),
-                    )
-                } else {
-                    area
-                }
-            },
-        )
         .when(!categories.is_empty(), |area| {
             let tags = categories.iter().map(AsRef::as_ref).collect::<Vec<&str>>().join(" · ");
             area.child(div().text_size(px(12.)).text_color(colors.text_secondary).child(tags))
+        });
+    let about = v_stack().w_full().min_w(px(0.)).gap(px(18.))
+        .child(metadata)
+        .when(state.curseforge_mod_page_loading && document.blocks.is_empty(), |area| {
+            area.child(description_skeleton(colors))
+        })
+        .when_some(state.curseforge_mod_page_error.as_ref(), |area, error| {
+            area.child(v_stack().items_start().gap(px(6.))
+                .child(div().text_size(px(13.)).text_color(colors.text_secondary)
+                    .child(t!("CurseForgeMod.load_failed", message = error)))
+                .child(inline_action(colors, "cf-description-retry", t!("common.retry"),
+                    lucide_gpui::icon!(rotate_ccw)).on_click(|_,_,cx|modals::retry_description(cx))))
+        })
+        .when(!document.blocks.is_empty(), |area| {
+            area.child(render_document(document, colors, i18n, None, image_cache).debug_selector(||"cf-description-content".to_string()))
+        })
+        .when(!state.curseforge_mod_page_loading && state.curseforge_mod_page_error.is_none()
+            && document.blocks.is_empty(), |area| {
+            area.child(div().text_size(px(13.)).text_color(colors.text_secondary)
+                .child(t!("CurseForgeMod.no_detailed_description")))
         });
     let latest = state.curseforge_install_files.first();
     let id = project.id;
@@ -499,6 +489,8 @@ fn overview(
         .w_full()
         .min_w(px(0.))
         .gap(px(6.))
+        .when(latest.is_none() && state.curseforge_install_stage == CurseForgeInstallStage::LoadingFiles,
+            |area| area.child(release_skeleton(colors)))
         .when_some(latest, |area, file| {
             let latest = t!("CurseForge.detail_latest");
             let title = match file_release_hint(file) {
@@ -552,6 +544,20 @@ fn overview(
         .child(div().w(relative(0.34)).min_w(px(0.)).child(release))
 }
 
+fn description_skeleton(colors:&ThemeColors)->Div {
+    use crate::ui::components::skeleton::{skeleton_text,text_lines};
+    v_stack().w_full().min_w(px(0.)).gap(px(16.)).debug_selector(||"cf-description-skeleton".to_string())
+        .child(skeleton_text("cf-description-title".into(),text_lines(colors,&[(158.,18.)],px(9.))))
+        .child(skeleton_text("cf-description-copy".into(),text_lines(colors,&[(560.,12.),(490.,12.),(340.,12.)],px(9.))))
+}
+fn release_skeleton(colors:&ThemeColors)->Div {
+    use crate::ui::components::skeleton::{skeleton_text,text_lines};
+    v_stack().gap(px(12.)).w_full()
+        .child(skeleton_text("cf-release-title".into(),text_lines(colors,&[(124.,16.)],px(9.))))
+        .child(skeleton_text("cf-release-version".into(),text_lines(colors,&[(76.,12.),(148.,20.)],px(7.))))
+        .child(skeleton_text("cf-release-meta".into(),text_lines(colors,&[(160.,12.),(138.,12.)],px(14.))))
+}
+
 fn key_value(colors: &ThemeColors, key: SharedString, value: SharedString) -> Div {
     h_stack()
         .w_full()
@@ -587,18 +593,14 @@ fn files(
     if state.curseforge_install_files.is_empty() {
         return body.child(
             if state.curseforge_install_stage == CurseForgeInstallStage::LoadingFiles {
-                crate::ui::views::download::common::document_skeleton(
-                    colors,
-                    t!("CurseForgeInstall.loading_files"),
-                )
-                .into_any_element()
+                file_list_skeleton(colors,compact).into_any_element()
             } else if let Some(error) = state.curseforge_install_error.as_ref() {
-                status_card(
-                    colors,
-                    &t!("CurseForgeInstall.file_list_failed", error = error),
-                    Some(colors.danger),
-                )
-                .into_any_element()
+                v_stack().items_start().gap(px(8.)).pt(px(12.))
+                    .child(div().text_size(px(13.)).text_color(colors.text_secondary)
+                        .child(t!("CurseForgeInstall.file_list_failed", error = error)))
+                    .child(inline_action(colors,"cf-files-retry",t!("common.retry"),
+                        lucide_gpui::icon!(rotate_ccw)).on_click(|_,_,cx|modals::retry_files(cx)))
+                    .into_any_element()
             } else {
                 status_card(colors, &t!("CurseForge.no_files"), None).into_any_element()
             },
@@ -613,6 +615,32 @@ fn files(
         );
     }
     body
+}
+
+const FILE_ROW_HEIGHT:f32=76.;
+const FILE_ROW_CONTENT_HEIGHT:f32=46.;
+fn file_list_skeleton(colors:&ThemeColors,compact:bool)->Div {
+    use crate::ui::components::skeleton::{static_block,skeleton_text,text_lines};
+    let c=*colors;
+    v_stack().w_full().min_w(px(0.)).children((0..5).map(move|index|{
+        let block=|w,h,r|static_block(px(w),px(h),px(r),c.text_secondary,0.10);
+        let pills=h_stack().gap(px(5.)).children((0..if compact{2}else{3}).map(|_|block(44.,20.,5.)));
+        h_stack().w_full().min_w(px(0.)).items_center()
+            .debug_selector(||format!("cf-file-skeleton-{index}"))
+            .gap(px(if compact{8.}else{16.})).px(px(4.)).py(px(15.))
+            .min_h(px(FILE_ROW_HEIGHT))
+            .when(index>0,|r|r.border_t_1().border_color(c.border))
+            .child(block(21.,25.,5.).flex_none())
+            .child(v_stack().flex_1().min_w(px(0.)).gap(px(5.))
+                .child(skeleton_text(format!("cf-file-skeleton-title-{index}").into(),
+                    text_lines(&c,&[(if index%2==0{228.}else{172.},14.)],px(4.))))
+                .when(compact,|v|v.child(block(94.,11.,4.)))
+                .child(pills))
+            .when(!compact,|r|r.child(v_stack().w(px(100.)).flex_none().items_start().gap(px(6.))
+                .child(block(72.,12.,4.)).child(block(66.,11.,4.))))
+            .child(center().size(px(36.)).flex_none().child(block(16.,16.,4.)))
+            .child(block(64.,32.,16.).flex_none())
+    }))
 }
 
 fn file_row(
@@ -637,14 +665,16 @@ fn file_row(
     let install_behavior = behavior.clone();
     let project = project.clone();
     h_stack()
+        .debug_selector(||format!("cf-file-row-{id}"))
         .w_full()
         .min_w(px(0.))
-        .items_center()
+        .items_start()
         .gap(px(if compact { 8. } else { 16. }))
         .px(px(4.))
-        .min_h(px(76.))
+        .min_h(px(FILE_ROW_HEIGHT))
         .py(px(15.))
-        .child(themed_icon(lucide_gpui::icon!(file_archive), 21., colors.text_primary).flex_none())
+        .child(center().h(px(FILE_ROW_CONTENT_HEIGHT)).w(px(21.)).flex_none()
+            .child(themed_icon(lucide_gpui::icon!(file_archive), 21., colors.text_primary)))
         .child(
             v_stack()
                 .flex_1()
@@ -668,6 +698,8 @@ fn file_row(
             row.child(
                 v_stack()
                     .w(px(100.))
+                    .h(px(FILE_ROW_CONTENT_HEIGHT))
+                    .justify_center()
                     .flex_none()
                     .items_start()
                     .gap(px(4.))
@@ -681,7 +713,7 @@ fn file_row(
                     ),
             )
         })
-        .child(
+        .child(center().h(px(FILE_ROW_CONTENT_HEIGHT)).flex_none().child(
             Tooltip::new(if downloadable {
                 t!("TopNav.download_only")
             } else {
@@ -705,9 +737,10 @@ fn file_row(
                         }
                     }),
             ),
-        )
-        .child(
+        ))
+        .child(center().h(px(FILE_ROW_CONTENT_HEIGHT)).flex_none().child(
             command(colors, ("cf-project-file", id), false)
+                .debug_selector(||format!("cf-file-install-{id}"))
                 .rounded_full()
                 .w(px(64.))
                 .h(px(32.))
@@ -722,7 +755,7 @@ fn file_row(
                         install_behavior.install(&project, Some(&install_file), cx);
                     }
                 }),
-        )
+        ))
 }
 
 fn detail_date(raw: &str) -> SharedString {
@@ -795,4 +828,86 @@ pub(super) fn file_release_hint(file: &CurseForgeFileEntry) -> Option<String> {
     }
     let suffix = name.rsplit(['-', '_']).next()?;
     (suffix.contains('.') && numeric(suffix)).then(|| format!("v{suffix}"))
+}
+
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    struct Probe {
+        state:DownloadPageState,
+        detail:DetailNavigation,
+    }
+    impl Render for Probe {
+        fn render(&mut self,window:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
+            self.detail.render_shared(&ThemeColors::new(0.,None),cx.global::<I18n>(),
+                &self.state,None,window,DetailBehavior::Preview {back:Rc::new(|_|{}),select:Rc::new(|_,_|{})})
+        }
+    }
+    fn probe()->Probe{
+        let mut state=DownloadPageState::default();
+        state.curseforge_mod_page_open=true;
+        state.curseforge_mod_page_mod=Some(CurseForgeModEntry {
+            id:1, name:"Fixture".into(), summary:Some("Known project summary".into()),
+            author_names:vec!["Fixture".into()], logo_url:None, download_count:1.,
+            date_modified:"2026-12-01".into(), class_id:None, category_ids:vec![],
+        });
+        state.curseforge_mod_page_loading=true;
+        state.curseforge_install_stage=CurseForgeInstallStage::LoadingFiles;
+        Probe {state,detail:DetailNavigation::default()}
+    }
+    fn file()->CurseForgeFileEntry{
+        CurseForgeFileEntry{id:7,display_name:"Sample file".into(),
+            file_name:"sample.mcpack".into(),file_length:4096,download_url:None,
+            game_versions:(20..40).map(|n|SharedString::from(format!("1.21.{n}"))).collect(),
+            file_date:"2026-12-01".into()}
+    }
+
+    #[gpui::test]
+    fn cold_document_metadata_and_warm_files_have_correct_layout_order(cx:&mut TestAppContext){
+        cx.update(|cx|cx.set_global(I18n::new()));
+        let (window,visual)=cx.add_window_view(|_,_|probe());
+        visual.simulate_resize(size(px(1069.),px(660.)));
+        let metadata=visual.debug_bounds("cf-overview-metadata").unwrap();
+        let skeleton=visual.debug_bounds("cf-description-skeleton").unwrap();
+        assert!(metadata.bottom()<=skeleton.top());
+        visual.update(|_,cx| window.update(cx,|view,cx|{
+            view.state.curseforge_mod_page_loading=false;
+            view.state.set_mod_page_description("<p>Loaded description</p>".into());
+            cx.notify();
+        }));
+        let loaded=visual.debug_bounds("cf-description-content").unwrap();
+        assert!(metadata.bottom()<=loaded.top());
+        assert_eq!(visual.debug_bounds("cf-overview-metadata").unwrap().top(),metadata.top());
+        visual.update(|_,cx|window.update(cx,|view,cx|{view.detail.set_tab(DetailTab::Files);cx.notify();}));
+        assert!(visual.debug_bounds("cf-file-skeleton-0").is_some());
+        visual.update(|_,cx|window.update(cx,|view,cx|{view.state.curseforge_install_files=vec![file()];cx.notify();}));
+        // A populated list must remain visible even during a revalidation.
+        assert!(visual.debug_bounds("cf-file-skeleton-0").is_none());
+        assert!(visual.debug_bounds("cf-file-row-7").is_some());
+    }
+
+    #[gpui::test]
+    fn expanding_versions_keeps_primary_file_action_anchored(cx:&mut TestAppContext){
+        cx.update(|cx|cx.set_global(I18n::new()));
+        let (_window,visual)=cx.add_window_view(|_,_|{
+            let mut v=probe();v.detail.set_tab(DetailTab::Files);
+            v.state.curseforge_install_files=vec![file()];v.state.curseforge_install_stage=CurseForgeInstallStage::Idle;v
+        });
+        for width in [1069.,760.,420.] {
+            visual.simulate_resize(size(px(width),px(660.)));
+            let trigger=visual.debug_bounds("cf-compatibility-toggle").unwrap();
+            let before=visual.debug_bounds("cf-file-install-7").unwrap();
+            let row=visual.debug_bounds("cf-file-row-7").unwrap();
+            visual.simulate_click(trigger.center(),Modifiers::default());
+            let after=visual.debug_bounds("cf-file-install-7").unwrap();
+            let expanded=visual.debug_bounds("cf-file-row-7").unwrap();
+            assert_eq!(before.top(),after.top());
+            assert_eq!(before.left(),after.left());
+            assert!(expanded.size.height>row.size.height);
+            visual.simulate_click(trigger.center(),Modifiers::default());
+            assert_eq!(visual.debug_bounds("cf-file-row-7").unwrap().size.height,row.size.height);
+        }
+    }
 }

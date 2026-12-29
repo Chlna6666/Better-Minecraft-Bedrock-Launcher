@@ -98,6 +98,12 @@ pub(super) async fn request_guard(key: &str) -> OwnedMutexGuard<()> {
     request_lock.lock_owned().await
 }
 
+/// Synchronous, memory-only lookup for UI cache publication. Never opens files.
+pub(super) fn load_memory(key: &str, max_age: Duration) -> Option<Arc<[u8]>> {
+    let record=memory_cache().get(key)?;
+    (record_age(record.fetched_at) <= max_age).then_some(record.body)
+}
+
 pub(super) async fn load(key: &str, max_age: Duration) -> Option<Arc<[u8]>> {
     if let Some(record) = memory_cache().get(key) {
         return (record_age(record.fetched_at) <= max_age).then_some(record.body);
@@ -109,6 +115,11 @@ pub(super) async fn load(key: &str, max_age: Duration) -> Option<Arc<[u8]>> {
     }
     memory_cache().insert(key.to_string(), record.body.clone(), record.fetched_at);
     Some(record.body)
+}
+
+#[cfg(test)]
+pub(super) fn seed_memory(key:String,body:Arc<[u8]>,age:Duration){
+    memory_cache().insert(key,body,unix_timestamp().saturating_sub(age.as_secs()));
 }
 
 pub(super) async fn store(key: &str, body: Arc<[u8]>) -> Result<(), String> {

@@ -106,6 +106,13 @@ fn mod_entry_by_id(
     })
 }
 
+fn file_project_matches(state: &DownloadPageState, mod_id: i32) -> bool {
+    state.curseforge_install_mod.as_ref().map_or_else(
+        || state.curseforge_mod_page_open && state.curseforge_mod_page_mod_id == Some(mod_id),
+        |project| project.id == mod_id,
+    )
+}
+
 pub(super) fn close_install_modal(cx: &mut App) {
     cx.update_global(|state: &mut DownloadPageState, _cx| {
         state.curseforge_install_open = false;
@@ -248,6 +255,11 @@ fn numeric_version_parts(text: &str) -> Vec<u64> {
 pub(super) fn open_mod_page(mod_id: i32, cx: &mut App) {
     let found = mod_entry_by_id(mod_id, cx);
 
+    let selected_version=Some(cx.global::<DownloadPageState>().curseforge_selected_game_version.to_string());
+    let cached=crate::core::curseforge::queries::cached_mod_files(mod_id,selected_version)
+        .map(file_entries_from_query);
+    let needs_files=cached.is_none();
+
     let request_id = cx.update_global(|state: &mut DownloadPageState, _cx| {
         state.curseforge_mod_page_open = true;
         state.curseforge_mod_page_error = None;
@@ -260,15 +272,22 @@ pub(super) fn open_mod_page(mod_id: i32, cx: &mut App) {
             .curseforge_mod_page_scroll
             .set_offset(point(px(0.), px(0.)));
         state.curseforge_install_open = false;
-        state.curseforge_install_stage =
-            crate::old_ui::views::download::state::CurseForgeInstallStage::LoadingFiles;
+        state.curseforge_install_stage = if needs_files {
+            crate::old_ui::views::download::state::CurseForgeInstallStage::LoadingFiles
+        } else {crate::old_ui::views::download::state::CurseForgeInstallStage::Idle};
+        state.curseforge_install_files_request_id=state.curseforge_install_files_request_id.wrapping_add(1);
         state.curseforge_install_error = None;
         state.curseforge_install_mod = found.clone();
-        state.curseforge_install_files.clear();
+        state.curseforge_install_files=cached.unwrap_or_default();
         state.curseforge_install_selected_file_id = None;
         state.curseforge_mod_page_request_id
     });
 
+    request_description(mod_id,request_id,found,cx);
+    if needs_files {load_install_files(mod_id,cx);}
+}
+
+fn request_description(mod_id:i32,request_id:u64,found:Option<crate::old_ui::views::download::state::CurseForgeModEntry>,cx:&mut App){
     let cached_mod_entry = found.map(mod_entry_to_query_data);
     let load_task = gpui_tokio::Tokio::spawn_result(cx, async move {
         crate::core::curseforge::queries::load_mod_page(mod_id, cached_mod_entry)
@@ -284,7 +303,10 @@ pub(super) fn open_mod_page(mod_id: i32, cx: &mut App) {
                     description_html,
                 } = page_data;
                 let mod_entry = mod_entry_from_query_data(mod_entry);
-                let description = SharedString::from(description_html);
+                let (description, description_error) = match description_html {
+                    Ok(text) => (SharedString::from(text), None),
+                    Err(error) => (SharedString::default(), Some(SharedString::from(error))),
+                };
                 let description_len = description.len();
                 let parse_task = cx.background_spawn({
                     let description = description.clone();
@@ -303,7 +325,7 @@ pub(super) fn open_mod_page(mod_id: i32, cx: &mut App) {
                         return;
                     }
                     state.curseforge_mod_page_loading = false;
-                    state.curseforge_mod_page_error = None;
+                    state.curseforge_mod_page_error = description_error;
                     state.curseforge_mod_page_mod = Some(mod_entry);
                     state.set_curseforge_mod_page_document(description_len, document);
                 }) {
@@ -328,8 +350,8 @@ pub(super) fn open_mod_page(mod_id: i32, cx: &mut App) {
     })
     .detach();
 
-    load_install_files(mod_id, cx);
 }
+
 
 pub(super) fn open_install_modal(mod_id: i32, default_target: Option<SharedString>, cx: &mut App) {
     let Some(mod_entry) = mod_entry_by_id(mod_id, cx) else {
@@ -390,6 +412,18 @@ fn load_install_files(mod_id: i32, cx: &mut App) {
         )
     });
 
+    if let Some(files)=crate::core::curseforge::queries::cached_mod_files(mod_id,game_version.clone()).map(file_entries_from_query) {
+        cx.update_global(|state:&mut DownloadPageState,_| {
+            if state.curseforge_install_files_request_id!=request_id || !file_project_matches(state,mod_id) {return}
+            let selected=state.curseforge_install_selected_file_id.filter(|id|files.iter().any(|file|file.id==*id));
+            state.curseforge_install_files=files;
+            state.curseforge_install_selected_file_id=selected;
+            state.curseforge_install_stage=crate::old_ui::views::download::state::CurseForgeInstallStage::Idle;
+            state.curseforge_install_error=None;
+        });
+        return;
+    }
+
     let load_task = gpui_tokio::Tokio::spawn_result(cx, async move {
         crate::core::curseforge::queries::load_mod_files(mod_id, game_version)
             .await
@@ -401,12 +435,8 @@ fn load_install_files(mod_id: i32, cx: &mut App) {
             Ok(files) => {
                 let files = file_entries_from_query(files);
                 if let Err(error) = cx.update_global(|state: &mut DownloadPageState, _cx| {
-                    let current_mod_id = state
-                        .curseforge_install_mod
-                        .as_ref()
-                        .map(|mod_entry| mod_entry.id);
                     if state.curseforge_install_files_request_id != request_id
-                        || current_mod_id != Some(mod_id)
+                        || !file_project_matches(state, mod_id)
                     {
                         return;
                     }
@@ -423,12 +453,8 @@ fn load_install_files(mod_id: i32, cx: &mut App) {
             }
             Err(error) => {
                 if let Err(update_error) = cx.update_global(|state: &mut DownloadPageState, _cx| {
-                    let current_mod_id = state
-                        .curseforge_install_mod
-                        .as_ref()
-                        .map(|mod_entry| mod_entry.id);
                     if state.curseforge_install_files_request_id != request_id
-                        || current_mod_id != Some(mod_id)
+                        || !file_project_matches(state, mod_id)
                     {
                         return;
                     }

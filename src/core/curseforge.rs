@@ -2,6 +2,7 @@ mod cache;
 pub(crate) mod export;
 pub mod install;
 pub mod queries;
+pub(crate) mod thumbnails;
 
 use crate::config::settings::{CurseForgeSource, read};
 use reqwest::Client;
@@ -455,25 +456,35 @@ impl CurseForgeClient {
         if md5.as_ref().is_some_and(|s|s.len()!=32||!s.bytes().all(|c|c.is_ascii_hexdigit())){return Err("来源给出的文件校验值无效".into())}
         Ok((r.file,md5))
     }
-    pub async fn fetch_mod_files(
-        &self,
-        mod_id: i32,
-        game_version: Option<String>,
-    ) -> Result<GetModFilesResponse, String> {
+    fn mod_files_url(&self, mod_id: i32, game_version: Option<String>) -> Result<Url,String> {
         let mut params: Vec<(String, String)> = Vec::new();
-        if let Some(ver) = game_version {
-            if !ver.is_empty() && ver != "all" {
-                params.push(("gameVersion".to_string(), ver));
-            }
+        if let Some(ver) = game_version && !ver.is_empty() && ver != "all" {
+            params.push(("gameVersion".to_string(), ver));
         }
         params.push(("pageSize".to_string(), "50".to_string()));
-
-        let url = Url::parse_with_params(
+        Url::parse_with_params(
             &format!("{}/mods/{}/files", self.base_v1, mod_id),
             params.iter().map(|(k, v)| (k.as_str(), v.as_str())),
-        )
-        .map_err(|e| e.to_string())?;
-        self.get::<GetModFilesResponse>(url).await
+        ).map_err(|e| e.to_string())
+    }
+
+    pub async fn fetch_mod_files(&self, mod_id: i32, game_version: Option<String>) -> Result<GetModFilesResponse,String> {
+        self.get(self.mod_files_url(mod_id,game_version)?).await
+    }
+
+    /// Publish an already fetched complete file page without a loading frame.
+    /// Source, query, credential scope and freshness are identical to request_one.
+    pub(crate) fn cached_mod_files(&self,mod_id:i32,game_version:Option<String>)->Option<GetModFilesResponse>{
+        let url=self.mod_files_url(mod_id,game_version).ok()?;
+        let alternative=self.official_fallback_url(&url);
+        let lookup=|url:&Url| {
+            let key=format!("{}#auth={:016x}",url, auth_cache_tag(self.credential_for(url)));
+            serde_json::from_slice(&cache::load_memory(&key,cache::policy_for(url).fresh_for)?).ok()
+        };
+        if mirror_in_cooldown() && let Some(official)=&alternative {
+            return lookup(official);
+        }
+        lookup(&url).or_else(||alternative.as_ref().and_then(lookup))
     }
 
     pub async fn fetch_mod(&self, mod_id: i32) -> Result<CurseForgeMod, String> {
@@ -897,6 +908,26 @@ struct ProjectVersionFile {
 }
 
 #[cfg(test)]
+mod file_cache_tests {
+    use super::*;
+    #[test]
+    fn file_prefetch_distinguishes_warm_empty_scope_version_and_expiry() {
+        let client=CurseForgeClient::from_source(CurseForgeSource::Custom,"https://fixture-files.invalid","fixture-key".into()).unwrap();
+        let url=client.mod_files_url(42,Some("26.70".into())).unwrap();
+        let key=format!("{}#auth={:016x}",url,auth_cache_tag(client.credential_for(&url)));
+        assert!(client.cached_mod_files(42,Some("26.70".into())).is_none());
+        cache::seed_memory(key.clone(),Arc::from(&b"{\"data\":[],\"pagination\":null}"[..]),Duration::ZERO);
+        assert_eq!(client.cached_mod_files(42,Some("26.70".into())).unwrap().data.len(),0);
+        assert!(client.cached_mod_files(42,Some("26.60".into())).is_none());
+        assert!(client.cached_mod_files(43,Some("26.70".into())).is_none());
+        let other=CurseForgeClient::from_source(CurseForgeSource::Custom,"https://fixture-files.invalid","other-key".into()).unwrap();
+        assert!(other.cached_mod_files(42,Some("26.70".into())).is_none());
+        cache::seed_memory(key,Arc::from(&b"{\"data\":[],\"pagination\":null}"[..]),Duration::from_secs(31*60));
+        assert!(client.cached_mod_files(42,Some("26.70".into())).is_none());
+    }
+}
+
+#[cfg(test)]
 mod project_lookup_tests {
     use super::CurseForgeMod;
     use serde_json::json;
@@ -944,6 +975,14 @@ pub struct CurseForgeFile {
 pub struct Logo {
     pub url: String,
     pub thumbnail_url: Option<String>,
+}
+
+impl Logo {
+    pub(crate) fn display_url(self) -> Option<String> {
+        self.thumbnail_url
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| (!self.url.trim().is_empty()).then_some(self.url))
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]

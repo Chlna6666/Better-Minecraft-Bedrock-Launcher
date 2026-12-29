@@ -16,7 +16,7 @@ pub struct CurseForgeModSummaryData {
 #[derive(Clone, Debug)]
 pub struct CurseForgeModPageData {
     pub mod_entry: CurseForgeModSummaryData,
-    pub description_html: String,
+    pub description_html: Result<String,String>,
 }
 
 #[derive(Clone, Debug)]
@@ -43,7 +43,7 @@ impl From<CurseForgeMod> for CurseForgeModSummaryData {
                 .collect(),
             logo_url: value
                 .logo
-                .map(|logo| logo.thumbnail_url.unwrap_or(logo.url)),
+                .and_then(|logo| logo.display_url()),
             download_count: value.download_count,
             date_modified: value.date_modified,
             class_id: value.class_id,
@@ -79,15 +79,18 @@ pub async fn load_mod_page(
         Some(entry) => entry,
         None => client.fetch_mod(mod_id).await?.into(),
     };
-    let description_html = client
-        .fetch_mod_description(mod_id)
-        .await
-        .unwrap_or_default();
+    let description_html = client.fetch_mod_description(mod_id).await;
 
     Ok(CurseForgeModPageData {
         mod_entry,
         description_html,
     })
+}
+
+pub(crate) fn cached_mod_files(mod_id:i32,game_version:Option<String>)->Option<Vec<CurseForgeFileData>> {
+    let client=CurseForgeClient::new().ok()?;
+    let response=client.cached_mod_files(mod_id,normalize_game_version(game_version))?;
+    Some(response.data.into_iter().map(Into::into).collect())
 }
 
 pub async fn load_mod_files(

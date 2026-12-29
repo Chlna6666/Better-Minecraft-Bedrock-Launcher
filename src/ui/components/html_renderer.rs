@@ -40,6 +40,8 @@ pub struct HtmlRenderOptions {
     pub user_css: Vec<SharedString>,
     pub root_font_size: f32,
     pub max_css_rules: usize,
+    /// Restrict untrusted document images to a named HTTPS CDN.
+    pub(crate) trusted_image_host: Option<&'static str>,
 }
 
 impl Default for HtmlRenderOptions {
@@ -50,11 +52,30 @@ impl Default for HtmlRenderOptions {
             user_css: Vec::new(),
             root_font_size: DEFAULT_ROOT_FONT_SIZE,
             max_css_rules: DEFAULT_MAX_CSS_RULES,
+            trusted_image_host: None,
         }
     }
 }
 
 impl HtmlRenderOptions {
+    pub(crate) fn curseforge() -> Self {
+        Self { trusted_image_host:Some("media.forgecdn.net"), ..Self::default() }
+    }
+    fn image_url(&self, source:&str)->Option<String>{
+        let source=resolve_resource_url(self.base_url_str(),source);
+        if source.trim().is_empty(){return None}
+        if let Some(host)=self.trusted_image_host {
+            let url=url::Url::parse(&source).ok()?;
+            if url.scheme()!="https" || url.host_str()!=Some(host) || url.port().is_some()
+                || !url.username().is_empty() || url.password().is_some() || url.query().is_some()
+                || url.fragment().is_some()
+                || !(url.path().starts_with("/attachments/") || url.path().starts_with("/avatars/")) {
+                return None
+            }
+        }
+        Some(source)
+    }
+
     /// Returns the configured base URL as a plain string slice.
     #[inline]
     pub fn base_url_str(&self) -> Option<&str> {
@@ -746,13 +767,14 @@ pub fn render_document(
     colors: &ThemeColors,
     i18n: &I18n,
     image_cache: Option<&HashMap<SharedString, Arc<RenderImage>>>,
+    asset_cache: Option<&Entity<BoundedImageCache>>,
 ) -> Div {
     let mut column = div().w_full().flex().flex_col();
     let default_style = HtmlBlockStyle::default();
 
     for (index, block) in document.blocks.iter().enumerate() {
         let style = document.block_styles.get(index).unwrap_or(&default_style);
-        column = column.child(render_block(block, style, colors, i18n, image_cache));
+        column = column.child(render_block(block, style, colors, i18n, image_cache, asset_cache));
     }
 
     column
@@ -829,9 +851,7 @@ fn parse_element(
         }
         "img" => {
             flush_pending_paragraph(blocks, block_styles, pending_paragraph);
-            if let Some(src) = element_ref.value().attr("src") {
-                let src = resolve_resource_url(options.base_url_str(), src);
-                if !src.trim().is_empty() {
+            if let Some(src) = element_ref.value().attr("src").and_then(|src|options.image_url(src)) {
                     let src = SharedString::from(src);
                     image_urls.push(src.clone());
                     let alt = element_ref.value().attr("alt").unwrap_or_default().trim();
@@ -844,7 +864,9 @@ fn parse_element(
                         },
                         block_style,
                     );
-                }
+            } else if let Some(alt) = element_ref.value().attr("alt").filter(|value|!value.trim().is_empty()) {
+                push_inline_text(pending_paragraph,alt,inline_style);
+                flush_pending_paragraph(blocks,block_styles,pending_paragraph);
             }
         }
         "iframe" | "video" => {
@@ -906,6 +928,18 @@ fn parse_element(
         }
         "blockquote" => {
             flush_pending_paragraph(blocks, block_styles, pending_paragraph);
+            if options.trusted_image_host.is_some() && element_ref.descendants().filter_map(ElementRef::wrap)
+                .any(|child|matches!(child.value().name(),"ul"|"ol"|"img")) {
+                let mut child_blocks=Vec::new();
+                let mut child_styles=Vec::new();
+                let mut pending=Vec::new();
+                parse_nodes(*element_ref,&computed,css,options,&mut child_blocks,&mut child_styles,&mut pending,image_urls);
+                flush_pending_paragraph(&mut child_blocks,&mut child_styles,&mut pending);
+                if !child_blocks.is_empty() {
+                    push_block(blocks,block_styles,HtmlBlock::Group{blocks:child_blocks,styles:child_styles},block_style);
+                }
+                return;
+            }
             let mut spans = Vec::new();
             parse_inline_children(element_ref, &computed, css, options, &mut spans, image_urls);
             trim_trailing_breaks(&mut spans);
@@ -920,6 +954,12 @@ fn parse_element(
         }
         "p" | "address" | "figcaption" | "summary" | "dt" | "dd" => {
             flush_pending_paragraph(blocks, block_styles, pending_paragraph);
+            if options.trusted_image_host.is_some() && element_ref.descendants().filter_map(ElementRef::wrap)
+                .any(|child| child.value().name()=="img") {
+                parse_nodes(*element_ref,&computed,css,options,blocks,block_styles,pending_paragraph,image_urls);
+                flush_pending_paragraph(blocks,block_styles,pending_paragraph);
+                return;
+            }
             let mut spans = Vec::new();
             parse_inline_children(element_ref, &computed, css, options, &mut spans, image_urls);
             trim_trailing_breaks(&mut spans);
@@ -978,6 +1018,11 @@ fn parse_element(
         "thead" | "tbody" | "tfoot" | "tr" | "th" | "td" | "caption" | "colgroup" | "col"
         | "source" | "track" => {}
         _ => {
+            if options.trusted_image_host.is_some() && element_ref.descendants().filter_map(ElementRef::wrap)
+                .any(|child| child.value().name()=="img") {
+                parse_nodes(*element_ref,&computed,css,options,blocks,block_styles,pending_paragraph,image_urls);
+                return;
+            }
             parse_inline_children_into_pending(
                 element_ref,
                 &computed,
@@ -1214,11 +1259,8 @@ fn parse_inline_children(
                     continue;
                 }
                 if tag_name == "img" {
-                    if let Some(src) = child_ref.value().attr("src") {
-                        let src = resolve_resource_url(options.base_url_str(), src);
-                        if !src.is_empty() {
-                            image_urls.push(SharedString::from(src));
-                        }
+                    if let Some(src) = child_ref.value().attr("src").and_then(|src|options.image_url(src)) {
+                        image_urls.push(SharedString::from(src));
                     }
                     let alt = child_ref.value().attr("alt").unwrap_or_default();
                     if !alt.is_empty() {
@@ -2646,6 +2688,7 @@ fn render_block(
     colors: &ThemeColors,
     i18n: &I18n,
     image_cache: Option<&HashMap<SharedString, Arc<RenderImage>>>,
+    asset_cache: Option<&Entity<BoundedImageCache>>,
 ) -> AnyElement {
     let default_font_size = style.font_size.unwrap_or(14.0).max(1.0);
     let default_line_height = style
@@ -2759,18 +2802,19 @@ fn render_block(
                 HtmlObjectFit::Fill => ObjectFit::Fill,
                 HtmlObjectFit::Contain => ObjectFit::Contain,
             };
-            let block = div().w_full()
-                .child(
-                    img(image_source)
-                        .rounded(px(style.border_radius))
-                        .w_full()
-                        .max_w_full()
-                        .max_h(px(match style.max_height {
-                            HtmlCssLength::Px(value) => value,
-                            _ => 520.0,
-                        }))
-                        .object_fit(object_fit),
-                );
+            // Layout-owned document images must resolve natural dimensions.
+            // The visible-bounds image path cannot load an initially zero-height
+            // image. Reuse the caller's bounded decoded cache instead.
+            let mut image=img(image_source)
+                .rounded(px(style.border_radius))
+                .w_full().max_w_full()
+                .max_h(px(match style.max_height {HtmlCssLength::Px(value)=>value,_=>520.0}))
+                .object_fit(object_fit);
+            if let Some(cache)=asset_cache {
+                image=image.image_cache(cache);
+            }
+            let block=div().w_full().child(image);
+
 
             if alt.trim().is_empty() {
                 block.into_any_element()
@@ -2800,7 +2844,7 @@ fn render_block(
             let default_style = HtmlBlockStyle::default();
             for (index, child) in blocks.iter().enumerate() {
                 let child_style = styles.get(index).unwrap_or(&default_style);
-                column = column.child(render_block(child, child_style, colors, i18n, image_cache));
+                column = column.child(render_block(child, child_style, colors, i18n, image_cache, asset_cache));
             }
             column.into_any_element()
         }
@@ -3468,6 +3512,19 @@ fn render_inline_text(
 
 #[cfg(test)]
 mod tests {
+
+    #[::core::prelude::v1::test]
+    fn curseforge_nested_images_and_feature_lists_are_not_dropped() {
+        let document=parse_document(
+            r#"<blockquote><p>Overview of the example pack</p></blockquote><p><a href="https://example.org"><img src="https://media.forgecdn.net/attachments/description/42/demo.png" alt=""></a></p><blockquote><ul><li>First feature: example fog</li><li>Second feature: example rays</li></ul><p>Usage note: enable visual mode</p></blockquote><p><img src="http://127.0.0.1/private.png"></p>"#,
+            &HtmlRenderOptions::curseforge());
+        assert!(document.blocks.iter().any(|block|matches!(block,HtmlBlock::Image{..})));
+        assert!(document.blocks.iter().any(|block|matches!(block, HtmlBlock::Group{blocks,..} if blocks.iter().any(|child|matches!(child,HtmlBlock::List{items,..} if items.len()==2)))));
+        assert_eq!(document.image_urls.len(),1);
+        let text=document.plain_text_lines.iter().map(AsRef::<str>::as_ref).collect::<Vec<_>>().join(" ");
+        for phrase in ["Overview of the example pack","First feature: example fog","Second feature: example rays","Usage note: enable visual mode"]{assert!(text.contains(phrase),"{text}")}
+    }
+
     #[::core::prelude::v1::test]
     fn fragment_root_preserves_heading_and_paragraph_blocks() {
         let doc = parse_document("<h2>Fixture pack</h2><p>Local loopback.</p>", &HtmlRenderOptions::default());

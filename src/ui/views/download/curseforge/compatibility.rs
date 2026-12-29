@@ -87,73 +87,51 @@ impl RenderOnce for VersionDisclosure {
                 .into_any_element();
         }
         let mut labels = self.labels.into_iter();
-        let initial = tags(&c, labels.by_ref().take(limit));
-        if extra == 0 {
-            return initial.into_any_element();
-        }
+        let head=labels.by_ref().take(limit).collect::<Vec<_>>();
+        if extra == 0 {return tags(&c,head).into_any_element();}
         let expanded = window.use_keyed_state(self.id.clone(), cx, |_, _| None::<Instant>);
         let started = *expanded.read(cx);
-        let (title, glyph) = if started.is_some() {
+        let (label, glyph) = if started.is_some() {
             (t!("common.collapse"), lucide_gpui::icon!(chevron_up))
         } else {
-            (
-                t!(
-                    "CurseForge.show_more_compatibility",
-                    count = &extra.to_string()
-                ),
-                lucide_gpui::icon!(chevron_down),
-            )
+            (t!("CurseForge.show_more_compatibility", count = &extra.to_string()),
+                lucide_gpui::icon!(chevron_down))
         };
-        let trigger = inline_action(&c, "cf-compatibility-toggle", title, glyph)
-            .h(px(27.))
-            .text_size(px(12.))
-            .on_click(move |_, window, cx| {
-                expanded.update(cx, |phase, cx| {
-                    *phase = if phase.is_some() {
-                        None
-                    } else {
-                        Some(window.animation_time())
-                    };
-                    cx.notify();
-                });
-            });
-        v_stack()
-            .id(self.id)
-            .w_full()
-            .min_w(px(0.))
-            .items_start()
-            .gap(px(3.))
-            .child(initial)
-            .child(trigger)
-            .when_some(started, |body, start| {
-                body.child(fade_tab_content(
-                    tags(&c, labels),
-                    "cf-compatibility-expanded",
-                    Some(start),
-                    window.animation_time(),
-                ))
-            })
+        // The count and chevron always occupy the same slot in the first chip
+        // row. Opening a file does not relocate its size/date/install controls
+        // and the disclosure itself stays directly under the pointer.
+        let ink=c.accent_text;
+        let trigger=crate::ui::components::tooltip::Tooltip::new(label).attach(
+            h_stack().id("cf-compatibility-toggle").debug_selector(||"cf-compatibility-toggle".to_string()).h(px(24.)).flex_none()
+                .px(px(7.)).rounded(px(7.)).items_center().gap(px(3.))
+                .bg(c.surface).border_1().border_color(transparent_black()).text_color(ink).text_size(px(12.))
+                .tab_index(0).cursor_pointer()
+                .hover(move|style|style.text_color(ink).opacity(0.82))
+                .focus_visible(move|style|style.border_color(ink))
+                .child(format!("+{extra}"))
+                .child(themed_icon(glyph,12.,ink))
+                .on_click(move |_,window,cx|{
+                    expanded.update(cx,|phase,cx|{
+                        *phase=if phase.is_some(){None}else{Some(window.animation_time())};
+                        cx.notify();
+                    });
+                })
+        );
+        v_stack().id(self.id).w_full().min_w(px(0.)).items_start().gap(px(5.))
+            .child(tags(&c,head).items_center().child(trigger))
+            .when_some(started,|body,start|body.child(fade_tab_content(
+                tags(&c,labels),"cf-compatibility-expanded",Some(start),window.animation_time(),
+            )))
             .into_any_element()
     }
 }
 
 fn tags(c: &ThemeColors, labels: impl IntoIterator<Item = SharedString>) -> Div {
-    h_stack()
-        .w_full()
-        .min_w(px(0.))
-        .flex_wrap()
-        .gap(px(5.))
+    h_stack().w_full().min_w(px(0.)).flex_wrap().gap(px(5.))
         .children(labels.into_iter().map(|label| {
-            div()
-                .rounded(px(6.))
-                .bg(c.surface)
-                .px(px(7.))
-                .py(px(3.))
-                .text_size(px(12.))
-                .line_height(px(16.))
-                .text_color(c.text_secondary)
-                .whitespace_nowrap()
-                .child(label)
+            div().rounded(px(6.)).bg(c.surface).px(px(7.)).py(px(3.))
+                .text_size(px(12.)).line_height(px(16.)).text_color(c.text_secondary)
+                .whitespace_nowrap().child(label)
         }))
 }
 
