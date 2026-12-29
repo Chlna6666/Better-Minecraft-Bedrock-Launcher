@@ -16,6 +16,8 @@ pub struct LauncherState {
     pub kind: SharedString,
     pub package_path: SharedString,
     pub launch_args: SharedString,
+    // In-memory only: Retry must not turn a scoped map launch into a default-account launch.
+    pub(crate) world_account: Option<crate::core::bedrock_auth::world_launch::Account>,
     pub loader_version: SharedString,
     pub last_snapshot: Option<Arc<TaskSnapshot>>,
     pub task_logs: Arc<[Arc<str>]>,
@@ -39,6 +41,7 @@ impl Default for LauncherState {
             kind: SharedString::default(),
             package_path: SharedString::default(),
             launch_args: SharedString::default(),
+            world_account: None,
             loader_version: SharedString::default(),
             last_snapshot: None,
             task_logs: Arc::from([]),
@@ -72,6 +75,7 @@ impl LauncherState {
         self.kind = kind;
         self.package_path = package_path;
         self.launch_args = launch_args.unwrap_or_default();
+        self.world_account = None;
         self.loader_version = loader_version;
         self.last_snapshot = None;
         self.task_logs = Arc::from([]);
@@ -134,6 +138,7 @@ impl LauncherState {
         self.kind = SharedString::default();
         self.package_path = SharedString::default();
         self.launch_args = SharedString::default();
+        self.world_account = None;
         self.loader_version = SharedString::default();
         self.last_snapshot = None;
         self.task_logs = Arc::from([]);

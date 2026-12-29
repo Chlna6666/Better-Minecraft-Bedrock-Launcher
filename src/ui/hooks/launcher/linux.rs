@@ -88,6 +88,11 @@ where
 }
 
 pub fn start(version: LaunchVersionDescriptor, cx: &mut App) -> Option<Arc<str>> {
+    start_with_account(version, None, cx)
+}
+
+pub(crate) fn start_with_account(version: LaunchVersionDescriptor,
+    account: Option<crate::core::bedrock_auth::world_launch::Account>, cx: &mut App) -> Option<Arc<str>> {
     if version.path.is_empty() {
         warn!(version_name = %version.name, "Linux launch request has no package path");
         return None;
@@ -109,7 +114,7 @@ pub fn start(version: LaunchVersionDescriptor, cx: &mut App) -> Option<Arc<str>>
         return None;
     }
 
-    Some(begin_launch_task(version, cx))
+    Some(begin_launch_task(version, account, cx))
 }
 
 pub fn close(cx: &mut App) {
@@ -147,16 +152,16 @@ pub fn retry(cx: &mut App) -> Option<Arc<str>> {
         if !failed || state.package_path.is_empty() {
             return None;
         }
-        Some(LaunchVersionDescriptor {
+        Some((LaunchVersionDescriptor {
             folder: state.version_folder.clone(),
             name: state.version_name.clone(),
             version: state.version.clone(),
             kind: state.kind.clone(),
             path: state.package_path.clone(),
             launch_args: (!state.launch_args.is_empty()).then(|| state.launch_args.clone()),
-        })
+        }, state.world_account))
     });
-    descriptor.and_then(|version| start(version, cx))
+    descriptor.and_then(|(version, account)| start_with_account(version, account, cx))
 }
 
 pub fn copy_error(cx: &mut App) -> bool {
@@ -216,8 +221,9 @@ pub fn sync_state(now: std::time::Instant, cx: &mut App) {
     }
 }
 
-fn begin_launch_task(version: LaunchVersionDescriptor, cx: &mut App) -> Arc<str> {
+fn begin_launch_task(version: LaunchVersionDescriptor, account: Option<crate::core::bedrock_auth::world_launch::Account>, cx: &mut App) -> Arc<str> {
     let request = LaunchRequest {
+        world_account: account,
         launch_args: version
             .launch_args
             .as_ref()
@@ -244,6 +250,7 @@ fn begin_launch_task(version: LaunchVersionDescriptor, cx: &mut App) -> Arc<str>
             SharedString::from("Proton / Wine"),
             std::time::Instant::now(),
         );
+        state.world_account = account;
     });
     spawn_launcher_snapshot_pump(task_id.clone(), cx);
     task_id

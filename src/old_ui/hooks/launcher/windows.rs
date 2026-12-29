@@ -768,6 +768,7 @@ fn pending_launch_version(version: &LaunchVersionDescriptor) -> PendingLaunchVer
         kind: version.kind.clone(),
         path: version.path.clone(),
         launch_args: version.launch_args.clone(),
+        world_account: None,
     }
 }
 

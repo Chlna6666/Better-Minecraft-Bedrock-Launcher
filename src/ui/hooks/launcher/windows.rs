@@ -105,6 +105,14 @@ where
 }
 
 pub fn start(version: LaunchVersionDescriptor, cx: &mut App) -> Option<Arc<str>> {
+    start_with_account(version, None, cx)
+}
+
+pub(crate) fn start_with_account(
+    version: LaunchVersionDescriptor,
+    account: Option<crate::core::bedrock_auth::world_launch::Account>,
+    cx: &mut App,
+) -> Option<Arc<str>> {
     if version.path.is_empty() {
         warn!(
             version_name = %version.name,
@@ -126,7 +134,8 @@ pub fn start(version: LaunchVersionDescriptor, cx: &mut App) -> Option<Arc<str>>
         return None;
     }
 
-    let pending_version = pending_launch_version(&version);
+    let mut pending_version = pending_launch_version(&version);
+    pending_version.world_account = account;
     #[cfg(target_os = "windows")]
     if detect_platform(version.kind.as_ref()) == LaunchPlatform::Uwp {
         let request_id = crate::ui::onboarding::uwp_safety::request_launch(pending_version, cx);
@@ -167,12 +176,15 @@ fn begin_prerequisite_check(pending_version: PendingLaunchVersion, cx: &mut App)
         state.push_log_if_matches(id, checking);
         id
     });
-    cx.update_global(|state: &mut LauncherState, _| state.begin(
-        task_id.clone(), version.folder, version.name, version.version, version.kind,
-        version.path, version.launch_args,
-        embedded_dll_version_string().map(SharedString::from).unwrap_or_default(),
-        std::time::Instant::now(),
-    ));
+    cx.update_global(|state: &mut LauncherState, _| {
+        state.begin(
+            task_id.clone(), version.folder, version.name, version.version, version.kind,
+            version.path, version.launch_args,
+            embedded_dll_version_string().map(SharedString::from).unwrap_or_default(),
+            std::time::Instant::now(),
+        );
+        state.world_account = pending_version.world_account;
+    });
     spawn_launcher_snapshot_pump(task_id.clone(), cx);
     info!(
         request_id,
@@ -243,17 +255,17 @@ pub fn retry(cx: &mut App) -> Option<Arc<str>> {
             return None;
         }
 
-        Some(LaunchVersionDescriptor {
+        Some((LaunchVersionDescriptor {
             folder: state.version_folder.clone(),
             name: state.version_name.clone(),
             version: state.version.clone(),
             kind: state.kind.clone(),
             path: state.package_path.clone(),
             launch_args: (!state.launch_args.is_empty()).then(|| state.launch_args.clone()),
-        })
+        }, state.world_account))
     });
 
-    descriptor.and_then(|version| start(version, cx))
+    descriptor.and_then(|(version, account)| start_with_account(version, account, cx))
 }
 
 pub fn copy_error(cx: &mut App) -> bool {
@@ -768,6 +780,7 @@ fn pending_launch_version(version: &LaunchVersionDescriptor) -> PendingLaunchVer
         kind: version.kind.clone(),
         path: version.path.clone(),
         launch_args: version.launch_args.clone(),
+        world_account: None,
     }
 }
 
@@ -900,7 +913,8 @@ fn start_launch_after_prerequisites(
             state.take_ready_task(request_id, passed)
         });
         if let Some(id) = task_id {
-            let request = launch_request(&launch_version_from_pending(&version));
+            let mut request = launch_request(&launch_version_from_pending(&version));
+            request.world_account = version.world_account;
             run_reserved_launch(request, id.to_string());
         }
     })?;

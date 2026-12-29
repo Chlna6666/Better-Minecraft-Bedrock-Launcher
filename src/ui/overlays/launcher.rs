@@ -108,6 +108,7 @@ mod keyboard_tests {
         let version = PendingLaunchVersion {
             folder: "26.40".into(), name: "Fixture".into(), version: "1.26.40".into(),
             kind: "GDK".into(), path: "fixture".into(), launch_args: None,
+            world_account: None,
         };
         let generation = cx.update(|cx| {
             cx.set_global(I18n::new());

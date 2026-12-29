@@ -16,6 +16,7 @@ pub struct PendingLaunchVersion {
     pub kind: SharedString,
     pub path: SharedString,
     pub launch_args: Option<SharedString>,
+    pub(crate) world_account: Option<crate::core::bedrock_auth::world_launch::Account>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -450,6 +451,7 @@ mod tests {
             kind: SharedString::from("release"),
             path: SharedString::from("C:/Minecraft"),
             launch_args: None,
+            world_account: None,
         }
     }
 
