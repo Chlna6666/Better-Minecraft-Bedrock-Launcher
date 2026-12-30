@@ -379,7 +379,10 @@ pub fn ensure_loaded(refresh: VersionRefresh, cx: &mut App) {
                         }
                         state.pending_settings.clear();
                     }
-                    if state.versions != versions {
+                    // A forced refresh can observe changed file contents without any
+                    // metadata change (for example, replacing an instance icon in place).
+                    // Publish a new revision so views re-render and reload the resource.
+                    if state.versions != versions || force_refresh {
                         state.versions = versions;
                         state.snapshot_revision = state.snapshot_revision.wrapping_add(1);
                     }
@@ -606,6 +609,9 @@ fn publish_runtime_cache(
 }
 
 pub(crate) fn update_instance_settings(path: &str, settings: SavedInstanceSettings, cx: &mut App) {
+    if let Some(icon) = settings.icon.as_deref() {
+        ImageSource::from(Path::new(icon)).remove_asset(cx);
+    }
     let changed = cx.update_global(|state: &mut LocalVersionsState, _| {
         if state.loading {
             let pending = state
