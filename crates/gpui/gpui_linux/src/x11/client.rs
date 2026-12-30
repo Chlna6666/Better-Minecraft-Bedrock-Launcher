@@ -167,6 +167,12 @@ pub(crate) struct WindowRef {
 }
 
 impl WindowRef {
+    // The registry entry can live until the deferred close callback has finished. Native
+    // visibility notifications, render wakes and timer completions may arrive in that gap.
+    fn is_live(&self) -> bool {
+        !self.window.state.borrow().destroyed
+    }
+
     pub fn handle(&self) -> AnyWindowHandle {
         self.window.state.borrow().handle
     }
@@ -213,6 +219,12 @@ impl NativeMsc {
         // A timeout while the output was suspended is not a permanent lack
         // of protocol support. Retry once when the window becomes visible.
         self.enabled.set(true);
+    }
+
+    // Target zero is a bootstrap query, not a guarantee that the server will wait for
+    // a new display tick. Xwayland may immediately return the same MSC/UST again.
+    fn next_target(&self) -> u64 {
+        self.last_sample.get().map_or(0, |(_, msc, _)| msc.saturating_add(1))
     }
 
     fn tick(&self, ust: u64, msc: u64, now: Instant) -> (Instant, Option<Duration>) {
@@ -368,12 +380,16 @@ impl X11ClientStatePtr {
         self.0.upgrade().map(X11Client)
     }
 
-    pub fn drop_window(&self, x_window: u32) {
+    pub fn drop_window(&self, window: &X11WindowStatePtr) {
         let Some(client) = self.client() else {
             return;
         };
         let mut state = client.0.borrow_mut();
 
+        let x_window = window.x_window;
+        if !state.windows.get(&x_window).is_some_and(|entry| Rc::ptr_eq(&entry.window.state, &window.state)) {
+            return;
+        }
         // Outstanding one-shot callbacks validate the window and its generation.
         if let Some(window) = state.windows.remove(&x_window)
             && let Some(clock) = window.native_msc
@@ -463,6 +479,7 @@ impl X11Client {
                 let state = client.0.borrow();
                 if let Some(window) = state.windows.get(&id)
                     && Arc::ptr_eq(&window.native_frame_wake, &wake)
+                    && window.is_live()
                 {
                     window.request_frame(PlatformFrameRequest::presentation());
                 }
@@ -780,7 +797,7 @@ impl X11Client {
             for window in windows_to_refresh.into_iter() {
                 let window = {
                     let mut state = self.0.borrow_mut();
-                    state.windows.get_mut(&window).map(|window_ref| {
+                    state.windows.get_mut(&window).filter(|w| w.is_live()).map(|window_ref| {
                         window_ref.expose_event_received = true;
                         window_ref.window.clone()
                     })
@@ -905,7 +922,7 @@ impl X11Client {
         state
             .windows
             .get(&win)
-            .filter(|window_reference| !window_reference.window.state.borrow().destroyed)
+            .filter(|window| window.is_live())
             .map(|window_reference| window_reference.window.clone())
     }
 
@@ -1062,6 +1079,9 @@ impl X11Client {
                     self.0.borrow_mut().xdnd_state.retrieved = true;
                 }
             }
+            Event::ReparentNotify(event) => {
+                self.window(event.window)?.reparented(event.parent);
+            }
             Event::ConfigureNotify(event) => {
                 let bounds = Bounds {
                     origin: Point {
@@ -1075,17 +1095,17 @@ impl X11Client {
                 };
                 let window = self.window(event.window)?;
                 window
-                    .set_bounds(bounds)
+                    .set_bounds(bounds, event.response_type & 0x80 != 0)
                     .context("X11: Failed to set window bounds")
                     .log_err();
             }
             Event::XfixesSelectionNotify(_) => {
-                let windows = self.0.borrow().windows.values().map(|window| window.window.clone()).collect::<Vec<_>>();
+                let windows = self.0.borrow().windows.values().filter(|window| window.is_live()).map(|window| window.window.clone()).collect::<Vec<_>>();
                 for window in windows { window.refresh_background_effects(); }
             }
             Event::PropertyNotify(event) => {
                 if super::background::is_background_announcement(&self.0.borrow().xcb_connection, event.window, event.atom) {
-                    let windows = self.0.borrow().windows.values().map(|window| window.window.clone()).collect::<Vec<_>>();
+                    let windows = self.0.borrow().windows.values().filter(|window| window.is_live()).map(|window| window.window.clone()).collect::<Vec<_>>();
                     for window in windows { window.refresh_background_effects(); }
                     return Some(());
                 }
@@ -1886,7 +1906,7 @@ impl X11ClientState {
     }
 
     fn update_refresh_state(&mut self, x_window: xproto::Window) {
-        let Some(window_ref) = self.windows.get_mut(&x_window) else {
+        let Some(window_ref) = self.windows.get_mut(&x_window).filter(|window| window.is_live()) else {
             return;
         };
         let is_visible = window_ref.is_mapped
@@ -1921,41 +1941,21 @@ impl X11ClientState {
                 });
             }
             (true, None) => {
-                let Some(screen_resources) = xcb_reply(
+                // RandR is advisory; an absent extension or a transient CRTC query failure
+                // must not leave this window without a timer when Present is unavailable.
+                let refresh_rate = xcb_reply(
                     || "Failed to get screen resources",
-                    self.xcb_connection
-                        .randr_get_screen_resources_current(x_window),
+                    self.xcb_connection.randr_get_screen_resources_current(x_window),
                 )
-                .log_err() else {
-                    return;
-                };
-
-                // Ideally this would be re-queried when the window changes screens, but there
-                // doesn't seem to be an efficient / straightforward way to do this. Should also be
-                // updated when screen configurations change.
-                let mode_info = screen_resources.crtcs.iter().find_map(|crtc| {
-                    let crtc_info = self
-                        .xcb_connection
-                        .randr_get_crtc_info(*crtc, x11rb::CURRENT_TIME)
-                        .ok()?
-                        .reply()
-                        .ok()?;
-
-                    screen_resources
-                        .modes
-                        .iter()
-                        .find(|m| m.id == crtc_info.mode)
-                });
-                let refresh_rate = match mode_info {
-                    Some(mode_info) => mode_refresh_rate(mode_info),
-                    None => {
-                        log::error!(
-                            "Failed to get screen mode info from xrandr, \
-                            defaulting to 60hz refresh rate."
-                        );
-                        Duration::from_micros(1_000_000 / 60)
-                    }
-                };
+                .log_err()
+                .and_then(|resources| {
+                    resources.crtcs.iter().find_map(|crtc| {
+                        let info = self.xcb_connection
+                            .randr_get_crtc_info(*crtc, x11rb::CURRENT_TIME).ok()?.reply().ok()?;
+                        resources.modes.iter().find(|mode| mode.id == info.mode).map(mode_refresh_rate)
+                    })
+                })
+                .unwrap_or_else(|| Duration::from_micros(1_000_000 / 60));
 
                 let next_frame_deadline = Rc::new(Cell::new(Instant::now()));
                 let Some(window_ref) = self.windows.get_mut(&x_window) else {
@@ -1979,7 +1979,7 @@ impl X11ClientState {
     }
 
     fn schedule_frame_request(&self, x_window: xproto::Window) {
-        let Some(window_ref) = self.windows.get(&x_window) else {
+        let Some(window_ref) = self.windows.get(&x_window).filter(|window| window.is_live()) else {
             return;
         };
         if !window_ref.is_mapped
@@ -2050,8 +2050,7 @@ impl X11ClientState {
         }
         let serial = clock.serial.get().wrapping_add(1);
         clock.serial.set(serial);
-        // divisor=1 requests the next MSC even if the window was idle.
-        if self.xcb_connection.present_notify_msc(window, serial, 0, 1, 0).is_err()
+        if self.xcb_connection.present_notify_msc(window, serial, clock.next_target(), 1, 0).is_err()
             || self.xcb_connection.flush().is_err()
         {
             clock.enabled.set(false);
@@ -2090,7 +2089,7 @@ impl X11ClientState {
         &mut self,
         event: present::CompleteNotifyEvent,
     ) -> Option<(X11WindowStatePtr, PlatformFrameRequest)> {
-        let window_ref = self.windows.get_mut(&event.window)?;
+        let window_ref = self.windows.get_mut(&event.window).filter(|window| window.is_live())?;
         let clock = window_ref.native_msc.as_ref()?;
         if !clock.enabled.get() || event.event != clock.event_id
             || !clock.pending.borrow().as_ref().is_some_and(|(serial, _)| *serial == event.serial)
@@ -2104,6 +2103,13 @@ impl X11ClientState {
             return None;
         }
         let now = Instant::now();
+        if clock.last_sample.get().is_some_and(|(_, last, _)| event.msc <= last) {
+            // A reset or non-advancing server must not spin, nor consume queued UI work.
+            // Use this window's one-shot scheduler until the next visibility transition.
+            clock.enabled.set(false);
+            self.schedule_frame_request(event.window);
+            return None;
+        }
         let (tick, interval) = clock.tick(event.ust, event.msc, now);
         if let Some(interval) = interval
             && let Some(RefreshState::PeriodicRefresh { refresh_rate, .. }) = window_ref.refresh_state.as_mut()
@@ -2134,7 +2140,7 @@ impl X11ClientState {
     ) -> FrameRequestOutcome {
         let now = Instant::now();
         let deadline = deadline_cell.get();
-        let Some(window_ref) = self.windows.get_mut(&x_window) else {
+        let Some(window_ref) = self.windows.get_mut(&x_window).filter(|window| window.is_live()) else {
             return FrameRequestOutcome::Done;
         };
         if !window_ref.is_mapped
@@ -2860,6 +2866,23 @@ fn valid_scale_factor(scale_factor: f32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_msc_requests_the_next_distinct_tick_per_window() {
+        let new_clock = || NativeMsc {
+            event_id: 1,
+            enabled: Cell::new(true),
+            serial: Cell::new(0),
+            pending: RefCell::new(None),
+            last_sample: Cell::new(None),
+        };
+        let first = new_clock();
+        let second = new_clock();
+        assert_eq!(first.next_target(), 0);
+        first.tick(5000, 41, Instant::now());
+        assert_eq!(first.next_target(), 42);
+        assert_eq!(second.next_target(), 0);
+    }
 
     #[test]
     fn expose_requests_presentation() {

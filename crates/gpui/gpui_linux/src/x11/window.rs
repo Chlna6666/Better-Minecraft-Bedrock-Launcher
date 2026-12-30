@@ -184,6 +184,73 @@ fn query_render_extent(
     ))
 }
 
+// ICCCM §4.2.3: synthetic notifications carry root-relative coordinates. A real
+// event reports parent-relative coordinates and can only locate a direct child of root.
+fn configured_bounds(
+    previous: Bounds<Pixels>,
+    event: Bounds<i32>,
+    scale: f32,
+    parent_is_root: bool,
+    synthetic: bool,
+) -> Bounds<Pixels> {
+    let mut logical = event.map(|f| px(f as f32 / scale));
+    if !synthetic && !parent_is_root {
+        logical.origin = previous.origin;
+    }
+    logical
+}
+
+#[cfg(test)]
+mod configure_tests {
+    use super::*;
+    use gpui::point;
+
+    #[test]
+    fn reparented_resize_never_replaces_the_root_origin_with_frame_offsets() {
+        let previous = Bounds::new(point(px(80.), px(50.)), size(px(300.), px(220.)));
+        let real = Bounds::new(point(3, 31), size(640, 480));
+        let logical = configured_bounds(previous, real, 2., false, false);
+        assert_eq!(logical, Bounds::new(previous.origin, size(px(320.), px(240.))));
+        let synthetic = Bounds::new(point(440, 280), size(700, 500));
+        assert_eq!(configured_bounds(logical, synthetic, 2., false, true),
+                   Bounds::new(point(px(220.), px(140.)), size(px(350.), px(250.))));
+    }
+
+    #[test]
+    fn root_child_move_and_duplicate_configure_preserve_the_drawable_extent() {
+        let before = Bounds::new(point(px(0.), px(0.)), size(px(400.), px(300.)));
+        let event = Bounds::new(point(-60, 30), size(600, 450));
+        let moved = configured_bounds(before, event, 1.5, true, false);
+        assert_eq!(moved.origin, point(px(-40.), px(20.)));
+        assert_eq!(moved.size, before.size);
+        assert_eq!(configured_bounds(moved, event, 1.5, true, false), moved);
+    }
+
+    #[test]
+    #[ignore = "requires an isolated X11 test server with SYNC"]
+    fn dropping_resources_releases_only_client_owned_xids() {
+        use x11rb::{errors::ReplyError, protocol::ErrorKind};
+        let (xcb, screen) = XCBConnection::connect(None).unwrap();
+        let xcb = Rc::new(xcb);
+        let screen = &xcb.setup().roots[screen];
+        sync::initialize(&*xcb, 3, 1).unwrap().reply().unwrap();
+        let counter = xcb.generate_id().unwrap();
+        let colormap = xcb.generate_id().unwrap();
+        sync::create_counter(&*xcb, counter, sync::Int64 { hi: 0, lo: 0 }).unwrap().check().unwrap();
+        xcb.create_colormap(xproto::ColormapAlloc::NONE, colormap, screen.root, screen.root_visual)
+            .unwrap().check().unwrap();
+        let resources = WindowResources { xcb: xcb.clone(), counter, colormap };
+        sync::query_counter(&*xcb, counter).unwrap().reply().unwrap();
+        xcb.query_colors(colormap, &[0]).unwrap().reply().unwrap();
+        drop(resources);
+        assert!(matches!(sync::query_counter(&*xcb, counter).unwrap().reply(),
+            Err(ReplyError::X11Error(e)) if e.error_kind == ErrorKind::SyncCounter));
+        assert!(matches!(xcb.query_colors(colormap, &[0]).unwrap().reply(),
+            Err(ReplyError::X11Error(e)) if e.error_kind == ErrorKind::Colormap));
+        xcb.query_colors(screen.default_colormap, &[0]).unwrap().reply().unwrap();
+    }
+}
+
 fn merge_frame_request(
     pending: PlatformFrameRequest,
     options: PlatformFrameRequest,
@@ -345,6 +412,27 @@ pub struct Callbacks {
     appearance_changed: Option<Box<dyn FnMut()>>,
 }
 
+// DestroyWindow does not destroy standalone SYNC counters or client-created colormaps.
+// Keep ownership during setup as well, so an error before the window is returned cannot leak them.
+struct WindowResources {
+    xcb: Rc<XCBConnection>,
+    counter: sync::Counter,
+    colormap: xproto::Colormap,
+}
+
+impl Drop for WindowResources {
+    fn drop(&mut self) {
+        // Enqueue cleanup on the same connection, after all requests referring to these IDs.
+        if self.counter != x11rb::NONE {
+            let _ = sync::destroy_counter(&*self.xcb, self.counter);
+        }
+        if self.colormap != x11rb::NONE {
+            let _ = self.xcb.free_colormap(self.colormap);
+        }
+        let _ = self.xcb.flush();
+    }
+}
+
 pub struct X11WindowState {
     pub destroyed: bool,
     client: X11ClientStatePtr,
@@ -353,7 +441,8 @@ pub struct X11WindowState {
     x_root_window: xproto::Window,
     screen_id: usize,
     visual_id: xproto::Visualid,
-    pub(crate) counter_id: sync::Counter,
+    resources: WindowResources,
+    parent_is_root: bool,
     pub(crate) last_sync_counter: Option<sync::Int64>,
     bounds: Bounds<Pixels>,
     scale_factor: f32,
@@ -644,6 +733,11 @@ impl X11WindowState {
         };
         log::info!("Using {:?}", visual);
 
+        let mut resources = WindowResources {
+            xcb: xcb.clone(),
+            counter: x11rb::NONE,
+            colormap: x11rb::NONE,
+        };
         let colormap = if visual.colormap != 0 {
             visual.colormap
         } else {
@@ -653,6 +747,7 @@ impl X11WindowState {
                 || format!("X11 CreateColormap failed. id: {}", id),
                 xcb.create_colormap(xproto::ColormapAlloc::NONE, id, visual_set.root, visual.id),
             )?;
+            resources.colormap = id;
             id
         };
 
@@ -842,6 +937,7 @@ impl X11WindowState {
                 || "X11 sync CreateCounter failed.",
                 sync::create_counter(xcb, sync_request_counter, sync::Int64 { lo: 0, hi: 0 }),
             )?;
+            resources.counter = sync_request_counter;
 
             check_reply(
                 || "X11 ChangeProperty32 setting sync request counter failed.",
@@ -941,7 +1037,8 @@ impl X11WindowState {
                 edge_constraints: None,
                 pending_frame_request: Cell::new(PlatformFrameRequest::default()),
                 ui_frame_cadence: Cell::new(gpui::platform::FrameCadence::default()),
-                counter_id: sync_request_counter,
+                resources,
+                parent_is_root: true,
                 last_sync_counter: None,
             })
         });
@@ -967,35 +1064,26 @@ pub(crate) struct X11Window(pub X11WindowStatePtr);
 impl Drop for X11Window {
     fn drop(&mut self) {
         let mut state = self.0.state.borrow_mut();
+        state.destroyed = true;
         state.renderer.destroy();
 
-        let destroy_x_window = maybe!({
-            check_reply(
-                || "X11 DestroyWindow failure.",
-                self.0.xcb.destroy_window(self.0.x_window),
-            )?;
-            xcb_flush(&self.0.xcb);
-
-            anyhow::Ok(())
-        })
+        // An externally destroyed window can already return BadWindow. Local callbacks and
+        // separately owned X resources must be retired regardless of the native reply.
+        check_reply(
+            || "X11 DestroyWindow failure.",
+            self.0.xcb.destroy_window(self.0.x_window),
+        )
         .log_err();
-
-        if destroy_x_window.is_some() {
-            // Mark window as destroyed so that we can filter out when X11 events
-            // for it still come in.
-            state.destroyed = true;
-
-            let this_ptr = self.0.clone();
-            let client_ptr = state.client.clone();
-            state
-                .executor
-                .spawn(async move {
-                    this_ptr.close();
-                    client_ptr.drop_window(this_ptr.x_window);
-                })
-                .detach();
-        }
-
+        xcb_flush(&self.0.xcb);
+        let this_ptr = self.0.clone();
+        let client_ptr = state.client.clone();
+        state
+            .executor
+            .spawn(async move {
+                this_ptr.close();
+                client_ptr.drop_window(&this_ptr);
+            })
+            .detach();
         drop(state);
     }
 }
@@ -1364,33 +1452,33 @@ impl X11WindowStatePtr {
         bounds.map(|b| b.scale(scale_factor))
     }
 
-    pub fn set_bounds(&self, bounds: Bounds<i32>) -> anyhow::Result<()> {
+    pub(super) fn reparented(&self, parent: xproto::Window) {
+        let mut state = self.state.borrow_mut();
+        state.parent_is_root = parent == state.x_root_window;
+    }
+
+    pub(super) fn set_bounds(&self, bounds: Bounds<i32>, synthetic: bool) -> anyhow::Result<()> {
         let mut resize_args = None;
-        let is_resize;
+        let moved;
         {
             let mut state = self.state.borrow_mut();
-            let bounds = bounds.map(|f| px(f as f32 / state.scale_factor));
-
-            is_resize = bounds.size.width != state.bounds.size.width
-                || bounds.size.height != state.bounds.size.height;
-
-            // If it's a resize event (only width/height changed), we ignore `bounds.origin`
-            // because it contains wrong values.
-            if is_resize {
-                state.bounds.size = bounds.size;
-            } else {
-                state.bounds = bounds;
-            }
-
-            let gpu_size = query_render_extent(&self.xcb, self.x_window)?;
-            if true {
-                state.renderer.update_drawable_size(gpu_size);
-                resize_args = Some((state.content_size(), state.scale_factor));
+            // ConfigureNotify already carries the inside extent in device pixels. A GetGeometry
+            // round trip can observe a *later* configure and needlessly blocks pure moves.
+            let device_size = bounds.size.map(DevicePixels);
+            let logical = configured_bounds(
+                state.bounds, bounds, state.scale_factor, state.parent_is_root, synthetic,
+            );
+            moved = state.bounds.origin != logical.origin;
+            state.bounds.origin = logical.origin;
+            if state.renderer.viewport_size() != device_size || state.bounds.size != logical.size {
+                state.bounds.size = logical.size;
+                state.renderer.update_drawable_size(device_size);
+                resize_args = Some((logical.size, state.scale_factor));
             }
             if let Some(value) = state.last_sync_counter.take() {
                 check_reply(
                     || "X11 sync SetCounter failed.",
-                    sync::set_counter(&self.xcb, state.counter_id, value),
+                    sync::set_counter(&self.xcb, state.resources.counter, value),
                 )?;
             }
         }
@@ -1402,7 +1490,7 @@ impl X11WindowStatePtr {
             fun(content_size, scale_factor)
         }
 
-        if !is_resize && let Some(ref mut fun) = callbacks.moved {
+        if moved && let Some(ref mut fun) = callbacks.moved {
             fun();
         }
 
