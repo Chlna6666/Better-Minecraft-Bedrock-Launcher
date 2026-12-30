@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui::components::icon::themed_icon;
 use crate::tasks::task_manager;
 use crate::ui::animation::{spring_motion, spring_smooth, spring_snappy};
 use crate::ui::state::i18n::I18n;
@@ -65,6 +66,7 @@ pub(super) fn render(
     model: &TaskCardViewModel,
     motion: Option<TaskCardMotionKind>,
     compact: bool,
+    children_expanded: bool,
     cx: &mut Context<TasksPageView>,
 ) -> impl IntoElement {
     let i18n = cx.global::<I18n>();
@@ -220,6 +222,7 @@ pub(super) fn render(
 
     let base_card = crate::ui::components::page_shell::page_panel(colors)
         .id(("task-card", stable_id))
+        .debug_selector(|| format!("task-card-{}", task_id))
         .w_full()
         .flex_none()
         .rounded(px(17.))
@@ -284,7 +287,27 @@ pub(super) fn render(
                     .children(percent_text.map(|value| div().flex_none().child(value))),
             )
         })
-        .when(active && !model.children.is_empty(), |this| {
+        .when(!model.children.is_empty(), |card| {
+            let id = model.id.clone();
+            let done = model.children.iter().filter(|child| child.status.as_ref() == "completed").count();
+            let label = t!("Tasks.workflow_items", done = done, total = model.children.len());
+            let chevron = if children_expanded { lucide_gpui::icon!(chevron_down) } else { lucide_gpui::icon!(chevron_right) };
+            card.child(h_stack().child(
+                crate::ui::components::button::command(colors, ("task-disclose", stable_id), false)
+                    .debug_selector(|| format!("task-disclose-{}", model.id))
+                    .child(themed_icon(chevron, 14., colors.text_secondary))
+                    .child(div().text_size(px(13.)).text_color(colors.text_secondary).child(label))
+                    .on_click(cx.listener(move |view, event: &ClickEvent, _, cx| {
+                        if event.standard_click() {
+                            if !view.expanded_workflows.remove(&id) {
+                                view.expanded_workflows.insert(id.clone());
+                            }
+                            cx.notify();
+                        }
+                    }))
+            ))
+        })
+        .when(children_expanded && !model.children.is_empty(), |this| {
             this.child(
                 div()
                     .w_full()
@@ -326,6 +349,7 @@ pub(super) fn render(
                             .map(|message| SharedString::from(message.clone()))
                             .unwrap_or_else(|| t!("Tasks.status.error"));
                         div()
+                            .debug_selector(|| format!("task-child-{}", child.id))
                             .w_full()
                             .pl(px(child.depth as f32 * 12.))
                             .flex()
@@ -374,6 +398,7 @@ pub(super) fn render(
                                 row.child(
                                     div()
                                         .id(("task-child-error", stable_task_id(error_id.as_ref())))
+                                        .debug_selector(|| format!("task-child-error-{}", error_id))
                                         .w_full()
                                         .text_size(px(11.))
                                         .text_color(colors.danger)

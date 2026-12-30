@@ -1,9 +1,12 @@
 mod presentation;
+mod updates;
 
 use crate::ui::components::toast;
 use crate::ui::state::i18n::I18n;
 use crate::ui::theme::ThemeColors;
-use crate::ui::views::settings::state::{ProtonGdkRunnerEntry, SettingsPageState};
+use crate::ui::views::settings::state::{
+    ProtonGdkRunnerEntry, ProtonGdkUpdateStatus, SettingsPageState,
+};
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use std::sync::Arc;
@@ -13,6 +16,7 @@ struct ProtonGdkRuntimeSnapshot {
     selected_runner: SharedString,
     source: SharedString,
     is_ready: bool,
+    components: Arc<[crate::core::linux_runtime::RuntimeComponent]>,
 }
 
 fn load_runtime_snapshot() -> ProtonGdkRuntimeSnapshot {
@@ -29,7 +33,9 @@ fn load_runtime_snapshot() -> ProtonGdkRuntimeSnapshot {
         ));
     }
 
-    let resolved_runner = crate::core::linux_runtime::resolve_proton_runner();
+    let check = crate::core::linux_runtime::check_linux_runtime();
+    // Keep displaying the selected runner even if a dependency is missing.
+    let resolved_runner = crate::core::linux_runtime::resolve_proton_runner().ok();
     let selected_runner = if config.launcher.proton_gdk_runner.trim().is_empty() {
         resolved_runner
             .as_ref()
@@ -60,7 +66,8 @@ fn load_runtime_snapshot() -> ProtonGdkRuntimeSnapshot {
         runners: Arc::from(entries),
         selected_runner: SharedString::from(selected_runner),
         source: SharedString::from(config.launcher.proton_gdk_source),
-        is_ready: resolved_runner.is_ok(),
+        is_ready: check.is_ready(),
+        components: Arc::from(check.components),
     }
 }
 
@@ -98,16 +105,26 @@ fn start_runner_snapshot(request: SnapshotRequest, cx: &mut App) {
             state.proton_gdk_runners_loaded = true;
             match result {
                 Ok(snapshot) => {
+                    if state.proton_gdk_selected_runner != snapshot.selected_runner
+                        || state.proton_gdk_source != snapshot.source
+                    {
+                        state.proton_gdk_update_loading = false;
+                        state.proton_gdk_update = None;
+                        state.proton_gdk_update_request_id =
+                            state.proton_gdk_update_request_id.wrapping_add(1);
+                    }
                     state.proton_gdk_runners = snapshot.runners;
                     state.proton_gdk_selected_runner = snapshot.selected_runner;
                     state.proton_gdk_source = snapshot.source;
                     state.proton_gdk_is_ready = snapshot.is_ready;
+                    state.proton_gdk_components = snapshot.components;
                 }
                 Err(error) => {
                     tracing::warn!(%error, "Proton-GDK runner snapshot failed");
                     state.proton_gdk_runners = Arc::from(Vec::<ProtonGdkRunnerEntry>::new());
                     state.proton_gdk_selected_runner = SharedString::from("");
                     state.proton_gdk_is_ready = false;
+                    state.proton_gdk_components = Arc::from([]);
                 }
             }
         })?;
@@ -122,6 +139,57 @@ pub(super) fn ensure_runner_snapshot(cx: &mut App) {
 
 fn refresh_runner_snapshot(cx: &mut App) {
     start_runner_snapshot(SnapshotRequest::Refresh, cx);
+}
+
+fn check_source_update(cx: &mut App) {
+    let request = cx.update_global(|state: &mut SettingsPageState, _cx| {
+        if state.proton_gdk_update_loading {
+            return None;
+        }
+        state.proton_gdk_update_loading = true;
+        state.proton_gdk_update = None;
+        state.proton_gdk_update_request_id = state.proton_gdk_update_request_id.wrapping_add(1);
+        let source = crate::core::linux_runtime::ProtonGdkSource::from_config(
+            state.proton_gdk_source.as_ref(),
+        );
+        Some((
+            state.proton_gdk_update_request_id,
+            source,
+            state.proton_gdk_selected_runner.to_string(),
+        ))
+    });
+    let Some((request_id, source, runner_path)) = request else {
+        return;
+    };
+    let selected_runner = runner_path.clone();
+    let check = gpui_tokio::Tokio::spawn_result(cx, async move {
+        anyhow::Ok(updates::check(source, runner_path).await)
+    });
+    cx.spawn(async move |cx| {
+        let update = check.await.unwrap_or_else(|error| {
+            tracing::warn!(%error, "Proton-GDK update check failed");
+            super::state::ProtonGdkUpdateResult {
+                source: source.config_value().to_owned(),
+                runner_path: selected_runner,
+                installed: None,
+                latest: None,
+                status: ProtonGdkUpdateStatus::Unknown,
+            }
+        });
+        cx.update_global(|state: &mut SettingsPageState, _cx| {
+            if state.proton_gdk_update_request_id != request_id {
+                return;
+            }
+            state.proton_gdk_update_loading = false;
+            if state.proton_gdk_selected_runner.as_ref() == update.runner_path
+                && state.proton_gdk_source.as_ref() == update.source
+            {
+                state.proton_gdk_update = Some(update);
+            }
+        })?;
+        anyhow::Ok(())
+    })
+    .detach_logged(cx);
 }
 
 pub(super) fn render(c: &ThemeColors, _i18n: &I18n, state: &SettingsPageState) -> Div {
@@ -153,6 +221,32 @@ pub(super) fn render(c: &ThemeColors, _i18n: &I18n, state: &SettingsPageState) -
 
     let versions = &state.proton_gdk_runners;
     let selected = &state.proton_gdk_selected_runner;
+    let update = state.proton_gdk_update.as_ref().filter(|update| {
+        update.source == source.config_value() && update.runner_path == selected.as_ref()
+    });
+    let update_status = if state.proton_gdk_update_loading {
+        t!("LinuxRuntime.update_checking")
+    } else {
+        match update.map(|u| u.status) {
+            Some(ProtonGdkUpdateStatus::Current) => t!("LinuxRuntime.update_current"),
+            Some(ProtonGdkUpdateStatus::Available) => t!("LinuxRuntime.update_available"),
+            Some(ProtonGdkUpdateStatus::InstalledLater) => {
+                t!("LinuxRuntime.update_installed_later")
+            }
+            Some(ProtonGdkUpdateStatus::NotInstalled) => t!("LinuxRuntime.update_not_installed"),
+            Some(ProtonGdkUpdateStatus::Unknown) => t!("LinuxRuntime.update_unknown"),
+            None => t!("LinuxRuntime.update_check_hint"),
+        }
+    };
+    let roundmc = source == crate::core::linux_runtime::ProtonGdkSource::RoundMcDev;
+    let can_update = !roundmc
+        && update.is_some_and(|u| {
+            matches!(
+                u.status,
+                ProtonGdkUpdateStatus::Available | ProtonGdkUpdateStatus::NotInstalled
+            )
+        });
+    let release_url = format!("https://github.com/{}/releases/latest", source.repository());
     let versions_surface = surface(c)
         .child(
             form_row_with_divider(c, false)
@@ -228,7 +322,151 @@ pub(super) fn render(c: &ThemeColors, _i18n: &I18n, state: &SettingsPageState) -
                                 .child(state_title),
                         ),
                 )
-                .child(source_selector(c, source)),
+                .child(source_selector(c, source))
+                .child(
+                    form_row_with_divider(c, true)
+                        .child(
+                            v_stack()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(3.))
+                                .child(
+                                    div()
+                                        .text_size(px(14.))
+                                        .child(t!("LinuxRuntime.update_title")),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(c.text_secondary)
+                                        .child(update_status),
+                                )
+                                .when_some(update.and_then(|u| u.latest.as_ref()), |col, latest| {
+                                    col.child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(c.text_secondary)
+                                            .child(t!(
+                                                "LinuxRuntime.update_release",
+                                                installed = update
+                                                    .and_then(|u| u.installed.as_ref())
+                                                    .map(String::as_str)
+                                                    .unwrap_or("—"),
+                                                latest = latest.as_str()
+                                            )),
+                                    )
+                                })
+                                .when(roundmc, |col| {
+                                    col.child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(c.text_secondary)
+                                            .child(t!("LinuxRuntime.update_pinned")),
+                                    )
+                                }),
+                        )
+                        .child(
+                            h_stack()
+                                .gap(px(8.))
+                                .items_center()
+                                .flex_wrap()
+                                .justify_end()
+                                .child(
+                                    command(
+                                        c,
+                                        "runtime-update-check",
+                                        state.proton_gdk_update_loading,
+                                    )
+                                    .child(t!("LinuxRuntime.update_check"))
+                                    .on_click(|ev, _, cx| {
+                                        if ev.standard_click() {
+                                            check_source_update(cx);
+                                        }
+                                    }),
+                                )
+                                .when(can_update, |row| {
+                                    row.child(
+                                        command(c, "runtime-update-install", false)
+                                            .child(t!("Settings.proton_gdk.install_latest"))
+                                            .on_click(|ev, _, cx| {
+                                                if ev.standard_click() {
+                                                    start_latest_install(cx);
+                                                }
+                                            }),
+                                    )
+                                })
+                                .when(update.is_some_and(|u| u.latest.is_some()), |row| {
+                                    row.child(
+                                        command(c, "runtime-update-release", false)
+                                            .child(t!("LinuxRuntime.update_release_page"))
+                                            .on_click(move |ev, _, cx| {
+                                                if ev.standard_click() {
+                                                    cx.open_url(&release_url);
+                                                }
+                                            }),
+                                    )
+                                }),
+                        ),
+                ),
+        ))
+        .child(group(
+            t!("LinuxRuntime.components_title"),
+            surface(c)
+                .child(
+                    form_row_with_divider(c, false)
+                        .child(card_text(
+                            c,
+                            t!("LinuxRuntime.components_title"),
+                            t!("LinuxRuntime.components_hint"),
+                        ))
+                        .child(
+                            command(c, "runtime-recheck", false)
+                                .child(t!("LinuxRuntime.recheck"))
+                                .on_click(|ev, _, cx| {
+                                    if ev.standard_click() {
+                                        refresh_runner_snapshot(cx);
+                                    }
+                                }),
+                        ),
+                )
+                .children(state.proton_gdk_components.iter().map(|component| {
+                    form_row_with_divider(c, true)
+                        .child(
+                            v_stack()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(2.))
+                                .child(div().text_size(px(14.)).child(component.name))
+                                .when(!component.detail.is_empty(), |column| {
+                                    column.child(
+                                        Tooltip::new(SharedString::from(component.detail.clone()))
+                                            .attach(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "runtime-component-{}",
+                                                        component.name
+                                                    )))
+                                                    .min_w(px(0.))
+                                                    .truncate()
+                                                    .text_size(px(12.))
+                                                    .text_color(c.text_secondary)
+                                                    .child(SharedString::from(
+                                                        component.detail.clone(),
+                                                    )),
+                                            ),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(12.))
+                                .text_color(c.text_secondary)
+                                .child(crate::ui::overlays::linux_runtime::component_status_text(
+                                    component.status,
+                                )),
+                        )
+                })),
         ))
         .child(group(
             t!("Settings.proton_gdk.installed_title"),

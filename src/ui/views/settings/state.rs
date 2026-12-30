@@ -29,7 +29,6 @@ pub(crate) enum LauncherPanel {
     Logs,
 }
 
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PluginSettingsSubTab {
     Readme,
@@ -92,7 +91,8 @@ pub struct SettingsPageState {
     pub(super) page_scroll: super::page_scroll::PageScroll,
     pub(super) credits_return_to_about: bool,
     pub(super) preview_page: Option<super::preview::PreviewPage>,
-    pub(crate) preview_share_import: Option<Entity<crate::ui::views::download::curseforge::ShareImport>>,
+    pub(crate) preview_share_import:
+        Option<Entity<crate::ui::views::download::curseforge::ShareImport>>,
     pub(super) preview_dialog: Option<(super::preview::Dialog, usize)>,
     pub(super) preview_agreement_scroll: gpui::ScrollHandle,
     pub(super) expanded: std::collections::BTreeSet<&'static str>,
@@ -178,6 +178,14 @@ pub struct SettingsPageState {
     pub proton_gdk_source: SharedString,
     #[cfg(target_os = "linux")]
     pub proton_gdk_is_ready: bool,
+    #[cfg(target_os = "linux")]
+    pub(crate) proton_gdk_components: Arc<[crate::core::linux_runtime::RuntimeComponent]>,
+    #[cfg(target_os = "linux")]
+    pub(crate) proton_gdk_update: Option<ProtonGdkUpdateResult>,
+    #[cfg(target_os = "linux")]
+    pub(crate) proton_gdk_update_loading: bool,
+    #[cfg(target_os = "linux")]
+    pub(crate) proton_gdk_update_request_id: u64,
     pub theme_color: SharedString,
     pub background_option: SharedString,
     pub local_image_path: SharedString,
@@ -267,7 +275,6 @@ impl Default for SettingsPageState {
 impl Global for SettingsPageState {}
 
 impl SettingsPageState {
-
     pub(super) fn scroll_scope(&self) -> super::page_scroll::Scope {
         use super::page_scroll::Scope;
         if self.tab == SettingsTab::Overview {
@@ -372,6 +379,14 @@ impl SettingsPageState {
             proton_gdk_source: SharedString::from(""),
             #[cfg(target_os = "linux")]
             proton_gdk_is_ready: false,
+            #[cfg(target_os = "linux")]
+            proton_gdk_components: Arc::from([]),
+            #[cfg(target_os = "linux")]
+            proton_gdk_update: None,
+            #[cfg(target_os = "linux")]
+            proton_gdk_update_loading: false,
+            #[cfg(target_os = "linux")]
+            proton_gdk_update_request_id: 0,
             theme_color: SharedString::from(""),
             background_option: SharedString::from(""),
             local_image_path: SharedString::from(""),
@@ -501,8 +516,12 @@ impl SettingsPageState {
         self.download_curseforge_api_source = config.launcher.download.curseforge_api_source;
         self.download_curseforge_api_base =
             SharedString::from(config.launcher.download.curseforge_api_base.clone());
-        self.download_curseforge_key_configured =
-            !config.launcher.download.curseforge_api_key.trim().is_empty();
+        self.download_curseforge_key_configured = !config
+            .launcher
+            .download
+            .curseforge_api_key
+            .trim()
+            .is_empty();
         self.download_http_proxy_url =
             SharedString::from(config.launcher.download.proxy.http_proxy_url.clone());
         self.download_socks_proxy_url =
@@ -537,8 +556,9 @@ impl SettingsPageState {
         self.local_font_family = SharedString::from(config.custom_style.local_font_family.clone());
         self.system_font_family =
             SharedString::from(config.custom_style.system_font_family.clone());
-        self.background_opacity =
-            crate::config::settings::clamp_background_opacity(config.custom_style.background_opacity);
+        self.background_opacity = crate::config::settings::clamp_background_opacity(
+            config.custom_style.background_opacity,
+        );
         self.background_opacity_preview = self.background_opacity;
         let background_blur =
             crate::config::settings::clamp_background_blur(config.custom_style.background_blur);
@@ -787,4 +807,23 @@ impl SettingsPageState {
             projection.value()
         })
     }
+}
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ProtonGdkUpdateStatus {
+    Current,
+    Available,
+    InstalledLater,
+    NotInstalled,
+    Unknown,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug)]
+pub(crate) struct ProtonGdkUpdateResult {
+    pub(crate) source: String,
+    pub(crate) runner_path: String,
+    pub(crate) installed: Option<String>,
+    pub(crate) latest: Option<String>,
+    pub(crate) status: ProtonGdkUpdateStatus,
 }

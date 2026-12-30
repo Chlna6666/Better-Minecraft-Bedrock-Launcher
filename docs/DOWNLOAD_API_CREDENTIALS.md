@@ -33,6 +33,21 @@ native mod release metadata, and Proton-GDK release metadata.
 **No GitHub personal access token is sent to download mirrors.**
 A token is not needed for public file downloads.
 
+### Proton-GDK release assets
+
+Executable runtime archives use the repository's HTTPS release URL and the
+[GitHub release-asset API](https://docs.github.com/en/rest/releases/assets#get-a-release-asset)
+as two public entry points. Both may lead to the same official CDN. These
+requests do not carry an API token and do not rotate through public mirror
+sites. The configured transport proxy still applies.
+
+The four files in the supported [RoundMCDev kit](https://github.com/RoundMCDev/ProtonGDK-Release/releases/tag/Release10-32)
+have pinned byte lengths and SHA-256 digests. Other supported releases use the
+digest from their repository's release metadata. A partial download is never
+installed: retries can reuse bytes for the same digest, but the complete file,
+including any cache hit, must match before extraction. A server that ignores
+a Range request restarts only that file.
+
 ## Security and UI
 
 Credential editors never prefill saved credentials or display them again.

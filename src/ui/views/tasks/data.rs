@@ -71,6 +71,7 @@ impl TasksPageView {
             _subscriptions: Vec::new(),
             confirm_dialog: None,
             details_task: None,
+            expanded_workflows: Default::default(),
             task_snapshots: task_manager::snapshot_arcs_map(),
             dismissed_completed: Default::default(),
             render_model: super::TasksPageRenderModel::loading(),

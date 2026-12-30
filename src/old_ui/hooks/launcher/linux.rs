@@ -1,8 +1,8 @@
-use crate::tasks::TaskStage;
 use crate::core::linux_runtime::check_linux_runtime;
 use crate::core::minecraft::launcher::{LaunchRequest, start_launch_task};
-use crate::tasks::task_manager::{self, TaskSnapshot};
 use crate::old_ui::state::launcher::LauncherState;
+use crate::tasks::TaskStage;
+use crate::tasks::task_manager::{self, TaskSnapshot};
 use anyhow::Error;
 use gpui::{
     App, AppContext as _, BorrowAppContext as _, ClipboardItem, Context, SharedString,
@@ -97,18 +97,8 @@ pub fn start(version: LaunchVersionDescriptor, cx: &mut App) -> Option<Arc<str>>
         return None;
     }
 
-    let runtime_check = check_linux_runtime();
-    if !runtime_check.is_ready() {
-        cx.update_global(
-            |state: &mut crate::old_ui::state::linux_runtime::LinuxRuntimeState, _cx| {
-                if let Some(request_id) = state.begin_check(true) {
-                    state.apply_check(request_id, runtime_check);
-                }
-            },
-        );
-        return None;
-    }
-
+    // The launch task owns preflight on its worker. Keep the caller's task ID
+    // immediately available (including import and map-account launch flows).
     Some(begin_launch_task(version, cx))
 }
 
@@ -249,6 +239,54 @@ fn begin_launch_task(version: LaunchVersionDescriptor, cx: &mut App) -> Arc<str>
     task_id
 }
 
+fn refresh_runtime_after_launch_failure(task_id: Arc<str>, cx: &mut App) {
+    use crate::old_ui::state::linux_runtime::LinuxRuntimeState;
+    let previous_request = cx.read_global(|state: &LinuxRuntimeState, _cx| state.request_id);
+    cx.spawn(async move |cx| {
+        let check = crate::tasks::runtime::blocking::run_io(check_linux_runtime).await;
+        cx.update(|cx| {
+            let still_current = cx.read_global(|state: &LauncherState, _cx| {
+                state.task_id.as_deref() == Some(task_id.as_ref())
+            });
+            if !still_current {
+                return;
+            }
+            let request_id = cx.update_global(|state: &mut LinuxRuntimeState, _cx| {
+                if state.request_id != previous_request {
+                    None
+                } else {
+                    state.begin_check(false)
+                }
+            });
+            let Some(request_id) = request_id else {
+                return;
+            };
+            match check {
+                Ok(check) => {
+                    let missing = !check.is_ready();
+                    let applied = cx.update_global(|state: &mut LinuxRuntimeState, _cx| {
+                        state.apply_check(request_id, check)
+                    });
+                    if applied && missing {
+                        // Replace the generic launch dialog with the actual
+                        // dependency diagnosis and install/settings actions.
+                        cx.update_global(|state: &mut LauncherState, _cx| state.dismiss_modal());
+                    }
+                }
+                Err(error) => {
+                    warn!(%error,"Linux runtime failure diagnosis failed");
+                    cx.update_global(|state: &mut LinuxRuntimeState, _cx| {
+                        state.set_check_error(request_id, error)
+                    });
+                    cx.update_global(|state: &mut LauncherState, _cx| state.dismiss_modal());
+                }
+            }
+        })?;
+        Ok::<(), Error>(())
+    })
+    .detach();
+}
+
 fn spawn_launcher_snapshot_pump(task_id: Arc<str>, cx: &mut App) {
     // Subscribe before reading current state so a fast update cannot be lost.
     let mut updates = task_manager::subscribe_task_updates();
@@ -257,12 +295,18 @@ fn spawn_launcher_snapshot_pump(task_id: Arc<str>, cx: &mut App) {
     let initial_logs = task_manager::task_logs_snapshot(task_id.as_ref());
     cx.update_global(|state: &mut LauncherState, _cx| {
         if state.task_id.as_deref() == Some(task_id.as_ref()) {
-            if let Some(snapshot) = initial_snapshot {
+            if let Some(snapshot) = initial_snapshot.clone() {
                 state.apply_snapshot(snapshot);
             }
             state.apply_task_logs(initial_logs.logs, initial_logs.version);
         }
     });
+    if initial_snapshot.as_ref().is_some_and(|snapshot| {
+        snapshot.status.as_ref() == "error" && snapshot.stage == TaskStage::RESOLVING_RUNNER
+    }) {
+        refresh_runtime_after_launch_failure(task_id, cx);
+        return;
+    }
 
     cx.spawn({
         let task_id = task_id.clone();
@@ -345,6 +389,11 @@ fn spawn_launcher_snapshot_pump(task_id: Arc<str>, cx: &mut App) {
                     })?;
                 }
                 if terminal {
+                    if snapshot.status.as_ref() == "error"
+                        && snapshot.stage == TaskStage::RESOLVING_RUNNER
+                    {
+                        cx.update(|cx| refresh_runtime_after_launch_failure(task_id.clone(), cx))?;
+                    }
                     if snapshot.status.as_ref() == "completed" {
                         Timer::after(Duration::from_millis(900)).await;
                         let now = std::time::Instant::now();

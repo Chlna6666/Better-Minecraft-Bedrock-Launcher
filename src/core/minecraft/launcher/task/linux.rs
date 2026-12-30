@@ -725,7 +725,10 @@ async fn inject_bloader(exe_path: &Path, task_id: &str) -> Result<(), String> {
             .map_err(|error| format!("写入 BLoaderCrashLogger.exe 失败：{error}"))?;
         append_task_log(
             task_id,
-            format!("部署 BLoaderCrashLogger.exe：{}", crash_logger_path.display()),
+            format!(
+                "部署 BLoaderCrashLogger.exe：{}",
+                crash_logger_path.display()
+            ),
         );
     }
     if crate::core::inject::pe::is_file_patched(exe_path) {
@@ -757,17 +760,14 @@ async fn launch_game(
         .await
         .map_err(|error| format!("检测 Proton/Wine 任务失败：{error}"))??;
     if request.world_account.is_some() && !runner_supports_managed_xuser(runner.kind) {
-        return Err("当前运行器不支持按账号打开地图，请选择支持托管 Xbox 会话的 UMU / Proton-GDK 运行器".into());
+        return Err(
+            "当前运行器不支持按账号打开地图，请选择支持托管 Xbox 会话的 UMU / Proton-GDK 运行器"
+                .into(),
+        );
     }
     append_task_log(
         task_id,
         format!("使用 {:?}：{}", runner.kind, runner.executable.display()),
-    );
-    update_progress(
-        task_id,
-        ProgressUpdate::advance(1)
-            .total(LAUNCH_TOTAL_STEPS)
-            .stage(TaskStage::PREPARING_PREFIX),
     );
 
     let package_path = PathBuf::from(request.package_folder.as_ref());
@@ -788,17 +788,25 @@ async fn launch_game(
         );
     }
 
-    // Inject BLoader.dll into the game EXE, matching the Windows launcher.
-    // Without this, the Windows App Runtime bootstrapper fails to find
-    // runtime 1.8 and the game exits with code 3.
-    inject_bloader(&game_executable, task_id).await?;
-
+    // Confirm runtime compatibility before changing the instance or creating
+    // a prefix. This runs on the launch worker, never on the GPUI thread.
     crate::tasks::runtime::blocking::run_io({
         let runner = runner.clone();
         move || validate_proton_game_runtime(&runner)
     })
     .await
     .map_err(|error| format!("检查 Proton-GDK 兼容性任务失败：{error}"))??;
+    update_progress(
+        task_id,
+        ProgressUpdate::advance(1)
+            .total(LAUNCH_TOTAL_STEPS)
+            .stage(TaskStage::PREPARING_PREFIX),
+    );
+
+    // Inject BLoader.dll into the game EXE, matching the Windows launcher.
+    // Without this, the Windows App Runtime bootstrapper fails to find
+    // runtime 1.8 and the game exits with code 3.
+    inject_bloader(&game_executable, task_id).await?;
     let prefix_path = proton_prefix_path(request.folder_name.as_ref())?;
     tokio::fs::create_dir_all(&prefix_path)
         .await
@@ -852,14 +860,16 @@ async fn launch_game(
     // The Linux launcher owns the real DLL paths and one-time IPC secret.
     // Wine/Proton only sees the authenticated descriptor path, never its contents
     // in command-line arguments, and no shared DLL is copied into game/mods.
-    let version_config = crate::core::version::settings::read_version_config(
-        request.folder_name.to_string(),
-    ).await.unwrap_or_default();
+    let version_config =
+        crate::core::version::settings::read_version_config(request.folder_name.to_string())
+            .await
+            .unwrap_or_default();
     let virtual_mod_session = if version_config.disable_mod_loading {
         None
     } else {
         match super::super::virtual_mods::plan_for_launch(
-            request.folder_name.as_ref(), request.version.as_ref(),
+            request.folder_name.as_ref(),
+            request.version.as_ref(),
         ) {
             Ok(Some(plan)) => {
                 let wine_prefix = match runner.kind {
@@ -867,7 +877,9 @@ async fn launch_game(
                     RunnerKind::Proton | RunnerKind::Umu => proton_wine_prefix_path(&prefix_path),
                 };
                 match super::super::virtual_mods::prepare_linux(
-                    plan, request.version.to_string(), &wine_prefix,
+                    plan,
+                    request.version.to_string(),
+                    &wine_prefix,
                 ) {
                     Ok(session) => Some(session),
                     Err(error) => {
@@ -878,7 +890,10 @@ async fn launch_game(
             }
             Ok(None) => None,
             Err(error) => {
-                append_task_log(task_id, format!("Wine 虚拟 Mod 授权校验失败，已安全跳过：{error}"));
+                append_task_log(
+                    task_id,
+                    format!("Wine 虚拟 Mod 授权校验失败，已安全跳过：{error}"),
+                );
                 None
             }
         }
@@ -1039,7 +1054,10 @@ async fn launch_game(
     if let Some(session) = virtual_mod_session
         && let Err(error) = session.start()
     {
-        append_task_log(task_id, format!("Linux 虚拟 Mod IPC 未能建立，已跳过：{error}"));
+        append_task_log(
+            task_id,
+            format!("Linux 虚拟 Mod IPC 未能建立，已跳过：{error}"),
+        );
     }
     let mut child = command
         .spawn()
@@ -2813,4 +2831,3 @@ fn spawn_process_monitor(
 
 #[cfg(test)]
 mod tests;
-

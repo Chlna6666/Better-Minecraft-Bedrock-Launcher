@@ -166,7 +166,7 @@ fn task_list(
         .w_full()
         .gap(px(18.))
         .children(entries.into_iter().map(|(model, motion)| {
-            super::card::render(c, model, motion, compact, cx).into_any_element()
+            super::card::render(c, model, motion, compact, this.expanded_workflows.contains(&model.id), cx).into_any_element()
         }))
         .into_any_element()
 }

@@ -1,5 +1,6 @@
-use crate::downloads::manager::{DownloadOptions, DownloadRequest, DownloaderManager};
-use crate::result::CoreResult;
+mod assets;
+mod preflight;
+pub(crate) use preflight::{RuntimeComponent, RuntimeComponentStatus};
 use crate::tasks::TaskStage;
 use crate::tasks::task_manager::{
     ProgressUpdate, TaskFinishStatus, TaskOptions, append_task_log, create_task, finish_task,
@@ -33,6 +34,8 @@ struct RoundMcDevAsset {
     name: &'static str,
     url: &'static str,
     expected_size: u64,
+    id: u64,
+    sha256: &'static str,
     extraction_directory: &'static str,
 }
 
@@ -41,24 +44,32 @@ const ROUNDMCDEV_ASSETS: [RoundMcDevAsset; 4] = [
         name: "GameRunningFixKit.tar.gz",
         url: "https://github.com/RoundMCDev/ProtonGDK-Release/releases/download/Release10-32/GameRunningFixKit.tar.gz",
         expected_size: 11_643_764,
+        id: 494_223_004,
+        sha256: "0212081307bbe065cc8bd159b0f80d73943d4ea4a6acc7fda78d5cc3133170eb",
         extraction_directory: ".",
     },
     RoundMcDevAsset {
         name: "GDK-Proton-xuser.tar.gz",
         url: "https://github.com/RoundMCDev/ProtonGDK-Release/releases/download/Release10-32/GDK-Proton-xuser.tar.gz",
         expected_size: 862_210_941,
+        id: 495_841_108,
+        sha256: "481738ec668377d68207d8fdcc7b59db6d3178a0c23bf17dca5981f3f6d351cf",
         extraction_directory: "proton",
     },
     RoundMcDevAsset {
         name: "Proton-Launch-umu.tar.gz",
         url: "https://github.com/RoundMCDev/ProtonGDK-Release/releases/download/Release10-32/Proton-Launch-umu.tar.gz",
         expected_size: 289_719_588,
+        id: 494_222_464,
+        sha256: "818b74f80c1a7014b6932c16095e3a9d3601e42a75a3f92f64f376dce83231f2",
         extraction_directory: ".",
     },
     RoundMcDevAsset {
         name: "GamePatch.zip",
         url: "https://github.com/RoundMCDev/ProtonGDK-Release/releases/download/Release10-32/GamePatch.zip",
         expected_size: 2_459_214,
+        id: 495_672_724,
+        sha256: "8cba415339abc309f8b8b4c625a2dcd127dfa7320f57ddf97b7432a3d7849e77",
         extraction_directory: "GamePatch",
     },
 ];
@@ -72,6 +83,8 @@ struct GithubRelease {
 
 #[derive(Debug, serde::Deserialize)]
 struct GithubReleaseAsset {
+    id: u64,
+    digest: Option<String>,
     name: String,
     browser_download_url: String,
     size: u64,
@@ -89,7 +102,7 @@ struct ProtonGdkRunnerMetadata {
     asset_names: Vec<String>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum ProtonGdkSource {
     RoundMcDev,
     WeatherOs,
@@ -257,6 +270,7 @@ impl LinuxInstallPlan {
 
 #[derive(Clone, Debug)]
 pub(crate) struct LinuxRuntimeCheck {
+    pub(crate) components: Vec<RuntimeComponent>,
     pub(crate) runner: Option<Runner>,
     pub(crate) missing_reason: Option<Arc<str>>,
     pub(crate) distribution_name: Arc<str>,
@@ -284,62 +298,29 @@ pub(crate) fn check_linux_runtime() -> LinuxRuntimeCheck {
     } else {
         Arc::from(os_release.pretty_name.as_str())
     };
-    match resolve_proton_runner() {
-        Ok(runner) => match validate_proton_game_runtime(&runner) {
-            Ok(()) => LinuxRuntimeCheck {
-                distribution_name,
-                runner: Some(runner),
-                missing_reason: None,
-                install_plan: None,
-                manual_install_hint: Arc::from(""),
-            },
-            Err(reason) => {
-                let missing_i386_loader = reason.contains("/lib/ld-linux.so.2");
-                LinuxRuntimeCheck {
-                    runner: None,
-                    missing_reason: Some(Arc::from(reason)),
-                    install_plan: missing_i386_loader
-                        .then(|| plan_i386_glibc_install(&os_release, distribution_name.clone()))
-                        .flatten(),
-                    distribution_name,
-                    manual_install_hint: if missing_i386_loader {
-                        Arc::from(
-                            "GDK-Proton 的游戏 runner 需要 32 位 glibc。可授权系统包管理器安装，或手动安装后重新检测。",
-                        )
-                    } else {
-                        Arc::from(
-                            "请前往 Proton-GDK 设置页安装并选择 RoundMCDev 版本，不要为此错误授权安装系统软件包。",
-                        )
-                    },
-                }
-            }
-        },
-        Err(reason) => LinuxRuntimeCheck {
-            runner: None,
-            missing_reason: Some(Arc::from(reason)),
-            distribution_name,
-            install_plan: None,
-            manual_install_hint: Arc::from(
-                "请前往 Proton-GDK 设置页安装或管理运行环境；安装过程不需要管理员权限。",
-            ),
+    let inspection = preflight::inspect(resolve_runner());
+    let install_plan = inspection.missing_i386_loader
+        .then(|| plan_i386_glibc_install(&os_release, distribution_name.clone()))
+        .flatten();
+    LinuxRuntimeCheck {
+        components: inspection.components,
+        runner: inspection.runner,
+        missing_reason: inspection.reason.map(Arc::from),
+        distribution_name,
+        install_plan,
+        manual_install_hint: if inspection.missing_i386_loader {
+            Arc::from(t!("LinuxRuntime.i386_hint").as_ref())
+        } else {
+            Arc::from(t!("LinuxRuntime.runner_hint").as_ref())
         },
     }
 }
 
 pub(crate) fn validate_proton_game_runtime(runner: &Runner) -> Result<(), String> {
     if runner.kind == RunnerKind::Wine {
-        return Ok(());
+        return Ok(()); // Non-GDK call sites may deliberately select plain Wine.
     }
-    let Some(proton_root) = runner_runtime_root(runner) else {
-        return Ok(());
-    };
-    if proton_root.join("files/bin/wine").is_file() && !Path::new("/lib/ld-linux.so.2").is_file() {
-        return Err(
-            "已安装 Proton-GDK，但系统缺少 32 位 glibc 加载器 /lib/ld-linux.so.2；Minecraft GDK 不能使用简化的 WoW64 模式启动"
-                .to_string(),
-        );
-    }
-    Ok(())
+    preflight::validate(runner)
 }
 
 pub(crate) fn resolve_proton_runner() -> Result<Runner, String> {
@@ -380,6 +361,14 @@ fn find_bundle_root_for_path(path: &Path) -> Option<PathBuf> {
 }
 
 pub(crate) fn start_proton_gdk_install_latest(source: ProtonGdkSource) -> String {
+    // Double-clicks and multiple settings windows must share one install and staging tree.
+    static ACTIVE: std::sync::Mutex<Option<std::collections::HashMap<ProtonGdkSource, String>>> =
+        std::sync::Mutex::new(None);
+    let mut guard = ACTIVE.lock().unwrap_or_else(|error| error.into_inner());
+    let installs = guard.get_or_insert_with(Default::default);
+    if let Some(task) = installs.get(&source) {
+        return task.clone();
+    }
     let release_label = match source {
         ProtonGdkSource::RoundMcDev => ROUNDMCDEV_RELEASE_TAG,
         ProtonGdkSource::WeatherOs | ProtonGdkSource::LukasPah => "latest",
@@ -389,7 +378,8 @@ pub(crate) fn start_proton_gdk_install_latest(source: ProtonGdkSource) -> String
             t!("TaskTitle.install_proton_gdk").to_string(),
             TaskStage::RESOLVING_PROTON_GDK,
         )
-        .detail(format!("{} · {release_label}", source.repository())),
+        .detail(format!("{} · {release_label}", source.repository()))
+        .kind(crate::tasks::task_manager::TaskType::Workflow),
     )
     .expect("task id must be unique");
     if source == ProtonGdkSource::RoundMcDev {
@@ -406,6 +396,9 @@ pub(crate) fn start_proton_gdk_install_latest(source: ProtonGdkSource) -> String
         set_task_message(&task_id, Some("正在获取可安装版本".to_string()));
     }
 
+    crate::tasks::task_manager::register_cooperative_cancel(task_id.clone());
+    installs.insert(source, task_id.clone());
+    drop(guard);
     let worker_task_id = task_id.clone();
     if let Err(error) = crate::tasks::runtime::spawn_io(async move {
         match install_latest_proton_gdk(source, &worker_task_id).await {
@@ -414,12 +407,20 @@ pub(crate) fn start_proton_gdk_install_latest(source: ProtonGdkSource) -> String
                 TaskFinishStatus::Completed,
                 Some(format!("Proton-GDK 已安装到 {}", install_path.display())),
             ),
+            Err(_) if crate::tasks::task_manager::is_cancelled(&worker_task_id) =>
+                finish_task(&worker_task_id, TaskFinishStatus::Cancelled, None),
             Err(error) => {
                 append_task_log(&worker_task_id, format!("安装失败：{error}"));
                 finish_task(&worker_task_id, TaskFinishStatus::Error, Some(error));
             }
         }
+        if let Some(map) = ACTIVE.lock().unwrap_or_else(|error| error.into_inner()).as_mut() {
+            map.remove(&source);
+        }
     }) {
+        if let Some(map) = ACTIVE.lock().unwrap_or_else(|error| error.into_inner()).as_mut() {
+            map.remove(&source);
+        }
         finish_task(
             &task_id,
             TaskFinishStatus::Error,
@@ -433,15 +434,14 @@ async fn install_latest_proton_gdk(
     source: ProtonGdkSource,
     task_id: &str,
 ) -> Result<PathBuf, String> {
-    let client = reqwest::Client::builder()
-        .user_agent("BMCBL-Proton-GDK")
-        .build()
-        .map_err(|error| format!("创建 GitHub 客户端失败：{error}"))?;
+    let client = crate::http::proxy::clients::download_client()
+        .map_err(|error| format!("创建下载客户端失败：{error}"))?;
     if source == ProtonGdkSource::RoundMcDev {
         return install_roundmcdev_bundle(&client, task_id).await;
     }
 
     let release = crate::github::api_request(&client, source.latest_release_api())
+        .timeout(std::time::Duration::from_secs(15))
         .send()
         .await
         .map_err(|error| format!("获取 Proton-GDK 版本失败：{error}"))?
@@ -450,6 +450,9 @@ async fn install_latest_proton_gdk(
         .json::<GithubRelease>()
         .await
         .map_err(|error| format!("解析 Proton-GDK 版本失败：{error}"))?;
+    if crate::tasks::task_manager::is_cancelled(task_id) {
+        return Err("Cancelled".into());
+    }
     let asset = release
         .assets
         .iter()
@@ -496,16 +499,18 @@ async fn install_latest_proton_gdk(
     tokio::fs::create_dir_all(&download_dir)
         .await
         .map_err(|error| format!("创建 Proton-GDK 下载目录失败：{error}"))?;
-    let archive_path = download_dir.join(&asset.name);
-    download_proton_gdk_asset(
-        &client,
-        &asset.name,
-        &asset.browser_download_url,
-        asset.size,
-        &archive_path,
-        task_id,
-    )
-    .await?;
+    let digest = asset.digest.as_deref().and_then(|s| s.strip_prefix("sha256:"))
+        .filter(|s| crate::downloads::verified::valid_sha256(s))
+        .ok_or_else(|| format!("GitHub release does not provide a valid SHA-256 for {}", asset.name))?;
+    // Release labels and filenames are network input, not filesystem paths.
+    if !assets::safe_filename(&asset.name) || !assets::release_url(&asset.browser_download_url, source) {
+        return Err("Invalid GitHub release asset".into());
+    }
+    let archive_path = download_dir.join(digest).join(&asset.name);
+    assets::download(&client, source, task_id, &[assets::Asset {
+        name: &asset.name, url: &asset.browser_download_url, id: asset.id,
+        size: asset.size, sha256: digest, path: archive_path.clone(),
+    }]).await?;
 
     let staging_path = file_ops::runners_dir().join(format!(
         ".{version_name}.installing-{}",
@@ -547,6 +552,10 @@ async fn install_latest_proton_gdk(
             return Err(format!("无法启动 tar：{error}"));
         }
     };
+    if crate::tasks::task_manager::is_cancelled(task_id) {
+        let _ = tokio::fs::remove_dir_all(&staging_path).await;
+        return Err("Cancelled".into());
+    }
     if !output.status.success() {
         let error = String::from_utf8_lossy(&output.stderr);
         if let Err(cleanup_error) = tokio::fs::remove_dir_all(&staging_path).await {
@@ -622,20 +631,12 @@ async fn install_roundmcdev_bundle(
         .await
         .map_err(|error| format!("创建 RoundMCDev 下载目录失败：{error}"))?;
 
-    let mut archive_paths = Vec::with_capacity(ROUNDMCDEV_ASSETS.len());
-    for asset in ROUNDMCDEV_ASSETS {
-        let archive_path = download_dir.join(asset.name);
-        download_proton_gdk_asset(
-            client,
-            asset.name,
-            asset.url,
-            asset.expected_size,
-            &archive_path,
-            task_id,
-        )
-        .await?;
-        archive_paths.push((asset, archive_path));
-    }
+    let transfers = ROUNDMCDEV_ASSETS.map(|asset| assets::Asset {
+        name: asset.name, url: asset.url, id: asset.id, size: asset.expected_size,
+        sha256: asset.sha256, path: download_dir.join(asset.name),
+    });
+    assets::download(client, source, task_id, &transfers).await?;
+    let archive_paths = ROUNDMCDEV_ASSETS.into_iter().zip(transfers.map(|a| a.path));
 
     let staging_path = file_ops::runners_dir().join(format!(
         ".{version_name}.installing-{}",
@@ -655,6 +656,10 @@ async fn install_roundmcdev_bundle(
         ProgressUpdate::advance(0).stage(TaskStage::EXTRACTING_PROTON_GDK),
     );
     for (asset, archive_path) in archive_paths {
+        if crate::tasks::task_manager::is_cancelled(task_id) {
+            let _ = tokio::fs::remove_dir_all(&staging_path).await;
+            return Err("Cancelled".into());
+        }
         let extraction_directory = if asset.extraction_directory == "." {
             staging_path.clone()
         } else {
@@ -676,6 +681,10 @@ async fn install_roundmcdev_bundle(
         extract_roundmcdev_asset(&archive_path, &extraction_directory, asset.name).await?;
     }
 
+    if crate::tasks::task_manager::is_cancelled(task_id) {
+        let _ = tokio::fs::remove_dir_all(&staging_path).await;
+        return Err("Cancelled".into());
+    }
     if !roundmcdev_bundle_is_complete(&staging_path) {
         tokio::fs::remove_dir_all(&staging_path)
             .await
@@ -876,74 +885,6 @@ async fn write_proton_gdk_metadata(
     tokio::fs::write(install_path.join(PROTON_GDK_METADATA_FILE), contents)
         .await
         .map_err(|error| format!("保存 Proton-GDK 安装记录失败：{error}"))
-}
-
-async fn download_proton_gdk_asset(
-    client: &reqwest::Client,
-    asset_name: &str,
-    asset_url: &str,
-    expected_size: u64,
-    archive_path: &Path,
-    task_id: &str,
-) -> Result<(), String> {
-    if expected_size > 0
-        && tokio::fs::metadata(archive_path)
-            .await
-            .is_ok_and(|metadata| metadata.len() == expected_size)
-    {
-        update_progress(
-            task_id,
-            ProgressUpdate::advance(expected_size)
-                .total(expected_size)
-                .stage(TaskStage::DOWNLOADING_PROTON_GDK),
-        );
-        set_task_message(task_id, Some(format!("使用缓存 {}", asset_name)));
-        append_task_log(task_id, format!("使用缓存：{}", archive_path.display()));
-        append_task_log(task_id, format!("资源 {asset_name} 已准备完成"));
-        return Ok(());
-    }
-
-    update_progress(
-        task_id,
-        ProgressUpdate::advance(0)
-            .total(expected_size)
-            // Expected sizes of 0 mean "unknown"; reset_progress below clears the bound.
-            .stage(TaskStage::DOWNLOADING_PROTON_GDK),
-    );
-    set_task_message(task_id, Some(format!("正在下载 {asset_name}")));
-    append_task_log(task_id, format!("下载：{asset_url}"));
-
-    let manager = DownloaderManager::with_client(client.clone());
-    let options = DownloadOptions::default();
-    let urls = crate::github::configured_download_urls(asset_url)?;
-    let request = DownloadRequest::new(task_id, urls, archive_path.to_path_buf()).options(options);
-    let result = manager
-        .download(&request)
-        .await
-        .map_err(|error| format!("下载 Proton-GDK 失败：{error:?}"))?;
-
-    match result {
-        CoreResult::Success(path) => {
-            if expected_size > 0 {
-                let actual_size = tokio::fs::metadata(&path)
-                    .await
-                    .map_err(|error| format!("读取 {asset_name} 下载文件大小失败：{error}"))?
-                    .len();
-                if actual_size != expected_size {
-                    return Err(format!(
-                        "{asset_name} 下载大小不匹配：期望 {expected_size} 字节，实际 {actual_size} 字节"
-                    ));
-                }
-            }
-            append_task_log(
-                task_id,
-                format!("资源 {asset_name} 下载完成：{}", path.display()),
-            );
-            Ok(())
-        }
-        CoreResult::Cancelled => Err("下载已取消".to_string()),
-        CoreResult::Error(error) => Err(format!("下载 Proton-GDK 失败：{error:?}")),
-    }
 }
 
 async fn extract_roundmcdev_asset(

@@ -8,6 +8,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 mod data;
+#[cfg(test)]
+mod disclosure_tests;
 mod render;
 pub(crate) use render::preview_task_details;
 
@@ -26,6 +28,7 @@ pub struct TasksPageView {
     _subscriptions: Vec<Subscription>,
     confirm_dialog: Option<TaskConfirmDialog>,
     details_task: Option<Arc<str>>,
+    expanded_workflows: HashSet<Arc<str>>,
     task_snapshots: HashMap<Arc<str>, Arc<TaskSnapshot>>,
     dismissed_completed: HashMap<Arc<str>, u64>,
     render_model: TasksPageRenderModel,
@@ -539,7 +542,24 @@ fn build_render_model_from_snapshots(
                     .iter()
                     .find(|child| !is_terminal_task_status(child.status.as_ref()))
             });
-        if let Some(child) = mirrored {
+        // A multi-file runtime package reports actual bytes across all files, not
+        // the percentage of whichever sibling last updated.
+        let transfer_bytes = by_parent.get(&snapshot.id).and_then(|children| {
+            if snapshot.stage != TaskStage::DOWNLOADING_PROTON_GDK || children.is_empty() {
+                return None;
+            }
+            children.iter().try_fold((0u64, 0u64), |(done, total), child| {
+                let size = child.total.filter(|n| *n > 0)?;
+                Some((done.checked_add(child.done.min(size))?, total.checked_add(size)?))
+            })
+        });
+        if let Some((done, total)) = transfer_bytes {
+            let percent = 100.0 * done as f64 / total as f64;
+            model.done = done;
+            model.total = Some(total);
+            model.percent = Some(percent);
+            model.percent_basis_points = Some((percent * 100.0).round() as u16);
+        } else if let Some(child) = mirrored {
             if child.percent.is_some() {
                 model.percent = child.percent;
                 model.percent_basis_points = model
@@ -590,6 +610,7 @@ impl TasksPageView {
 
     pub(super) fn refresh_task_snapshots(&mut self) {
         self.task_snapshots = task_manager::snapshot_arcs_map();
+        self.expanded_workflows.retain(|id| self.task_snapshots.contains_key(id));
         self.dismissed_completed.retain(|id, sequence| {
             self.task_snapshots.get(id).is_some_and(|snapshot| {
                 is_clearable_completion(snapshot) && snapshot.sequence == *sequence
@@ -860,6 +881,28 @@ mod tests {
             task_type: task_manager::TaskType::Operation,
             generic_title: false,
         };
+        // The tiny finished archive must not make a large pending archive appear 100%.
+        let mut parent = task.clone();
+        parent.id = "bundle".into();
+        parent.stage = TaskStage::DOWNLOADING_PROTON_GDK;
+        parent.task_type = task_manager::TaskType::Workflow;
+        let mut small = task.clone();
+        small.id = "small".into();
+        small.parent_id = Some(parent.id.clone());
+        small.status = "completed".into();
+        small.done = 10;
+        small.total = Some(10);
+        let mut large = small.clone();
+        large.id = "large".into();
+        large.status = "running".into();
+        large.done = 20;
+        large.total = Some(90);
+        let grouped = build_render_model_from_snapshots(
+            [parent, small, large].map(Arc::new), TaskFilter::All,
+        );
+        assert_eq!(grouped.active.len(), 1);
+        assert_eq!(grouped.active[0].children.len(), 2);
+        assert_eq!(grouped.active[0].percent, Some(30.0));
         let empty = build_render_model_from_snapshots([], TaskFilter::Paused);
         let model = |task: &TaskSnapshot, filter| {
             build_render_model_from_snapshots([Arc::new(task.clone())], filter)
