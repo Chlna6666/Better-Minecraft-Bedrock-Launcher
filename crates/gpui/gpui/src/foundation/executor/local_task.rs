@@ -57,16 +57,29 @@ where
         type Output = F::Output;
 
         fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-            assert!(
-                self.id == thread_id(),
-                "local task polled by a thread that didn't spawn it. Task spawned at {}",
-                self.location
-            );
             #[cfg(feature = "profiler")]
-            let _profile = crate::diagnostics::foreground_profiler::ForegroundWorkSpan::task_poll(
-                self.as_ref().get_ref().location,
-            );
-            unsafe { self.map_unchecked_mut(|c| &mut *c.inner).poll(cx) }
+            let mut _profile = None;
+            // Project first: Pin::deref would borrow the whole suspended future
+            // before projecting its inner field. See async-task #113.
+            let inner = unsafe {
+                self.map_unchecked_mut(|this| {
+                    assert!(
+                        this.id == thread_id(),
+                        "local task polled by a thread that didn't spawn it. Task spawned at {}",
+                        this.location
+                    );
+                    #[cfg(feature = "profiler")]
+                    {
+                        _profile = Some(
+                            crate::diagnostics::foreground_profiler::ForegroundWorkSpan::task_poll(
+                                this.location,
+                            ),
+                        );
+                    }
+                    &mut *this.inner
+                })
+            };
+            inner.poll(cx)
         }
     }
 
@@ -78,4 +91,64 @@ where
     };
 
     unsafe { async_task::spawn_unchecked(future, schedule) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{future::poll_fn, sync::mpsc};
+
+    #[test]
+    fn local_task_mutable_borrow_survives_yield() {
+        let (sender, receiver) = mpsc::channel();
+        let (runnable, task) = spawn_local_tracked(
+            async {
+                let mut value = 1;
+                let borrowed = &mut value;
+                let mut yielded = false;
+                poll_fn(move |cx| {
+                    if yielded {
+                        Poll::Ready(())
+                    } else {
+                        yielded = true;
+                        cx.waker().wake_by_ref();
+                        Poll::Pending
+                    }
+                })
+                .await;
+                *borrowed += 1;
+                value
+            },
+            move |runnable| sender.send(runnable).expect("schedule local task"),
+        );
+
+        assert!(runnable.run());
+        assert!(!receiver.try_recv().expect("reschedule local task").run());
+        assert_eq!(futures::executor::block_on(task), 2);
+    }
+
+    #[test]
+    fn local_task_cloned_waker_keeps_identity() {
+        let (sender, receiver) = mpsc::channel();
+        let mut previous: Option<std::task::Waker> = None;
+        let (runnable, task) = spawn_local_tracked(
+            poll_fn(move |cx| {
+                let cloned = cx.waker().clone();
+                assert!(cx.waker().will_wake(&cloned));
+                if let Some(previous) = previous.take() {
+                    assert!(cx.waker().will_wake(&previous));
+                    Poll::Ready(())
+                } else {
+                    previous = Some(cloned);
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+            }),
+            move |runnable| sender.send(runnable).expect("schedule local task"),
+        );
+
+        assert!(runnable.run());
+        assert!(!receiver.try_recv().expect("reschedule local task").run());
+        futures::executor::block_on(task);
+    }
 }
