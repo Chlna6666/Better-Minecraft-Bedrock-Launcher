@@ -357,7 +357,7 @@ pub(crate) async fn download(
         return Ok(());
     }
     let part = sidecar(path, &format!(".{expected_sha256}.part"))?;
-    let mut failures = Vec::new();
+    let mut failures: Vec<(String, u32)> = Vec::new();
     for source in sources {
         let origin = source.host_str().unwrap_or("未知来源");
         for attempt in 0..ATTEMPTS {
@@ -425,7 +425,12 @@ pub(crate) async fn download(
                 Ok(()) => ("下载尚未完成".into(), true),
             };
             tracing::warn!(source = origin, attempt = attempt + 1, reason = %reason, "校验下载未完成");
-            failures.push(format!("{origin}: {reason}"));
+            let failure = format!("{origin}: {reason}");
+            if let Some((_, count)) = failures.iter_mut().find(|(entry, _)| *entry == failure) {
+                *count += 1;
+            } else {
+                failures.push((failure, 1));
+            }
             if !retryable {
                 break;
             }
@@ -437,7 +442,18 @@ pub(crate) async fn download(
             }
         }
     }
-    Err(format!("下载来源均未完成：{}", failures.join("；")))
+    let summary = failures
+        .into_iter()
+        .map(|(reason, count)| {
+            if count > 1 {
+                format!("{reason} ×{count}")
+            } else {
+                reason
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("；");
+    Err(format!("下载来源均未完成：{summary}"))
 }
 
 #[cfg(test)]
