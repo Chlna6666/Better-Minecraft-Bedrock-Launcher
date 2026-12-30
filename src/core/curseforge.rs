@@ -3,6 +3,7 @@ pub(crate) mod export;
 pub mod install;
 pub mod queries;
 pub(crate) mod thumbnails;
+mod versions;
 
 use crate::config::settings::{CurseForgeSource, read};
 use reqwest::Client;
@@ -178,7 +179,7 @@ impl CurseForgeClient {
         if mirror_request && mirror_in_cooldown() {
             return Err(FetchError::cooldown());
         }
-        let attempts = if mirror_request { 1 } else { CURSEFORGE_API_MAX_ATTEMPTS };
+        let attempts = if mirror_request || versions::is_catalog_url(&url) { 1 } else { CURSEFORGE_API_MAX_ATTEMPTS };
         match self.fetch(url, attempts, mirror_request).await {
             Ok(body) => {
                 let parsed = serde_json::from_slice::<T>(&body)
@@ -232,7 +233,7 @@ impl CurseForgeClient {
                 }
                 return;
             }
-            let attempts = if mirror_request { 1 } else { CURSEFORGE_API_MAX_ATTEMPTS };
+            let attempts = if mirror_request || versions::is_catalog_url(&url) { 1 } else { CURSEFORGE_API_MAX_ATTEMPTS };
             let fetched = client.fetch(url.clone(), attempts, mirror_request).await
                 .and_then(|body| {
                     serde_json::from_slice::<T>(&body)
@@ -291,7 +292,7 @@ impl CurseForgeClient {
             if let Some(key) = self.credential_for(&url) {
                 request = request.header("x-api-key", key);
             }
-            if mirror_request {
+            if mirror_request || versions::is_catalog_url(&url) {
                 // The official fallback should not wait for three full 20s
                 // timeouts on an unreachable mirror.
                 request = request.timeout(MIRROR_REQUEST_TIMEOUT);
@@ -319,6 +320,8 @@ impl CurseForgeClient {
                         retryable: should_retry_status(status),
                         fallback_allowed: should_fallback_status(status),
                         mirror_health_failure: should_open_mirror_circuit(status),
+                        status: Some(status),
+                        invalid_response: false,
                     });
                 }
                 Err(error) => {
@@ -346,51 +349,6 @@ impl CurseForgeClient {
         url.query_pairs_mut().append_pair("gameId", &GAME_ID.to_string());
         let response = self.get::<GetCategoriesResponse>(url).await?;
         Ok(response.data)
-    }
-
-    pub async fn fetch_game_versions(&self) -> Result<Vec<String>, String> {
-        let url_primary = Url::parse(&format!("{}/games/{}/versions", self.base_v2, GAME_ID))
-            .map_err(|e| e.to_string())?;
-        let response = match self.get::<GetVersionsV2Response>(url_primary).await {
-            Ok(response) => response,
-            Err(err) => {
-                // Some mirrors omit v2 versions entirely. We already tried the
-                // official fallback when mirror mode is selected; allow browsing
-                // without a version filter if the mirror route was missing.
-                // Custom sources remain pinned to their configured host.
-                if err.starts_with("API Error: Status 404")
-                    || err.contains("镜像失败（API Error: Status 404")
-                {
-                    return Ok(Vec::new());
-                }
-                return Err(err);
-            }
-        };
-
-        let mut versions: Vec<String> = response
-            .data
-            .into_iter()
-            .flat_map(|v| v.versions)
-            .filter_map(|val| {
-                if let Some(s) = val.as_str() {
-                    return Some(s.to_string());
-                }
-                if let Some(obj) = val.as_object() {
-                    if let Some(s) = obj.get("name").and_then(|v| v.as_str()) {
-                        return Some(s.to_string());
-                    }
-                    if let Some(s) = obj.get("versionString").and_then(|v| v.as_str()) {
-                        return Some(s.to_string());
-                    }
-                }
-                None
-            })
-            .collect();
-
-        versions.sort();
-        versions.dedup();
-        versions.sort_by(|a, b| version_compare(b, a));
-        Ok(versions)
     }
 
     pub async fn search_mods(&self, query: SearchModsQuery) -> Result<SearchResponse, String> {
@@ -522,6 +480,8 @@ struct FetchError {
     retryable: bool,
     fallback_allowed: bool,
     mirror_health_failure: bool,
+    status: Option<reqwest::StatusCode>,
+    invalid_response: bool,
 }
 
 impl FetchError {
@@ -531,6 +491,8 @@ impl FetchError {
             retryable: true,
             fallback_allowed: true,
             mirror_health_failure: true,
+            status: None,
+            invalid_response: false,
         }
     }
 
@@ -540,6 +502,8 @@ impl FetchError {
             retryable: false,
             fallback_allowed: true,
             mirror_health_failure: true,
+            status: None,
+            invalid_response: true,
         }
     }
 
@@ -549,6 +513,8 @@ impl FetchError {
             retryable: false,
             fallback_allowed: true,
             mirror_health_failure: false,
+            status: None,
+            invalid_response: false,
         }
     }
 }
@@ -1034,17 +1000,4 @@ struct GetStringResponse {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 struct GetCategoriesResponse {
     pub data: Vec<Category>,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-struct GetVersionsV2Response {
-    pub data: Vec<GameVersionTypeV2>,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct GameVersionTypeV2 {
-    #[serde(rename = "type")]
-    pub type_id: i32,
-    #[serde(default)]
-    pub versions: Vec<serde_json::Value>,
 }

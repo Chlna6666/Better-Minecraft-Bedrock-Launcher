@@ -1167,6 +1167,7 @@ impl MainWindowView {
     }
 
     fn ensure_curseforge_loaded(&mut self, cx: &mut Context<Self>) {
+        crate::ui::views::download::curseforge::ensure_versions_loaded(cx, false);
         let (loaded, loading, has_error) = cx.read_global(
             |s: &crate::ui::views::download::state::DownloadPageState, _cx| {
                 (
@@ -1217,55 +1218,14 @@ impl MainWindowView {
             entries.sort_by_key(|entry| entry.id);
             Ok::<_, anyhow::Error>(entries)
         });
-        let versions_task = gpui_tokio::Tokio::spawn_result(cx, async move {
-            let client =
-                crate::core::curseforge::CurseForgeClient::new().map_err(anyhow::Error::msg)?;
-            let versions = client
-                .fetch_game_versions()
-                .await
-                .map_err(anyhow::Error::msg)?;
-            Ok::<_, anyhow::Error>(
-                versions
-                    .into_iter()
-                    .map(SharedString::from)
-                    .collect::<Vec<_>>(),
-            )
-        });
-
         let download_page_view = self.download_page_view.as_ref().map(Entity::downgrade);
         let curseforge_view_epoch = cx
             .global::<crate::ui::views::download::state::DownloadPageState>()
             .curseforge_view_epoch;
         cx.spawn(async move |_this, cx| {
             let categories = categories_task.await;
-            let category_status = match categories {
-                Ok(entries) => {
-                    let applied = cx.update_global(
-                        |s: &mut crate::ui::views::download::state::DownloadPageState, _cx| {
-                            if s.curseforge_view_epoch != curseforge_view_epoch
-                                || s.curseforge_metadata_request_id != request_id
-                            {
-                                return false;
-                            }
-                            s.curseforge_categories = entries;
-                            s.curseforge_categories_revision =
-                                s.curseforge_categories_revision.wrapping_add(1);
-                            true
-                        },
-                    )?;
-                    if !applied {
-                        return Ok(());
-                    }
-                    Ok(())
-                }
-                Err(error) => Err(error),
-            };
-            let (versions, error) = match versions_task.await {
-                Ok(versions) => (Some(versions), category_status.err()),
-                Err(error) => (None, Some(error)),
-            };
-            // Versions and categories are independent. A failure on either
-            // route must not discard a valid snapshot returned by the other.
+            // Category errors are independent from the version filter and
+            // must not discard an available snapshot of the other catalog.
             match cx.update_global(
                 |s: &mut crate::ui::views::download::state::DownloadPageState, _cx| {
                     if s.curseforge_view_epoch != curseforge_view_epoch
@@ -1273,12 +1233,19 @@ impl MainWindowView {
                     {
                         return false;
                     }
-                    if let Some(versions) = versions {
-                        s.curseforge_versions = versions;
-                    }
-                    s.curseforge_loaded = error.is_none();
+                    s.curseforge_loaded = categories.is_ok();
                     s.curseforge_loading = false;
-                    s.curseforge_error = error.map(|error| SharedString::from(error.to_string()));
+                    match categories {
+                        Ok(entries) => {
+                            s.curseforge_categories = entries;
+                            s.curseforge_categories_revision =
+                                s.curseforge_categories_revision.wrapping_add(1);
+                            s.curseforge_error = None;
+                        }
+                        Err(error) => {
+                            s.curseforge_error = Some(error.to_string().into());
+                        }
+                    }
                     true
                 },
             ) {

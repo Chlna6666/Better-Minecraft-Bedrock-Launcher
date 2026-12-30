@@ -28,6 +28,8 @@ mod modals;
 mod preview;
 mod results_state;
 mod page_cache;
+mod versions;
+pub(crate) use versions::ensure_versions_loaded;
 pub(super) use page_cache::PageCache;
 mod share_actions;
 
@@ -41,7 +43,7 @@ pub(crate) fn on_api_source_changed(cx: &mut App) {
         state.curseforge_error = None;
         state.curseforge_categories.clear();
         state.curseforge_categories_revision = state.curseforge_categories_revision.wrapping_add(1);
-        state.curseforge_versions.clear();
+        state.reset_curseforge_versions();
         state.curseforge_selected_root_id = None;
         state.curseforge_selected_sub_id = None;
         state.curseforge_selected_game_version = SharedString::from("");
@@ -713,7 +715,7 @@ pub(super) fn cf_popup(
     change: impl Fn(usize, &mut Window, &mut App) + 'static,
 ) -> Dropdown {
     let c = c.system_actions();
-    let filtered = selected != 0;
+    let filtered = selected != 0 && selected != usize::MAX;
     Dropdown::with_trigger(
         id, &c, max_width, px(super::toolbar::CONTROL_HEIGHT - 4.),
         label, options, selected, enabled,

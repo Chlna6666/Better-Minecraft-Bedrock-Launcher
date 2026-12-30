@@ -214,6 +214,8 @@ pub(crate) fn select_tab(tab: DownloadTab, window: &mut Window, cx: &mut App) {
                         s.curseforge_last_query_key = SharedString::default();
                     }
                 });
+                // Revalidate cached metadata on each intentional return to CF.
+                super::curseforge::ensure_versions_loaded(cx, true);
                 super::curseforge::ensure_results_loaded(cx);
             }
             DownloadTab::Mod => {
@@ -455,73 +457,8 @@ fn render_toolbar_controls(
             actions = actions.child(cdn);
         }
         DownloadTab::ResourcePack => {
-            let version_enabled = !state.curseforge_versions.is_empty();
             let sort_enabled = state.curseforge_loaded || !state.curseforge_mods.is_empty();
-
-            let mut version_options: Vec<DropdownOption> =
-                Vec::with_capacity(1 + state.curseforge_versions.len());
-            version_options.push(DropdownOption::from(t!("common.all_versions")));
-            for v in &state.curseforge_versions {
-                version_options.push(DropdownOption::from(v.clone()));
-            }
-
-            let version_label = if !version_enabled {
-                if state.curseforge_loading {
-                    t!("common.loading")
-                } else {
-                    t!("CurseForge.version_filter_unavailable")
-                }
-            } else if state.curseforge_selected_game_version.trim().is_empty() {
-                t!("DownloadPage.tab_game")
-            } else {
-                state.curseforge_selected_game_version.clone()
-            };
-
-            let selected_version_index = if state.curseforge_selected_game_version.trim().is_empty()
-            {
-                0usize
-            } else {
-                state
-                    .curseforge_versions
-                    .iter()
-                    .position(|v| v.as_ref() == state.curseforge_selected_game_version.as_ref())
-                    .map(|ix| ix + 1)
-                    .unwrap_or(0)
-            };
-
-            let version_select = super::curseforge::cf_popup(
-                "download-cf-version",
-                colors,
-                px(RESOURCE_VERSION_WIDTH),
-                version_label,
-                version_options,
-                selected_version_index,
-                version_enabled,
-                false,
-                move |ix, _window, cx| {
-                    let version = if ix == 0 {
-                        SharedString::from("")
-                    } else {
-                        cx.read_global(|s: &DownloadPageState, _cx| {
-                            s.curseforge_versions
-                                .get(ix.saturating_sub(1))
-                                .cloned()
-                                .unwrap_or_else(|| SharedString::from(""))
-                        })
-                    };
-                    cx.update_global(|s: &mut DownloadPageState, cx| {
-                        crate::ui::views::download::curseforge::apply_query_change(s, cx, |s| {
-                            if s.curseforge_selected_game_version.as_ref() == version.as_ref() {
-                                return false;
-                            }
-                            s.curseforge_selected_game_version = version;
-                            s.curseforge_page_index = 0;
-                            true
-                        });
-                    });
-                    crate::ui::views::download::curseforge::ensure_results_loaded(cx);
-                },
-            );
+            let version_select = version_picker(colors, state);
 
             let sort_options = vec![
                 DropdownOption::from(t!("CurseForge.sort_featured")),
@@ -633,6 +570,87 @@ fn render_toolbar_controls(
         .child(search)
         .child(filters.max_w_full())
         .child(auxiliary)
+}
+
+/// A failed metadata request must not disable the whole resource browser.
+/// Keep the shared pop-up and offer explicit recovery without changing settings.
+fn version_picker(colors: &ThemeColors, state: &DownloadPageState) -> Dropdown {
+    if state.curseforge_versions.is_empty() {
+        let error = (!state.curseforge_versions_loading).then_some(state.curseforge_versions_error.as_ref()).flatten();
+        if let Some(error) = error {
+            return super::curseforge::cf_popup(
+                "download-cf-version", colors, px(RESOURCE_VERSION_WIDTH),
+                t!("CurseForge.version_filter_unavailable"),
+                vec![
+                    DropdownOption {
+                        label: t!("CurseForge.version_filter_retry"),
+                        detail: Some(error.clone()),
+                    },
+                    DropdownOption {
+                        label: t!("CurseForge.version_filter_source_settings"),
+                        detail: Some(t!("CurseForge.version_filter_source_hint")),
+                    },
+                ],
+                usize::MAX, true, false,
+                |index, _, cx| {
+                    match index {
+                        0 => super::curseforge::ensure_versions_loaded(cx, true),
+                        1 => crate::ui::views::settings::open_download_preferences(cx),
+                        _ => {}
+                    }
+                },
+            );
+        }
+        // Also covers the frame before the asynchronous metadata task starts.
+        return super::curseforge::cf_popup(
+            "download-cf-version", colors, px(RESOURCE_VERSION_WIDTH),
+            t!("common.loading"), Vec::new(), usize::MAX, false, false,
+            |_, _, _| {},
+        );
+    }
+
+    let versions = state.curseforge_versions.clone();
+    let epoch = state.curseforge_view_epoch;
+    let options = std::iter::once(DropdownOption::from(t!("common.all_versions")))
+        .chain(versions.iter().cloned().map(DropdownOption::from))
+        .collect();
+    let selected = versions.iter()
+        .position(|version| version == &state.curseforge_selected_game_version)
+        .map_or(0, |index| index + 1);
+    let label = if state.curseforge_selected_game_version.trim().is_empty() {
+        t!("DownloadPage.tab_game")
+    } else {
+        state.curseforge_selected_game_version.clone()
+    };
+    super::curseforge::cf_popup(
+        "download-cf-version", colors, px(RESOURCE_VERSION_WIDTH), label,
+        options, selected, true, false,
+        move |index, _, cx| {
+            let version = if index == 0 {
+                SharedString::default()
+            } else if let Some(version) = versions.get(index - 1) {
+                version.clone()
+            } else {
+                return;
+            };
+            cx.update_global(|state: &mut DownloadPageState, cx| {
+                super::curseforge::apply_query_change(state, cx, |state| {
+                    // An open menu may outlive a refresh or a source change;
+                    // never apply the same positional index to a new catalog.
+                    if state.curseforge_view_epoch != epoch
+                        || state.curseforge_selected_game_version == version
+                        || (!version.is_empty() && !state.curseforge_versions.contains(&version))
+                    {
+                        return false;
+                    }
+                    state.curseforge_selected_game_version = version;
+                    state.curseforge_page_index = 0;
+                    true
+                });
+            });
+            super::curseforge::ensure_results_loaded(cx);
+        },
+    )
 }
 
 fn view_toggle(c: &ThemeColors, state: &DownloadPageState) -> Div {
@@ -926,6 +944,58 @@ mod tests {
                 window.viewport_size().width,
                 cx,
             ))
+        }
+    }
+
+    struct VersionPickerProbe;
+    impl Render for VersionPickerProbe {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let colors = crate::ui::theme::ThemeColors::new(0., None);
+            div().relative().size_full().p(px(24.))
+                .child(h_stack().child(div().debug_selector(|| "cf-version-picker-probe".into())
+                    .child(version_picker(&colors, cx.global::<DownloadPageState>()))))
+                .child(crate::ui::components::dropdown::render_overlay(
+                    window, cx.global::<DropdownOverlayState>()))
+        }
+    }
+
+    #[gpui::test]
+    fn curseforge_version_picker_cold_disabled_error_recoverable_and_warm_interactive(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(I18n::new());
+            cx.set_global(DropdownOverlayState::default());
+            cx.set_global(DownloadPageState::default());
+        });
+        let (probe, visual) = cx.add_window_view(|_, _| VersionPickerProbe);
+        for width in [1069., 760., 420.] {
+            visual.simulate_resize(size(px(width), px(660.)));
+            for (loading, error, ready, interactive) in [
+                (false, false, false, false),
+                (true, false, false, false),
+                (false, true, false, true),
+                (true, false, true, true),
+                (false, false, true, true),
+            ] {
+                visual.update(|_, cx| {
+                    cx.update_global(|state: &mut DownloadPageState, _| {
+                        state.curseforge_versions_loading = loading;
+                        state.curseforge_versions_error = error.then(|| "mirror v1 HTTP 404; v2 HTTP 404".into());
+                        state.curseforge_versions = if ready { vec!["26.70".into(), "26.60".into()] } else { Vec::new() };
+                    });
+                    probe.update(cx, |_, cx| cx.notify());
+                });
+                let bounds = visual.debug_bounds("cf-version-picker-probe").unwrap();
+                assert!(bounds.right() < px(width));
+                visual.simulate_click(bounds.center(), Modifiers::default());
+                visual.update(|window, cx| {
+                    assert_eq!(
+                        crate::ui::components::dropdown::has_interactive_overlay(window, cx.global::<DropdownOverlayState>()),
+                        interactive, "width={width}, loading={loading}, error={error}, ready={ready}");
+                });
+                if interactive {
+                    visual.simulate_click(bounds.center(), Modifiers::default());
+                }
+            }
         }
     }
 

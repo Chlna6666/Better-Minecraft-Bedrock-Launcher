@@ -295,6 +295,10 @@ pub struct DownloadPageState {
     pub curseforge_categories: Vec<CurseForgeCategoryEntry>,
     pub curseforge_categories_revision: u64,
     pub curseforge_versions: Vec<SharedString>,
+    pub curseforge_versions_loading: bool,
+    pub curseforge_versions_error: Option<SharedString>,
+    pub curseforge_versions_revision: u64,
+    pub curseforge_versions_request_id: u64,
     pub curseforge_selected_root_id: Option<i32>,
     pub curseforge_selected_sub_id: Option<i32>,
     pub curseforge_selected_game_version: SharedString,
@@ -472,6 +476,10 @@ impl Default for DownloadPageState {
             curseforge_categories: Vec::new(),
             curseforge_categories_revision: 0,
             curseforge_versions: Vec::new(),
+            curseforge_versions_loading: false,
+            curseforge_versions_error: None,
+            curseforge_versions_revision: 0,
+            curseforge_versions_request_id: 0,
             curseforge_selected_root_id: None,
             curseforge_selected_sub_id: None,
             curseforge_selected_game_version: SharedString::from(""),
@@ -631,6 +639,8 @@ impl DownloadPageState {
             || self.curseforge_error.is_some()
             || !self.curseforge_categories.is_empty()
             || !self.curseforge_versions.is_empty()
+            || self.curseforge_versions_loading
+            || self.curseforge_versions_error.is_some()
             || self.curseforge_selected_root_id.is_some()
             || self.curseforge_selected_sub_id.is_some()
             || !self.curseforge_selected_game_version.as_ref().is_empty()
@@ -721,6 +731,14 @@ impl DownloadPageState {
         self.game_rows_scroll.set_offset(point(px(0.), px(0.)));
     }
 
+    pub(super) fn reset_curseforge_versions(&mut self) {
+        self.curseforge_versions.clear();
+        self.curseforge_versions_loading = false;
+        self.curseforge_versions_error = None;
+        self.curseforge_versions_request_id = self.curseforge_versions_request_id.wrapping_add(1);
+        self.curseforge_versions_revision = self.curseforge_versions_revision.wrapping_add(1);
+    }
+
     pub fn release_curseforge_tab_state(&mut self, _cx: &mut App) {
         self.cancel_curseforge_prefetch();
         if let Some(handle) = self.curseforge_results_abort_handle.take() {
@@ -742,7 +760,7 @@ impl DownloadPageState {
         self.curseforge_error = None;
         self.curseforge_categories.clear();
         self.curseforge_categories_revision = self.curseforge_categories_revision.wrapping_add(1);
-        self.curseforge_versions.clear();
+        self.reset_curseforge_versions();
         self.curseforge_selected_root_id = None;
         self.curseforge_selected_sub_id = None;
         self.curseforge_selected_game_version = SharedString::from("");

@@ -412,7 +412,9 @@ pub struct DownloadPageView {
 struct CurseForgeToolbarSignature {
     loaded: bool,
     loading: bool,
-    versions: usize,
+    versions_revision: u64,
+    versions_loading: bool,
+    versions_error: bool,
     categories_revision: u64,
     category: Option<i32>,
     subcategory: Option<i32>,
@@ -432,7 +434,9 @@ impl CurseForgeToolbarSignature {
         Self {
             loaded: s.curseforge_loaded,
             loading: s.curseforge_loading,
-            versions: s.curseforge_versions.len(),
+            versions_revision: s.curseforge_versions_revision,
+            versions_loading: s.curseforge_versions_loading,
+            versions_error: s.curseforge_versions_error.is_some(),
             categories_revision: s.curseforge_categories_revision,
             category: s.curseforge_selected_root_id,
             subcategory: s.curseforge_selected_sub_id,
