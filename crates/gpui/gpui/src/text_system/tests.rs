@@ -7,7 +7,7 @@ use crate::{
 use std::{
     borrow::Cow,
     path::PathBuf,
-    sync::{Arc, Mutex as StdMutex},
+    sync::{Arc, Mutex as StdMutex, atomic::{AtomicBool, AtomicUsize, Ordering}},
 };
 
 #[derive(Default)]
@@ -15,6 +15,9 @@ struct RecordingTextSystem {
     requested_fonts: StdMutex<Vec<Font>>,
     available_families: StdMutex<Option<Vec<SharedString>>>,
     font_names: StdMutex<Vec<String>>,
+    prepared_change: AtomicBool,
+    font_generation: AtomicUsize,
+    prewarmed_ids: StdMutex<Vec<FontId>>,
 }
 
 impl PlatformTextSystem for RecordingTextSystem {
@@ -34,6 +37,18 @@ impl PlatformTextSystem for RecordingTextSystem {
         self.font_names.lock().unwrap().clone()
     }
 
+    fn publish_prepared_system_fonts(&self) -> bool {
+        if !self.prepared_change.swap(false, Ordering::Relaxed) {
+            return false;
+        }
+        self.font_generation.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    fn prewarm_fonts(&self, ids: &[FontId]) {
+        self.prewarmed_ids.lock().unwrap().extend_from_slice(ids);
+    }
+
     fn font_id(&self, descriptor: &Font) -> Result<FontId> {
         self.requested_fonts
             .lock()
@@ -46,7 +61,7 @@ impl PlatformTextSystem for RecordingTextSystem {
         {
             anyhow::bail!("font family '{}' is unavailable", descriptor.family);
         }
-        Ok(FontId(1))
+        Ok(FontId(1 + self.font_generation.load(Ordering::Relaxed)))
     }
 
     fn font_metrics(&self, _font_id: FontId) -> FontMetrics {
@@ -245,6 +260,45 @@ fn startup_font_preload_only_resolves_normal_weight() {
     assert_eq!(requested_fonts.len(), 1);
     assert_eq!(requested_fonts[0].family, SharedString::from("Test Sans"));
     assert_eq!(requested_fonts[0].weight, FontWeight::NORMAL);
+}
+
+#[test]
+fn deferred_font_prewarm_resolves_saved_descriptors_after_invalidation() -> anyhow::Result<()> {
+    let platform = Arc::new(RecordingTextSystem::default());
+    let text = TextSystem::new(platform.clone());
+    let normal = font(".SystemUIFont");
+    let styled = font("Test Sans").bold().italic();
+    *platform.available_families.lock().unwrap() = Some(vec![normal.family.clone(), styled.family.clone()]);
+    assert_eq!(text.font_id(&normal)?, FontId(1));
+    assert_eq!(text.font_id(&styled)?, FontId(1));
+    assert!(text.font_id(&font("Missing Family")).is_err());
+
+    // An unchanged publication must not evict anything or schedule prewarm work.
+    assert!(text.publish_prepared_system_fonts().is_none());
+    assert!(text.font_for_id(FontId(1)).is_some());
+
+    platform.prepared_change.store(true, Ordering::Relaxed);
+    let descriptors = text.publish_prepared_system_fonts().unwrap();
+    assert_eq!(descriptors.len(), 2);
+    assert!(descriptors.contains(&normal));
+    assert!(descriptors.contains(&styled));
+    assert!(text.font_for_id(FontId(1)).is_none());
+    platform.requested_fonts.lock().unwrap().clear();
+
+    // No intervening UI frame, and the new catalog uses a different native ID.
+    // Prewarming resolves both saved descriptors and deduplicates the native ID.
+    text.prewarm_fonts(&descriptors);
+    assert_eq!(*platform.prewarmed_ids.lock().unwrap(), vec![FontId(2)]);
+    let requested = platform.requested_fonts.lock().unwrap();
+    assert_eq!(requested.len(), 2);
+    assert!(requested.contains(&normal));
+    assert!(requested.contains(&styled));
+    drop(requested);
+    // Native prewarm leaves application cache ownership and fallback policy alone.
+    assert!(text.font_for_id(FontId(2)).is_none());
+    assert_eq!(text.font_id(&styled)?, FontId(2));
+    assert_eq!(text.font_for_id(FontId(2)), Some(styled));
+    Ok(())
 }
 
 #[test]

@@ -305,27 +305,23 @@ impl TextSystem {
         self.font_names().as_ref().to_vec()
     }
 
-    /// Prewarms platform font-match caches for fonts that GPUI has already resolved.
+    /// Prewarms platform font-match caches for previously loaded font descriptors.
     ///
-    /// This does not discover or load additional font families. It is intended for a background
-    /// executor after deferred system-font metadata has been published, so the next foreground text
-    /// shaping pass does not pay the first font-match cache miss.
-    pub fn prewarm_loaded_fonts(&self) {
-        let font_ids = {
-            let cache = self.font_id_cache.read();
-            let mut font_ids = SmallVec::<[FontId; 8]>::new();
-            for font_id in cache
-                .ids_by_font
-                .values()
-                .filter_map(|result| result.as_ref().ok())
+    /// Resolve against the current platform catalog rather than reusing IDs from
+    /// before publication. Leave the application font caches invalidated so their
+    /// normal resolution path remains responsible for choosing any fallbacks.
+    pub fn prewarm_fonts(&self, fonts: &[Font]) {
+        let mut font_ids = SmallVec::<[FontId; 8]>::new();
+        for font in fonts {
+            if let Ok(font_id) = self.platform_text_system.font_id(font)
+                && !font_ids.contains(&font_id)
             {
-                if !font_ids.contains(font_id) {
-                    font_ids.push(*font_id);
-                }
+                font_ids.push(font_id);
             }
-            font_ids
-        };
-        self.platform_text_system.prewarm_fonts(&font_ids);
+        }
+        if !font_ids.is_empty() {
+            self.platform_text_system.prewarm_fonts(&font_ids);
+        }
     }
 
     /// Returns whether a font family can be selected by the platform text system.
@@ -394,13 +390,19 @@ impl TextSystem {
     }
 
     /// Publishes an already-prepared system-font database and invalidates derived caches.
-    pub fn publish_prepared_system_fonts(&self) -> bool {
+    ///
+    /// On a catalog change, returns the previously loaded font descriptors for
+    /// background prewarming. `None` indicates that the catalog did not change.
+    pub fn publish_prepared_system_fonts(&self) -> Option<Vec<Font>> {
         if !self.platform_text_system.publish_prepared_system_fonts() {
-            return false;
+            return None;
         }
+        let fonts = self.font_id_cache.read().ids_by_font.iter()
+            .filter(|(_, result)| result.is_ok()).map(|(font, _)| font.clone())
+            .collect();
         self.font_catalog.invalidate_available_names();
         self.clear_caches();
-        true
+        Some(fonts)
     }
 
     pub(crate) fn platform_font_family(&self) -> SharedString {

@@ -24,11 +24,11 @@ pub fn spawn_deferred_font_load(cx: &mut App) {
         })
         .await;
 
-        let font_catalog_changed = cx.update(|_| text_system.publish_prepared_system_fonts())?;
-        if font_catalog_changed {
+        let prewarm_fonts = cx.update(|_| text_system.publish_prepared_system_fonts())?;
+        if let Some(fonts) = prewarm_fonts {
             let text_system_for_prewarm = text_system.clone();
             cx.background_spawn(async move {
-                text_system_for_prewarm.prewarm_loaded_fonts();
+                text_system_for_prewarm.prewarm_fonts(&fonts);
             })
             .await;
             cx.update(|cx| cx.refresh_windows())?;
