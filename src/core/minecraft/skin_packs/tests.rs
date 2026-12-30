@@ -1,6 +1,20 @@
 use super::*;
 
 #[test]
+fn geometry_accepts_pack_comments_and_trailing_commas() {
+    let raw = r#"{"geometry.a": {}, //maintenance
+        "geometry.b": {"name": "a//b/*c*/", /* rig */ "bones": [1,],}, // end
+    }"#;
+    let root = parse_geometry(&format!("\u{feff}{raw}")).unwrap();
+    assert_eq!(root["geometry.b"]["name"], "a//b/*c*/");
+    assert_eq!(root["geometry.b"]["bones"][0], 1);
+    let legacy = r#"{"geometry.a": {"bones": []}"#;
+    assert!(parse_geometry(legacy).unwrap()["geometry.a"]["bones"].is_array());
+    assert!(parse_geometry(r#"{"geometry.a": {"bones": [{"name": "head"}"#).is_err());
+    assert!(parse_geometry(r#"{"geometry.a": {broken}}"#).is_err());
+}
+
+#[test]
 fn skin_display_name_uses_pack_scoped_localization() {
     let skins_json = SkinsJson {
         serialize_name: None,

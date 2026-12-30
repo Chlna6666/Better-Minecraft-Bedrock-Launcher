@@ -132,14 +132,13 @@ pub(super) fn build_mesh(
         )
         .to_string()
     })?;
-    let root =
-        serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')).map_err(|error| {
-            t!(
-                "SkinPreview.error.geometry_parse_failed",
-                error = error.to_string()
-            )
-            .to_string()
-        })?;
+    let root = crate::core::minecraft::skin_packs::parse_geometry(&raw).map_err(|error| {
+        t!(
+            "SkinPreview.error.geometry_parse_failed",
+            error = error.to_string()
+        )
+        .to_string()
+    })?;
     build_from_value(image, &root, identifier)
 }
 

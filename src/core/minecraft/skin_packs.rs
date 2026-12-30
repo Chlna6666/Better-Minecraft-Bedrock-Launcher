@@ -236,7 +236,7 @@ fn skin_infos_from_json(
 }
 
 fn parse_skins_json(raw: &str, skins_path: &Path) -> Result<SkinsJson> {
-    serde_json::from_str(&strip_json_comments(raw.trim_start_matches('\u{feff}')))
+    serde_json::from_str(&normalize_json(raw))
         .with_context(|| format!("解析 skins.json 失败: {}", skins_path.display()))
 }
 
@@ -395,7 +395,7 @@ pub(crate) fn read_manifest(folder: &Path) -> Result<Option<Value>> {
     let Some(raw) = read_optional_text(&path)? else {
         return Ok(None);
     };
-    let clean = strip_json_comments(raw.trim_start_matches('\u{feff}'));
+    let clean = normalize_json(&raw);
     if clean.trim().is_empty() {
         return Ok(None);
     }
@@ -428,7 +428,25 @@ fn gdk_user_from_base_path(base_path: &Path) -> Option<String> {
         .map(|value| value.to_string_lossy().to_string())
 }
 
-fn strip_json_comments(input: &str) -> String {
+pub(crate) fn parse_geometry(raw: &str) -> serde_json::Result<Value> {
+    let raw = raw.trim_start_matches('\u{feff}');
+    // Avoid copying large geometry files that already parse as standard JSON.
+    if let Ok(root) = serde_json::from_str(raw) {
+        return Ok(root);
+    }
+    let mut json = normalize_json(raw);
+    match serde_json::from_str(&json) {
+        // Some legacy packs close the last model but omit the enclosing object's brace.
+        Err(error) if error.is_eof() && json.trim_end().ends_with('}') => {
+            json.push('}');
+            serde_json::from_str(&json).map_err(|_| error)
+        }
+        result => result,
+    }
+}
+
+fn normalize_json(input: &str) -> String {
+    let input = input.trim_start_matches('\u{feff}');
     let mut output = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
     let mut in_string = false;
@@ -447,6 +465,8 @@ fn strip_json_comments(input: &str) -> String {
             if character == '*' && chars.peek().is_some_and(|next| *next == '/') {
                 chars.next();
                 in_block_comment = false;
+            } else if character == '\n' {
+                output.push(character);
             }
             continue;
         }
@@ -476,11 +496,18 @@ fn strip_json_comments(input: &str) -> String {
                 }
                 Some('*') => {
                     chars.next();
+                    output.push(' ');
                     in_block_comment = true;
                     continue;
                 }
                 _ => {}
             }
+        }
+        if matches!(character, ']' | '}')
+            && let Some(prefix) = output.trim_end().strip_suffix(',')
+            && !prefix.trim_end().ends_with(['[', '{', ','])
+        {
+            output.remove(prefix.len());
         }
         output.push(character);
     }
