@@ -80,6 +80,87 @@ fn page_viewport_probe() -> impl IntoElement {
     .absolute()
     .inset_0()
 }
+
+#[cfg(test)]
+mod filter_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[::core::prelude::v1::test]
+    fn compatibility_queries_are_limited_to_requested_matching_versions() {
+        let mut state = DownloadPageState::default();
+        state.channel_filter = DownloadChannelFilter::All;
+        state.versions = (0..632)
+            .map(|index| DownloadRemoteVersion {
+                date: None,
+                package_version: Some(format!("pkg-{index:04}").into()),
+                package_id: format!("package-{index}").into(),
+                version: format!("26.{index}").into(),
+                version_type: if index < 40 { 0 } else { index % 3 },
+                build_type: "GDK".into(),
+                archival_status: None,
+                meta_present: true,
+                md5: None,
+                is_gdk: index < 40 || index % 3 != 0,
+            })
+            .collect();
+
+        // The previous implementation called compatibility support for every
+        // GDK release, regardless of the selected filter or search.
+        let eager_calls = state.versions.iter()
+            .filter(|version| version.is_gdk && version.version_type == 0)
+            .count();
+        assert_eq!(eager_calls, 40);
+        let queries = Cell::new(0);
+        let matching_ids = |state: &DownloadPageState| {
+            queries.set(0);
+            let matches = version_filter(state, |version| {
+                queries.set(queries.get() + 1);
+                version.ends_with('0')
+            });
+            state.versions.iter()
+                .filter(|row| matches(row))
+                .map(|row| row.package_id.clone())
+                .collect::<Vec<_>>()
+        };
+        for filter in [DownloadLoaderFilter::All, DownloadLoaderFilter::Vanilla] {
+            state.loader_filter = filter;
+            state.search_query = "".into();
+            assert_eq!(
+                matching_ids(&state),
+                state.versions.iter().map(|row| row.package_id.clone()).collect::<Vec<_>>()
+            );
+            assert_eq!(queries.get(), 0);
+            state.search_query = " PKG-0010 ".into();
+            assert_eq!(matching_ids(&state), [SharedString::from("package-10")]);
+            assert_eq!(queries.get(), 0);
+        }
+
+        state.loader_filter = DownloadLoaderFilter::LeviLamina;
+        state.search_query = "".into();
+        assert_eq!(
+            matching_ids(&state),
+            [0, 10, 20, 30].map(|index| SharedString::from(format!("package-{index}")))
+        );
+        assert_eq!(queries.get(), eager_calls);
+
+        state.search_query = " PKG-0010 ".into();
+        assert_eq!(matching_ids(&state), [SharedString::from("package-10")]);
+        assert_eq!(queries.get(), 1);
+
+        state.channel_filter = DownloadChannelFilter::Beta;
+        assert!(matching_ids(&state).is_empty());
+        assert_eq!(queries.get(), 0);
+
+        // The ordinary cache rebuild also keeps the actual compatibility result.
+        state.channel_filter = DownloadChannelFilter::Release;
+        state.levilamina_support.versions.insert("1.26.10.0".to_owned(), vec!["1.0.0".to_owned()]);
+        let cache = rebuild_game_panel_render_cache(&state, build_game_panel_render_signature(&state));
+        assert_eq!(cache.filtered_total, 1);
+        assert_eq!(cache.page_rows[0].package_id, SharedString::from("package-10"));
+    }
+}
+
 type GamePanelRenderSignature = (
     u64,
     usize,
@@ -201,46 +282,42 @@ fn build_game_panel_render_signature(state: &DownloadPageState) -> GamePanelRend
     )
 }
 
-fn version_filter(
-    state: &DownloadPageState,
-) -> impl Fn(&super::state::DownloadRemoteVersion) -> bool + '_ {
+fn version_filter<'a>(
+    state: &'a DownloadPageState,
+    supports_game: impl Fn(&str) -> bool + 'a,
+) -> impl Fn(&DownloadRemoteVersion) -> bool + 'a {
     let query = state.search_query.to_lowercase();
     let trimmed_query = query.trim().to_owned();
-    move |version: &crate::ui::views::download::state::DownloadRemoteVersion| {
+    move |version: &DownloadRemoteVersion| {
         let channel_matches = match state.channel_filter {
             DownloadChannelFilter::All => true,
             DownloadChannelFilter::Release => version.version_type == 0,
             DownloadChannelFilter::Beta => version.version_type == 1,
             DownloadChannelFilter::Preview => version.version_type >= 2,
         };
-        let loader_supported = version.is_gdk
-            && version.version_type == 0
-            && state
-                .levilamina_support
-                .supports_game(version.version.as_ref());
-        let loader_matches = match state.loader_filter {
-            // Compatibility is optional: a Release that supports a loader
-            // can still be installed without it, just as in the reference.
-            DownloadLoaderFilter::All | DownloadLoaderFilter::Vanilla => true,
-            DownloadLoaderFilter::LeviLamina => loader_supported,
-        };
-        if !channel_matches || !loader_matches {
+        let requires_loader = state.loader_filter == DownloadLoaderFilter::LeviLamina;
+        if !channel_matches || (requires_loader && (!version.is_gdk || version.version_type != 0)) {
             return false;
         }
-        if trimmed_query.is_empty() {
-            return true;
+        if !trimmed_query.is_empty()
+            && !(version.version.to_lowercase().contains(&trimmed_query)
+                || version
+                    .package_version
+                    .as_ref()
+                    .is_some_and(|v| v.contains(&trimmed_query))
+                || version.build_type.to_lowercase().contains(&trimmed_query))
+        {
+            return false;
         }
-        version.version.to_lowercase().contains(&trimmed_query)
-            || version
-                .package_version
-                .as_ref()
-                .is_some_and(|v| v.contains(&trimmed_query))
-            || version.build_type.to_lowercase().contains(&trimmed_query)
+        // Compatibility is optional: a Release that supports a loader
+        // can still be installed without it. Avoid scanning compatibility
+        // data unless the user has explicitly requested that filter.
+        !requires_loader || supports_game(&version.version)
     }
 }
 
 pub(super) fn matching_version_count(state: &DownloadPageState) -> usize {
-    let matches_filter = version_filter(state);
+    let matches_filter = version_filter(state, |version| state.levilamina_support.supports_game(version));
     state
         .versions
         .iter()
@@ -287,7 +364,7 @@ fn rebuild_game_panel_render_cache(
     state: &DownloadPageState,
     signature: GamePanelRenderSignature,
 ) -> GamePanelRenderCache {
-    let matches_filter = version_filter(state);
+    let matches_filter = version_filter(state, |version| state.levilamina_support.supports_game(version));
     let mut versions = state
         .versions
         .iter()
