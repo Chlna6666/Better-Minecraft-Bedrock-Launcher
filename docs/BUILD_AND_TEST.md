@@ -36,7 +36,7 @@ pwsh -File scripts/size-report.ps1
 pwsh -File scripts/size-report.ps1 -NoBuild
 ```
 
-脚本默认执行 `cargo build --release --bin BMCBL`；`-NoBuild` 只读取现有产物。可用
+脚本默认使用与 Windows 发布相同的 DX11-only 构建参数；`-NoBuild` 只读取现有产物。可用
 `-Baseline <json>` 对比包含 `exe_bytes` 的基线 JSON。资源与 EXE 的原始数据只写入
 `target/`，不提交到仓库。
 
@@ -66,7 +66,12 @@ target 专属 gpui_3d 依赖负责各平台的基础后端，并将同一选择�
 | macOS | Metal | — | 应用支持处于规划与技术规范设计阶段，尚未提供 |
 
 `--no-default-features` 只保留 target 专属后端（Windows：DX11；Linux：Vulkan），
-Windows 正式版与 Nightly 的发布流程使用此参数，只打包 DX11 后端及其 3D 着色器；Linux 发布流程不变。
+正式版与 Nightly 使用同一组发布参数，和开发默认值分开：
+
+- Windows：`cargo build --release --bin BMCBL --locked --no-default-features`，只发布一个 DX11 EXE。
+- Linux：`cargo build --release --bin BMCBL --locked --no-default-features --features gpui-opengl`，同一个二进制内置 Vulkan 和 OpenGL；DEB、RPM、AppImage、Flatpak 只在包装方式上不同。
+
+打包前 CI 检查本次构建的渲染 crate 以及 GPUI、GPUI 3D 和地图编辑器实际引用的着色器。
 以下命令可按需启用其他后端：
 
 ```powershell

@@ -139,8 +139,7 @@ cargo run --bin BMCBL
 cargo build --release --bin BMCBL
 ```
 
-Windows builds DX11 by default (target dependency) and enables DX12/Vulkan/OpenGL through the
-root features. The in-app default backend is DX11 and can be changed in settings.
+Published binaries ship only DX11 on Windows and both Vulkan and OpenGL on Linux. Local Windows development builds also enable DX12, Vulkan and OpenGL through the root features; DX11 is the default backend.
 
 ## Documentation
 

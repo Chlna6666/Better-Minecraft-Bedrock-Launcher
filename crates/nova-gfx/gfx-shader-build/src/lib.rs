@@ -35,6 +35,9 @@
 use std::path::{Path, PathBuf};
 use std::{env, fmt, fs};
 
+/// Backend identifier shared by shader consumers and their runtime renderers.
+pub use gfx_core::BackendKind;
+
 /// Shader stage an entry point belongs to.
 ///
 /// Re-exported so a build script only needs this crate to declare shaders.
@@ -56,6 +59,9 @@ pub enum BackendSelection {
     /// As in Features, but also emit empty lookup functions for excluded
     /// platform backends so shared consumer code can handle their absence.
     FeaturesWithStubs,
+    /// The caller supplies its enabled renderers. Intersect them with target support;
+    /// excluded platform renderers receive empty lookup functions, never shader data.
+    Only(&'static [BackendKind]),
     /// Every backend the target platform supports, regardless of Cargo features.
     ///
     /// Use this when the shaders must work with whichever backend the host application
@@ -320,7 +326,10 @@ impl ShaderSet {
             self.emit_backend(&out_dir, *backend, &prepared, &mut generated)?;
         }
 
-        if self.backend_selection == BackendSelection::FeaturesWithStubs {
+        if matches!(
+            self.backend_selection,
+            BackendSelection::FeaturesWithStubs | BackendSelection::Only(_)
+        ) {
             let mut platform_backends = enabled_backends(&target_os, BackendSelection::Platform);
             if target_os == "android" {
                 platform_backends.push(Backend::OpenGlEs);
@@ -618,25 +627,28 @@ impl Backend {
 /// [`BackendSelection::Features`] the calling crate must also request it, so the
 /// generated table matches runtime code gated on the same features.
 fn enabled_backends(target_os: &str, selection: BackendSelection) -> Vec<Backend> {
-    let requested = |name: &str| {
-        selection == BackendSelection::Platform
-            || env::var_os(format!("CARGO_FEATURE_{name}")).is_some()
+    let requested = |kind: BackendKind, name: &str| match selection {
+        BackendSelection::Platform => true,
+        BackendSelection::Only(kinds) => kinds.contains(&kind),
+        BackendSelection::Features | BackendSelection::FeaturesWithStubs => {
+            env::var_os(format!("CARGO_FEATURE_{name}")).is_some()
+        }
     };
 
     let mut backends = Vec::new();
-    if requested("NOVA_GFX_OPENGL") && matches!(target_os, "windows" | "linux") {
+    if requested(BackendKind::OpenGl, "NOVA_GFX_OPENGL") && matches!(target_os, "windows" | "linux") {
         backends.push(Backend::OpenGl);
     }
-    if requested("NOVA_GFX_DX11") && target_os == "windows" {
+    if requested(BackendKind::Dx11, "NOVA_GFX_DX11") && target_os == "windows" {
         backends.push(Backend::Dx11);
     }
-    if requested("NOVA_GFX_DX12") && target_os == "windows" {
+    if requested(BackendKind::Dx12, "NOVA_GFX_DX12") && target_os == "windows" {
         backends.push(Backend::Dx12);
     }
-    if requested("NOVA_GFX_VULKAN") && matches!(target_os, "windows" | "linux" | "freebsd" | "android") {
+    if requested(BackendKind::Vulkan, "NOVA_GFX_VULKAN") && matches!(target_os, "windows" | "linux" | "freebsd" | "android") {
         backends.push(Backend::Vulkan);
     }
-    if requested("NOVA_GFX_METAL") && target_os == "macos" {
+    if requested(BackendKind::Metal, "NOVA_GFX_METAL") && target_os == "macos" {
         backends.push(Backend::Metal);
     }
     backends
@@ -645,6 +657,19 @@ fn enabled_backends(target_os: &str, selection: BackendSelection) -> Vec<Backend
 #[cfg(test)]
 mod gles_tests {
     use super::*;
+
+    #[test]
+    fn explicit_backends_respect_the_target_and_do_not_enable_others() {
+        let dx11 = BackendSelection::Only(&[BackendKind::Dx11]);
+        assert_eq!(enabled_backends("windows", dx11), vec![Backend::Dx11]);
+        assert!(enabled_backends("linux", dx11).is_empty());
+        let desktop = BackendSelection::Only(&[BackendKind::Vulkan, BackendKind::OpenGl]);
+        assert_eq!(
+            enabled_backends("linux", desktop),
+            vec![Backend::OpenGl, Backend::Vulkan]
+        );
+        assert_eq!(enabled_backends("freebsd", desktop), vec![Backend::Vulkan]);
+    }
 
     #[test]
     fn gles_artifacts_require_explicit_opt_in_on_android_only() {

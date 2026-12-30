@@ -37,7 +37,7 @@ pwsh -File scripts/size-report.ps1
 pwsh -File scripts/size-report.ps1 -NoBuild
 ```
 
-The script runs `cargo build --release --bin BMCBL` by default; `-NoBuild` reads existing
+The script uses the same DX11-only build flags as the Windows release by default; `-NoBuild` reads existing
 artifacts. Pass `-Baseline <json>` to compare against a baseline containing `exe_bytes`.
 Raw resource/EXE measurements stay under `target/` and are not committed.
 
@@ -68,7 +68,12 @@ technical specification phase and is not yet available).
 | macOS | Metal | — | application support planned; technical specification phase |
 
 `--no-default-features` keeps only the target-specific backend (Windows: DX11; Linux: Vulkan);
-the Windows stable and nightly release workflow ships only the DX11 renderer and its 3D shaders. Linux release builds are unchanged.
+stable and nightly both use explicit release flags independent of the development defaults:
+
+- Windows: `cargo build --release --bin BMCBL --locked --no-default-features` ships a single DX11 executable.
+- Linux: `cargo build --release --bin BMCBL --locked --no-default-features --features gpui-opengl` ships one Vulkan + OpenGL executable in DEB, RPM, AppImage and Flatpak packages.
+
+Before packaging, CI checks the renderer crates and the shader payloads actually referenced by GPUI, GPUI 3D and the map editor in this build.
 Enable other backends explicitly as needed:
 
 ```powershell

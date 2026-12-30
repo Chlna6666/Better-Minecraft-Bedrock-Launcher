@@ -83,7 +83,10 @@ jobs:
           BMCBL_BUILD_CHANNEL: ${{ inputs.channel }}
           GDK_RELEASE_KEY: ${{ secrets.GDK_RELEASE_KEY }}
           GDK_PREVIEW_KEY: ${{ secrets.GDK_PREVIEW_KEY }}
-        run: cargo build --release --bin BMCBL --locked --no-default-features
+        run: |
+          cargo build --release --bin BMCBL --locked --no-default-features --message-format=json-render-diagnostics > "$env:RUNNER_TEMP/bmcbl-build.json"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/check_release_backends.py windows "$env:RUNNER_TEMP/bmcbl-build.json"
 
       - name: Mark complete Windows release dependency cache eligible
         shell: pwsh
@@ -109,7 +112,7 @@ jobs:
           retention-days: 30
 
   linux:
-    name: Linux x86_64 packages
+    name: Linux x86_64 (Vulkan + OpenGL)
     runs-on: ubuntu-24.04
     timeout-minutes: 150
 
@@ -148,8 +151,9 @@ jobs:
           GDK_RELEASE_KEY: ${{ secrets.GDK_RELEASE_KEY }}
           GDK_PREVIEW_KEY: ${{ secrets.GDK_PREVIEW_KEY }}
         run: |
-          cargo build --release --bin BMCBL --locked \
+          cargo build --release --bin BMCBL --locked --no-default-features --features gpui-opengl \
             --message-format=json-render-diagnostics > "$RUNNER_TEMP/bmcbl-build.json"
+          python3 scripts/check_release_backends.py linux "$RUNNER_TEMP/bmcbl-build.json"
           package_id="$(cargo metadata --locked --no-deps --format-version 1 | \
             jq -er --arg manifest "$(realpath Cargo.toml)" \
               '.packages[] | select(.manifest_path == $manifest) | .id')"

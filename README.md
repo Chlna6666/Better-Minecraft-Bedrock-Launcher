@@ -270,7 +270,7 @@ cargo run --bin BMCBL
 cargo build --release --bin BMCBL
 ```
 
-渲染 feature：
+发布包：Windows 仅含 DX11；Linux 的同一个二进制包含 Vulkan 和 OpenGL。以下为本地开发构建选项：
 
 Windows 默认编译 DX11、DX12、Vulkan 和 OpenGL 4.5，默认启动和回退顺序为
 DX11、DX12、Vulkan、OpenGL；可在设置中指定其它首选后端。Linux 默认使用 Vulkan，并提供

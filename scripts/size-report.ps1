@@ -9,7 +9,7 @@ $root = Split-Path -Parent $PSScriptRoot
 if (-not $NoBuild) {
     Push-Location $root
     try {
-        cargo build --release --bin BMCBL
+        cargo build --release --bin BMCBL --locked --no-default-features
         if ($LASTEXITCODE -ne 0) {
             throw "cargo build failed with exit code $LASTEXITCODE"
         }

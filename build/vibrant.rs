@@ -1,14 +1,39 @@
 use gfx_shader_build::{
-    BackendSelection, Dx12ArtifactPolicy, MslVersion, Shader, ShaderSet, ShaderStage,
+    BackendKind, BackendSelection, Dx12ArtifactPolicy, MslVersion, Shader, ShaderSet, ShaderStage,
 };
 use std::path::Path;
+
+// Match the baseline in Cargo.toml plus the optional app renderers. Use the
+// Cargo target, not cfg!(windows), so cross builds select the target's shaders.
+fn shader_backends(target_os: &str) -> BackendSelection {
+    BackendSelection::Only(match target_os {
+        "windows" => &[
+            BackendKind::Dx11,
+            #[cfg(feature = "gpui-windows-dx12")]
+            BackendKind::Dx12,
+            #[cfg(feature = "gpui-windows-vulkan")]
+            BackendKind::Vulkan,
+            #[cfg(feature = "gpui-opengl")]
+            BackendKind::OpenGl,
+        ],
+        "linux" => &[
+            BackendKind::Vulkan,
+            #[cfg(feature = "gpui-opengl")]
+            BackendKind::OpenGl,
+        ],
+        "android" | "freebsd" => &[BackendKind::Vulkan],
+        "macos" => &[BackendKind::Metal],
+        _ => &[],
+    })
+}
 
 pub fn compile() {
     let engine = Path::new("crates/gpui/gpui_3d/src");
     let effects = engine.join("scene_view/effects");
     let world = Path::new("src/ui/window/map_viewer/world3d/rendering");
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").expect("Cargo target OS");
     let mut shaders = ShaderSet::new("vibrant")
-        .backend_selection(BackendSelection::Platform)
+        .backend_selection(shader_backends(&target_os))
         .dx12_artifact_policy(Dx12ArtifactPolicy::RequireBytecode)
         .shader(
             Shader::new("vibrant_fog")
