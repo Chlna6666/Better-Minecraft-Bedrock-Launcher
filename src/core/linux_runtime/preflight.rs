@@ -26,6 +26,7 @@ pub(crate) struct RuntimeComponent {
     pub(crate) name: &'static str,
     pub(crate) detail: String,
     pub(crate) status: RuntimeComponentStatus,
+    pub(crate) required: bool,
 }
 
 pub(super) struct Inspection {
@@ -55,6 +56,7 @@ impl Inspection {
             name,
             detail,
             status,
+            required,
         });
     }
     fn executable(
@@ -450,6 +452,16 @@ fn inspect_runner(report: &mut Inspection, runner: &Runner, versions: bool) {
                 .unwrap_or_else(|| steamrt.display().to_string()),
             if version.is_some() { Present } else { Unknown },
             false,
+        );
+        report.add(
+            "GameRunningFixKit",
+            bundle.join("gameFix").display().to_string(),
+            if bundle.join("gameFix").is_dir() {
+                Present
+            } else {
+                Missing
+            },
+            true,
         );
         report.file(
             "GamePatch",

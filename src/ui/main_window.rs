@@ -857,14 +857,18 @@ impl MainWindowView {
 
         if !model.agreement_render_state.visible {
             #[cfg(target_os = "linux")]
-            if cx
-                .global::<crate::ui::state::linux_runtime::LinuxRuntimeState>()
-                .visible
             {
-                auth_blocked = true;
-                root = root.child(crate::ui::overlays::linux_runtime::render(
-                    cx.global::<crate::ui::state::linux_runtime::LinuxRuntimeState>(),
-                    &model.theme_colors,
+                let state = cx.global::<crate::ui::state::linux_runtime::LinuxRuntimeState>();
+                let visible = state.visible;
+                auth_blocked |= visible;
+                let layer = crate::ui::overlays::linux_runtime::render(state, &model.theme_colors);
+                root = root.child(crate::ui::components::modal::retained_dialog_keyboard(
+                    layer,
+                    "linux-runtime-keyboard",
+                    visible,
+                    crate::ui::hooks::use_linux_runtime::dismiss,
+                    window,
+                    cx,
                 ));
             }
 

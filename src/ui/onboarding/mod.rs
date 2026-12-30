@@ -61,6 +61,12 @@ fn finish(cx: &mut App) {
                 });
                 return;
             }
+            #[cfg(target_os = "linux")]
+            if cx.global::<OnboardingTourState>().generation == generation
+                && !cx.global::<OnboardingTourState>().visible
+            {
+                crate::ui::hooks::use_linux_runtime::onboarding_finished(cx);
+            }
             #[cfg(target_os = "windows")]
             {
                 cx.update_global(

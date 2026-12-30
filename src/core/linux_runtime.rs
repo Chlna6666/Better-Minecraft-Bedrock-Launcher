@@ -1,13 +1,13 @@
 mod assets;
 mod preflight;
-pub(crate) use preflight::{RuntimeComponent, RuntimeComponentStatus};
+pub(crate) mod setup;
 use crate::tasks::TaskStage;
 use crate::tasks::task_manager::{
     ProgressUpdate, TaskFinishStatus, TaskOptions, append_task_log, create_task, finish_task,
-    set_task_message,
-    update_progress,
+    set_task_message, update_progress,
 };
 use crate::utils::file_ops;
+pub(crate) use preflight::{RuntimeComponent, RuntimeComponentStatus};
 use std::env;
 use std::fs::File;
 use std::io::{self, Write};
@@ -271,6 +271,7 @@ impl LinuxInstallPlan {
 #[derive(Clone, Debug)]
 pub(crate) struct LinuxRuntimeCheck {
     pub(crate) components: Vec<RuntimeComponent>,
+    pub(crate) setup: setup::SetupPlan,
     pub(crate) runner: Option<Runner>,
     pub(crate) missing_reason: Option<Arc<str>>,
     pub(crate) distribution_name: Arc<str>,
@@ -298,12 +299,22 @@ pub(crate) fn check_linux_runtime() -> LinuxRuntimeCheck {
     } else {
         Arc::from(os_release.pretty_name.as_str())
     };
-    let inspection = preflight::inspect(resolve_runner());
-    let install_plan = inspection.missing_i386_loader
+    let resolved = resolve_runner();
+    let mut inspection = preflight::inspect(resolved.clone());
+    let setup = setup::plan(
+        &os_release,
+        distribution_name.clone(),
+        resolved.as_ref().ok(),
+        &mut inspection.components,
+        inspection.reason.is_some(),
+    );
+    let install_plan = inspection
+        .missing_i386_loader
         .then(|| plan_i386_glibc_install(&os_release, distribution_name.clone()))
         .flatten();
     LinuxRuntimeCheck {
         components: inspection.components,
+        setup,
         runner: inspection.runner,
         missing_reason: inspection.reason.map(Arc::from),
         distribution_name,
@@ -407,18 +418,27 @@ pub(crate) fn start_proton_gdk_install_latest(source: ProtonGdkSource) -> String
                 TaskFinishStatus::Completed,
                 Some(format!("Proton-GDK 已安装到 {}", install_path.display())),
             ),
-            Err(_) if crate::tasks::task_manager::is_cancelled(&worker_task_id) =>
-                finish_task(&worker_task_id, TaskFinishStatus::Cancelled, None),
+            Err(_) if crate::tasks::task_manager::is_cancelled(&worker_task_id) => {
+                finish_task(&worker_task_id, TaskFinishStatus::Cancelled, None)
+            }
             Err(error) => {
                 append_task_log(&worker_task_id, format!("安装失败：{error}"));
                 finish_task(&worker_task_id, TaskFinishStatus::Error, Some(error));
             }
         }
-        if let Some(map) = ACTIVE.lock().unwrap_or_else(|error| error.into_inner()).as_mut() {
+        if let Some(map) = ACTIVE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_mut()
+        {
             map.remove(&source);
         }
     }) {
-        if let Some(map) = ACTIVE.lock().unwrap_or_else(|error| error.into_inner()).as_mut() {
+        if let Some(map) = ACTIVE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_mut()
+        {
             map.remove(&source);
         }
         finish_task(
@@ -479,7 +499,17 @@ async fn install_latest_proton_gdk(
         asset_names: vec![asset.name.clone()],
     };
     if install_path.exists() {
-        if let Some(proton) = find_proton_file(&install_path) {
+        if let Some(proton) = find_proton_file(&install_path).filter(|p| {
+            proton_gdk_runner_root(p).is_some_and(|root| {
+                proton_executables_present(&root)
+                    && [
+                        "files/lib/wine/x86_64-windows",
+                        "files/lib64/wine/x86_64-windows",
+                    ]
+                    .iter()
+                    .any(|dir| root.join(dir).join("xgameruntime.dll").is_file())
+            })
+        }) {
             append_task_log(
                 task_id,
                 format!(
@@ -499,18 +529,38 @@ async fn install_latest_proton_gdk(
     tokio::fs::create_dir_all(&download_dir)
         .await
         .map_err(|error| format!("创建 Proton-GDK 下载目录失败：{error}"))?;
-    let digest = asset.digest.as_deref().and_then(|s| s.strip_prefix("sha256:"))
+    let digest = asset
+        .digest
+        .as_deref()
+        .and_then(|s| s.strip_prefix("sha256:"))
         .filter(|s| crate::downloads::verified::valid_sha256(s))
-        .ok_or_else(|| format!("GitHub release does not provide a valid SHA-256 for {}", asset.name))?;
+        .ok_or_else(|| {
+            format!(
+                "GitHub release does not provide a valid SHA-256 for {}",
+                asset.name
+            )
+        })?;
     // Release labels and filenames are network input, not filesystem paths.
-    if !assets::safe_filename(&asset.name) || !assets::release_url(&asset.browser_download_url, source) {
+    if !assets::safe_filename(&asset.name)
+        || !assets::release_url(&asset.browser_download_url, source)
+    {
         return Err("Invalid GitHub release asset".into());
     }
     let archive_path = download_dir.join(digest).join(&asset.name);
-    assets::download(&client, source, task_id, &[assets::Asset {
-        name: &asset.name, url: &asset.browser_download_url, id: asset.id,
-        size: asset.size, sha256: digest, path: archive_path.clone(),
-    }]).await?;
+    assets::download(
+        &client,
+        source,
+        task_id,
+        &[assets::Asset {
+            name: &asset.name,
+            url: &asset.browser_download_url,
+            id: asset.id,
+            size: asset.size,
+            sha256: digest,
+            path: archive_path.clone(),
+        }],
+    )
+    .await?;
 
     let staging_path = file_ops::runners_dir().join(format!(
         ".{version_name}.installing-{}",
@@ -632,8 +682,12 @@ async fn install_roundmcdev_bundle(
         .map_err(|error| format!("创建 RoundMCDev 下载目录失败：{error}"))?;
 
     let transfers = ROUNDMCDEV_ASSETS.map(|asset| assets::Asset {
-        name: asset.name, url: asset.url, id: asset.id, size: asset.expected_size,
-        sha256: asset.sha256, path: download_dir.join(asset.name),
+        name: asset.name,
+        url: asset.url,
+        id: asset.id,
+        size: asset.expected_size,
+        sha256: asset.sha256,
+        path: download_dir.join(asset.name),
     });
     assets::download(client, source, task_id, &transfers).await?;
     let archive_paths = ROUNDMCDEV_ASSETS.into_iter().zip(transfers.map(|a| a.path));
@@ -975,9 +1029,25 @@ fn extract_roundmcdev_zip(archive_path: &Path, destination: &Path) -> Result<(),
     Ok(())
 }
 
+fn proton_binaries_present(root: &Path) -> bool {
+    ["wine", "wineboot", "wineserver"].iter().all(|file| {
+        ["files/bin", "files/bin-wow64"]
+            .iter()
+            .any(|dir| root.join(dir).join(file).is_file())
+    })
+}
+
+fn proton_executables_present(root: &Path) -> bool {
+    ["wine", "wineboot", "wineserver"].iter().all(|file| {
+        ["files/bin", "files/bin-wow64"]
+            .iter()
+            .any(|dir| is_executable_file(&root.join(dir).join(file)))
+    })
+}
 fn roundmcdev_bundle_is_complete(bundle_root: &Path) -> bool {
     find_gdk_proton_root(&bundle_root.join("proton")).is_some_and(|proton_root| {
         proton_root.join("proton").is_file()
+            && proton_binaries_present(&proton_root)
             && find_named_file(&bundle_root.join("umu"), "umu-run").is_some()
     }) && bundle_root.join("gameFix").is_dir()
         && bundle_root
@@ -1330,6 +1400,7 @@ pub(crate) fn start_linux_runtime_install(plan: LinuxInstallPlan) -> String {
         .detail(format!("{} · {}", plan.distribution_name, command_preview,)),
     )
     .expect("task id must be unique");
+    crate::tasks::task_manager::register_cooperative_cancel(task_id.clone());
     append_task_log(&task_id, format!("将执行：{command_preview}"));
     append_task_log(
         &task_id,
@@ -1341,7 +1412,11 @@ pub(crate) fn start_linux_runtime_install(plan: LinuxInstallPlan) -> String {
     if let Err(error) = crate::tasks::runtime::spawn_io(async move {
         let outcome = run_install_command(&plan, &task_id_for_task).await;
         match outcome {
-            Ok(()) => finish_task(
+            _ if crate::tasks::task_manager::is_cancelled(&task_id_for_task) => {
+                finish_task(&task_id_for_task, TaskFinishStatus::Cancelled, None)
+            }
+            Ok(false) => finish_task(&task_id_for_task, TaskFinishStatus::Cancelled, None),
+            Ok(true) => finish_task(
                 &task_id_for_task,
                 TaskFinishStatus::Completed,
                 Some("兼容环境安装完成".to_string()),
@@ -1358,7 +1433,10 @@ pub(crate) fn start_linux_runtime_install(plan: LinuxInstallPlan) -> String {
     task_id
 }
 
-async fn run_install_command(plan: &LinuxInstallPlan, task_id: &str) -> Result<(), String> {
+async fn run_install_command(plan: &LinuxInstallPlan, task_id: &str) -> Result<bool, String> {
+    if crate::tasks::task_manager::is_cancelled(task_id) {
+        return Err("Cancelled".into());
+    }
     if !is_executable_file(&plan.authorization_program) {
         return Err(format!(
             "授权工具不可用：{}",
@@ -1389,11 +1467,7 @@ async fn run_install_command(plan: &LinuxInstallPlan, task_id: &str) -> Result<(
     let mut child = command
         .spawn()
         .map_err(|error| format!("无法启动授权安装程序：{error}"))?;
-    update_progress(
-        task_id,
-        ProgressUpdate::advance(0).stage(TaskStage::INSTALLING_LINUX_PACKAGES),
-    );
-    set_task_message(task_id, Some("系统包管理器正在安装依赖".to_string()));
+    set_task_message(task_id, Some("等待系统授权或包管理器执行".to_string()));
     let stdout_task = child
         .stdout
         .take()
@@ -1419,8 +1493,8 @@ async fn run_install_command(plan: &LinuxInstallPlan, task_id: &str) -> Result<(
     }
 
     match status.code() {
-        Some(0) => Ok(()),
-        Some(126) => Err("用户取消了管理员授权".to_string()),
+        Some(0) => Ok(true),
+        Some(126) => Ok(false),
         Some(127) => Err("授权失败，或当前桌面会话没有可用的授权代理".to_string()),
         Some(code) => Err(format!("包管理器安装失败，退出代码 {code}")),
         None => Err("安装程序被信号终止".to_string()),
@@ -1451,7 +1525,10 @@ where
                         OutputStream::Stderr => "stderr",
                     };
                     append_task_log(&task_id, format!("{stream}: {line}"));
-                    update_progress(&task_id, ProgressUpdate::advance(0));
+                    update_progress(
+                        &task_id,
+                        ProgressUpdate::advance(0).stage(TaskStage::INSTALLING_LINUX_PACKAGES),
+                    );
                 }
                 Ok(None) => break,
                 Err(error) => {
@@ -1468,61 +1545,7 @@ fn plan_i386_glibc_install(
     os_release: &OsRelease,
     distribution_name: Arc<str>,
 ) -> Option<LinuxInstallPlan> {
-    let authorization_program = find_program(&["pkexec"])?;
-    let family = format!("{} {}", os_release.id, os_release.id_like).to_ascii_lowercase();
-    let (package_manager, arguments, packages): (PathBuf, Arc<[Arc<str>]>, Arc<[Arc<str>]>) =
-        if contains_family(&family, &["fedora", "rhel", "centos", "rocky", "almalinux"]) {
-            (
-                find_program(&["dnf5", "dnf"])?,
-                Arc::from([
-                    Arc::<str>::from("-y"),
-                    Arc::<str>::from("install"),
-                    Arc::<str>::from("glibc.i686"),
-                ]),
-                Arc::from([Arc::<str>::from("glibc.i686")]),
-            )
-        } else if contains_family(&family, &["debian", "ubuntu", "mint", "pop"]) {
-            (
-                find_program(&["apt-get"])?,
-                Arc::from([
-                    Arc::<str>::from("-y"),
-                    Arc::<str>::from("install"),
-                    Arc::<str>::from("libc6-i386"),
-                ]),
-                Arc::from([Arc::<str>::from("libc6-i386")]),
-            )
-        } else if contains_family(&family, &["arch", "manjaro", "endeavouros"]) {
-            (
-                find_program(&["pacman"])?,
-                Arc::from([
-                    Arc::<str>::from("-S"),
-                    Arc::<str>::from("--needed"),
-                    Arc::<str>::from("--noconfirm"),
-                    Arc::<str>::from("lib32-glibc"),
-                ]),
-                Arc::from([Arc::<str>::from("lib32-glibc")]),
-            )
-        } else if contains_family(&family, &["suse", "opensuse"]) {
-            (
-                find_program(&["zypper"])?,
-                Arc::from([
-                    Arc::<str>::from("--non-interactive"),
-                    Arc::<str>::from("install"),
-                    Arc::<str>::from("glibc-32bit"),
-                ]),
-                Arc::from([Arc::<str>::from("glibc-32bit")]),
-            )
-        } else {
-            return None;
-        };
-
-    Some(LinuxInstallPlan {
-        distribution_name,
-        authorization_program,
-        package_manager,
-        arguments,
-        packages,
-    })
+    setup::loader_plan(os_release, distribution_name)
 }
 
 fn contains_family(family: &str, names: &[&str]) -> bool {
@@ -1679,10 +1702,6 @@ fn find_managed_runner() -> Option<Runner> {
                     })
                 })
         })
-}
-
-fn find_program(names: &[&str]) -> Option<PathBuf> {
-    names.iter().find_map(|name| find_in_path(name))
 }
 
 fn find_in_path(executable_name: &str) -> Option<PathBuf> {
@@ -1865,8 +1884,10 @@ mod tests {
         let proton_root = bundle_root.join("proton/GDK-Proton-xuser");
         std::fs::create_dir_all(proton_root.join("files/bin"))
             .expect("proton directory should be created");
-        std::fs::write(proton_root.join("files/bin/wine"), b"#!/bin/sh\n")
-            .expect("GDK wine executable should be written");
+        for file in ["wine", "wineboot", "wineserver"] {
+            std::fs::write(proton_root.join("files/bin").join(file), b"#!/bin/sh\n")
+                .expect("GDK executable should be written");
+        }
         std::fs::write(proton_root.join("proton"), b"#!/bin/sh\n")
             .expect("GDK proton wrapper should be written");
         std::fs::write(proton_root.join("compatibilitytool.vdf"), b"Manifest\n")
@@ -1889,6 +1910,9 @@ mod tests {
             Some(proton_root)
         );
         assert!(roundmcdev_bundle_is_complete(&bundle_root));
+        std::fs::remove_file(bundle_root.join("proton/GDK-Proton-xuser/files/bin/wineboot"))
+            .unwrap();
+        assert!(!roundmcdev_bundle_is_complete(&bundle_root));
         std::fs::remove_dir_all(&bundle_root).expect("bundle test directory should be removed");
     }
 

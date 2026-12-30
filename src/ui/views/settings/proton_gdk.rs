@@ -421,10 +421,10 @@ pub(super) fn render(c: &ThemeColors, _i18n: &I18n, state: &SettingsPageState) -
                         ))
                         .child(
                             command(c, "runtime-recheck", false)
-                                .child(t!("LinuxRuntime.recheck"))
+                                .child(t!("LinuxRuntime.setup_open"))
                                 .on_click(|ev, _, cx| {
                                     if ev.standard_click() {
-                                        refresh_runner_snapshot(cx);
+                                        crate::ui::hooks::use_linux_runtime::recheck(cx);
                                     }
                                 }),
                         ),

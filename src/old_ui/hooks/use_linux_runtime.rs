@@ -23,7 +23,7 @@ pub fn start_startup_check(cx: &mut App) {
 }
 
 pub fn recheck(cx: &mut App) {
-    let request_id = cx.update_global(|state: &mut LinuxRuntimeState, _cx| state.begin_check(true));
+    let request_id = cx.update_global(|state: &mut LinuxRuntimeState, _cx| state.begin_legacy_check(true));
     if let Some(request_id) = request_id {
         spawn_check(request_id, cx);
     }
@@ -44,7 +44,7 @@ pub fn open_proton_gdk_settings(cx: &mut App) {
 }
 
 pub fn authorize_and_install(cx: &mut App) {
-    let install = cx.update_global(|state: &mut LinuxRuntimeState, _cx| state.begin_install());
+    let install = cx.update_global(|state: &mut LinuxRuntimeState, _cx| state.begin_legacy_install());
     let Some((request_id, plan)) = install else {
         return;
     };
