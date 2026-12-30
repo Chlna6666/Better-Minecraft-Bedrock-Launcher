@@ -54,7 +54,6 @@ fn local_asset_roundtrips() {
     if fs::hard_link(binary, &exe).is_err() {
         fs::copy(binary, &exe).unwrap();
     }
-    let data = tmp.path().join("roaming/BMCBL");
     let target = tmp
         .path()
         .join("local/Packages/Microsoft.MinecraftUWP_8wekyb3d8bbwe/LocalState/games/com.mojang");
@@ -238,7 +237,7 @@ fn local_asset_roundtrips() {
 
     #[cfg(windows)]
     {
-        let instance = data.join("versions/Alpha");
+        let instance = tmp.path().join("roaming/BMCBL/versions/Alpha");
         fs::create_dir_all(&instance).unwrap();
         fs::write(instance.join("Minecraft.Windows.exe"), "inert fixture").unwrap();
         fs::write(

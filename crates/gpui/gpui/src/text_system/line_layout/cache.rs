@@ -171,11 +171,6 @@ impl<V, M> Default for LayoutStore<V, M> {
 }
 
 impl<V, M: Default> LayoutStore<V, M> {
-    #[cfg(test)]
-    fn lookup(&mut self, key: &dyn AsCacheKeyRef, epoch: u64) -> Option<(Arc<V>, bool)> {
-        self.lookup_recorded(key, epoch, false).map(|(layout, reused, _)| (layout, reused))
-    }
-
     fn lookup_recorded(&mut self, key: &dyn AsCacheKeyRef, epoch: u64, row_access: bool) -> Option<(Arc<V>, bool, usize)> {
         let id = *self.keys.get(key)?;
         let entry = self.slots[id].as_mut().expect("live text layout slot");

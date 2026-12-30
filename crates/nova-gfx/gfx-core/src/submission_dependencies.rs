@@ -561,6 +561,11 @@ mod tests {
     fn use_of(span: GpuResourceSpan, access: GpuAccess) -> GpuSubmissionAccess {
         GpuSubmissionAccess { span, access }
     }
+    // A synthetic edge for graph bookkeeping tests, not evidence from a real GPU.
+    fn modeled_wait(producer: SubmissionId, target_queue: GpuQueueId) -> GpuNativeWaitProof {
+        GpuNativeWaitProof { producer, target_queue }
+    }
+
     fn record(
         id_: u32,
         queue: GpuQueueId,
@@ -569,9 +574,7 @@ mod tests {
     ) -> GpuSubmissionRecord {
         let mut record = GpuSubmissionRecord::new(id(id_), queue, GpuWorkStage::Compute, uses);
         for waited in waits {
-            // SAFETY: The test explicitly models a successful native GPU wait
-            // on this same target queue; no hardware submission is claimed.
-            let proof = unsafe { GpuNativeWaitProof::after_native_wait(waited, queue) };
+            let proof = modeled_wait(waited, queue);
             record.add_native_gpu_wait(proof).unwrap();
         }
         record
@@ -584,8 +587,7 @@ mod tests {
             index: 0,
         };
         let graphics = GpuQueueId::PRIMARY;
-        // SAFETY: This is a unit-test model of native GPU queue waits.
-        let proof = unsafe { GpuNativeWaitProof::after_native_wait(id(91), transfer) };
+        let proof = modeled_wait(id(91), transfer);
         let mut record = GpuSubmissionRecord::new(id(92), graphics, GpuWorkStage::Graphics, vec![]);
         assert!(record.add_native_gpu_wait(proof).is_err());
         assert_eq!(record.gpu_waits().count(), 0);

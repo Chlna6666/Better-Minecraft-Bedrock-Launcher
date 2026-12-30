@@ -6,4 +6,4 @@ mod window;
 pub use dispatcher::*;
 pub(crate) use display::*;
 pub(crate) use implementation::*;
-pub(crate) use window::*;
+pub use window::TestWindow;

@@ -15,7 +15,7 @@ use crate::{
     MemoryLocation, Origin2d, PresentationDevice, RenderPassCommands, RenderPassDescriptor, Result,
     TextureBufferCopy, TextureDataLayout, TextureDescriptor, TextureDimension, TextureId,
     TextureTransferDevice, TextureUsage, TextureViewDescriptor, TextureViewId,
-    TextureWriteDescriptor, texture_copy_buffer_bytes, texture_copy_row_pitch,
+    TextureWriteDescriptor, texture_copy_buffer_bytes,
 };
 
 /// Clears a 4x multisampled color+depth pass and resolves the color into a single-sample

@@ -1,6 +1,6 @@
-#![expect(
-    unsafe_code,
-    reason = "the Windows test platform initializes and releases a COM imaging factory"
+#![cfg_attr(
+    target_os = "windows",
+    expect(unsafe_code, reason = "the Windows test platform initializes and releases a COM imaging factory")
 )]
 
 use crate::{
@@ -59,6 +59,7 @@ pub(crate) struct TestPrompts {
 }
 
 impl TestPlatform {
+    #[cfg(test)]
     pub(crate) fn set_displays(&self, displays: Vec<TestDisplay>) {
         *self.displays.borrow_mut() = displays;
         let callback = self.displays_changed.borrow_mut().take();

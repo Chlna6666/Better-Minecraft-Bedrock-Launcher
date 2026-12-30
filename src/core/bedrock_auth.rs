@@ -383,9 +383,9 @@ fn local_account_snapshot() -> LocalAccountState {
         .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
 }
 
-fn publish_snapshot(mut snapshot: AuthSnapshot, #[allow(unused_variables)] switching: bool) {
+fn publish_snapshot(snapshot: AuthSnapshot, #[allow(unused_variables)] switching: bool) {
     #[cfg(target_os = "windows")]
-    {
+    let snapshot = {
         let local = local_account_snapshot();
         // A cached system identity can fill the UI during startup only. Launch
         // decisions still require the live probe or explicit provider choice.
@@ -396,7 +396,7 @@ fn publish_snapshot(mut snapshot: AuthSnapshot, #[allow(unused_variables)] switc
         );
         let phase = snapshot.phase;
         let error = snapshot.error.clone();
-        snapshot = merge_local_account_snapshot(snapshot, select_system, &local);
+        let mut snapshot = merge_local_account_snapshot(snapshot, select_system, &local);
         if select_system && switching {
             if phase == AuthPhase::Error {
                 snapshot.phase = phase;
@@ -405,7 +405,8 @@ fn publish_snapshot(mut snapshot: AuthSnapshot, #[allow(unused_variables)] switc
                 snapshot.phase = AuthPhase::SwitchingAccount;
             }
         }
-    }
+        snapshot
+    };
     AUTH_STATE.0.send_replace(snapshot);
 }
 

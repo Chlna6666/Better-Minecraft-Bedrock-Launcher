@@ -175,12 +175,11 @@ pub fn spawn_working_set_trim_task(reason: &'static str) -> std::thread::JoinHan
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 
     #[test]
-    #[cfg(windows)]
     fn test_empty_working_set() {
         let stats = empty_working_set();
         assert!(stats.working_set_kb > 0);

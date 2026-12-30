@@ -70,11 +70,10 @@ impl SocketListener {
             }
             match accept_peer(fd.as_raw_fd()) {
                 Ok(Some(connection)) => {
-                    return serve_connection(
-                        unsafe { OwnedFd::from_raw_fd(connection) },
-                        &key,
-                        payload,
-                    );
+                    // SAFETY: a successful accept4 returns a new fd owned by this caller.
+                    #[expect(unsafe_code, reason = "adopt the newly accepted descriptor exactly once")]
+                    let connection = unsafe { OwnedFd::from_raw_fd(connection) };
+                    return serve_connection(connection, &key, payload);
                 }
                 Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
                 Err(error) => return Err(format!("接受凭证套接字连接失败：{error}")),
@@ -92,7 +91,7 @@ fn serve_connection(
     // may read the session.
     let peer_uid = peer_uid_of(connection.as_raw_fd())
         .map_err(|error| format!("读取对端凭证失败：{error}"))?;
-    let expected_uid = unsafe { getuid() };
+    let expected_uid = getuid();
     if peer_uid != expected_uid {
         return Err(format!(
             "拒绝来自其他用户 (uid {peer_uid}) 的凭证套接字连接"
@@ -118,8 +117,10 @@ fn serve_connection(
     Ok(())
 }
 
+// SAFETY: getuid(void) has no caller preconditions and returns Linux uid_t.
+#[expect(unsafe_code, reason = "declare the Linux getuid ABI")]
 unsafe extern "C" {
-    fn getuid() -> u32;
+    safe fn getuid() -> u32;
 }
 
 #[expect(
@@ -129,6 +130,7 @@ unsafe extern "C" {
 fn accept_peer(listener_fd: i32) -> Result<Option<i32>, String> {
     // The listening socket is non-blocking; accepted connections stay
     // blocking (flags = 0) so key verification and frame writes are simple.
+    // SAFETY: the listener remains owned by the caller; both optional address pointers are null.
     let fd = unsafe { accept4(listener_fd, std::ptr::null_mut(), std::ptr::null_mut(), 0) };
     if fd >= 0 {
         return Ok(Some(fd));
@@ -158,6 +160,8 @@ fn set_socket_timeouts(fd: i32) {
     const SO_SNDTIMEO: i32 = 21;
     let length = std::mem::size_of::<TimeVal>() as u32;
     for option in [SO_RCVTIMEO, SO_SNDTIMEO] {
+        // SAFETY: timeout is an initialized Linux timeval, borrowed for this call only.
+        #[expect(unsafe_code, reason = "pass the timeout buffer to Linux setsockopt")]
         let _ = unsafe {
             setsockopt(
                 fd,
@@ -185,6 +189,8 @@ fn peer_uid_of(fd: i32) -> Result<u32, String> {
     let mut length = std::mem::size_of::<Ucred>() as u32;
     const SOL_SOCKET: i32 = 1;
     const SO_PEERCRED: i32 = 17;
+    // SAFETY: both output pointers are exclusive and live; length is the full size of cred.
+    #[expect(unsafe_code, reason = "read Linux SO_PEERCRED into the bounded output buffer")]
     let result = unsafe {
         getsockopt(
             fd,
@@ -200,6 +206,8 @@ fn peer_uid_of(fd: i32) -> Result<u32, String> {
     Ok(cred.uid)
 }
 
+// SAFETY: these Linux C signatures use socklen_t (u32) and synchronous borrowed buffers.
+#[expect(unsafe_code, reason = "declare the Linux socket-option and accept4 ABI")]
 unsafe extern "C" {
     fn getsockopt(
         fd: i32,
@@ -221,6 +229,8 @@ unsafe extern "C" {
 fn read_exact_fd(fd: i32, buffer: &mut [u8]) -> Result<(), String> {
     let mut offset = 0usize;
     while offset < buffer.len() {
+        // SAFETY: the exclusive suffix lives through read; the count is exactly its length.
+        #[expect(unsafe_code, reason = "Linux read writes to the remaining initialized slice")]
         let read = unsafe {
             read(
                 fd,
@@ -246,6 +256,8 @@ fn read_exact_fd(fd: i32, buffer: &mut [u8]) -> Result<(), String> {
 fn write_all_fd(fd: i32, buffer: &[u8]) -> Result<(), String> {
     let mut offset = 0usize;
     while offset < buffer.len() {
+        // SAFETY: write only borrows the suffix and receives no more than its readable length.
+        #[expect(unsafe_code, reason = "pass the readable suffix to Linux write")]
         let written = unsafe { write(fd, buffer[offset..].as_ptr().cast(), buffer.len() - offset) };
         if written < 0 {
             let err = std::io::Error::last_os_error();
@@ -259,6 +271,8 @@ fn write_all_fd(fd: i32, buffer: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+// SAFETY: descriptors, pointer types and ssize_t/size_t match the Linux ABI.
+#[expect(unsafe_code, reason = "declare the Linux descriptor and socket ABI")]
 unsafe extern "C" {
     fn read(fd: i32, buffer: *mut core::ffi::c_void, count: usize) -> isize;
     fn write(fd: i32, buffer: *const core::ffi::c_void, count: usize) -> isize;
@@ -275,6 +289,7 @@ fn fill_random(buffer: &mut [u8]) -> Result<(), String> {
     let mut offset = 0usize;
     while offset < buffer.len() {
         let result: i64;
+        // SAFETY: getrandom receives the writable suffix, its exact length, and no flags.
         unsafe {
             core::arch::asm!(
                 "syscall",
@@ -306,6 +321,8 @@ fn create_abstract_listener() -> Result<(OwnedFd, Vec<u8>), String> {
     const AF_UNIX: i32 = 1;
     const SOCK_STREAM: i32 = 1;
     // Non-blocking listener so serve_once can poll accept with a deadline.
+    // SAFETY: socket takes value arguments only and returns a newly owned fd or -1.
+    #[expect(unsafe_code, reason = "create the kernel abstract socket")]
     let fd = unsafe { socket(AF_UNIX, SOCK_STREAM | LIBC_SOCK_NONBLOCK, 0) };
     if fd < 0 {
         return Err(std::io::Error::last_os_error().to_string());
@@ -337,17 +354,30 @@ fn create_abstract_listener() -> Result<(OwnedFd, Vec<u8>), String> {
         address.path[slot] = *byte;
     }
     let length = (std::mem::size_of::<u16>() + 1 + name.len()) as u32;
-    if unsafe { bind(fd, (&address as *const SockAddrUn).cast(), length) } != 0 {
+    // SAFETY: the initialized repr(C) address covers family, leading NUL and the 32-byte name.
+    #[expect(unsafe_code, reason = "bind the borrowed Linux abstract sockaddr")]
+    let bind_result = unsafe { bind(fd, (&address as *const SockAddrUn).cast(), length) };
+    if bind_result != 0 {
         let error = std::io::Error::last_os_error().to_string();
+        // SAFETY: the raw descriptor has no other owner and this branch returns immediately.
+        #[expect(unsafe_code, reason = "release the untransferred socket on error")]
         unsafe { close(fd) };
         return Err(format!("绑定凭证套接字失败：{error}"));
     }
-    if unsafe { listen(fd, 1) } != 0 {
+    // SAFETY: fd is still the open socket owned by this function.
+    #[expect(unsafe_code, reason = "listen on the newly bound descriptor")]
+    let listen_result = unsafe { listen(fd, 1) };
+    if listen_result != 0 {
         let error = std::io::Error::last_os_error().to_string();
+        // SAFETY: the raw descriptor has no other owner and this branch returns immediately.
+        #[expect(unsafe_code, reason = "release the untransferred socket on error")]
         unsafe { close(fd) };
         return Err(format!("监听凭证套接字失败：{error}"));
     }
-    Ok((unsafe { OwnedFd::from_raw_fd(fd) }, name))
+    // SAFETY: the success path has not closed or transferred this fd.
+    #[expect(unsafe_code, reason = "transfer ownership of the listening descriptor exactly once")]
+    let listener = unsafe { OwnedFd::from_raw_fd(fd) };
+    Ok((listener, name))
 }
 
 impl PreparedLaunchAuth {
@@ -429,7 +459,7 @@ impl PreparedLaunchAuth {
 }
 
 fn create_stderr_channel(
-    payload: &[u8],
+    _payload: &[u8],
 ) -> Result<(SocketListener, OwnedFd, std::process::Stdio), String> {
     protect_process_fds();
     let (socket_fd, socket_name) =
@@ -494,6 +524,7 @@ fn protect_process_fds() {
     }
     // Best effort: other local processes with the same UID must not be able
     // to open this process's /proc/<pid>/fd entries and intercept credentials.
+    // SAFETY: PR_SET_DUMPABLE takes numeric arguments and borrows no pointers.
     unsafe {
         let _ = prctl(4, 0, 0, 0, 0);
     }
@@ -760,7 +791,6 @@ mod tests {
     use super::{
         FRAME_HEADER_SIZE, FRAME_MAGIC, FRAME_VERSION, INTRO_HEADER_SIZE, INTRO_KEY_SIZE,
         INTRO_MAGIC, create_stderr_channel, encode_socket_frame, session_is_current,
-        update_registry_section, wine_system_registry_path,
     };
 
     #[test]

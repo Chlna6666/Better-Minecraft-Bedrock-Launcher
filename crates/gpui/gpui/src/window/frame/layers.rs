@@ -1051,7 +1051,7 @@ fn raster_background(scene: &Scene, index: usize, visible: Bounds<ScaledPixels>)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Bounds, Pixels, Quad, ScaledPixels, point, size, scene::{Painter, PaintOperation, Primitive}};
+    use crate::{Bounds, Quad, ScaledPixels, point, size, scene::{Painter, PaintOperation, Primitive}};
 
     #[test]
     fn ordered_root_retains_both_outside_spans() {

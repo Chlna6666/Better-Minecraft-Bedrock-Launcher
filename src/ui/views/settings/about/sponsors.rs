@@ -487,7 +487,7 @@ mod tests {
                 ..Default::default()
             });
         });
-        let (_, mut visual) = cx.add_window_view(|_, cx| {
+        let (_, visual) = cx.add_window_view(|_, cx| {
             cx.observe_global::<SettingsPageState>(|_, cx| cx.notify())
                 .detach();
             SponsorProbe
