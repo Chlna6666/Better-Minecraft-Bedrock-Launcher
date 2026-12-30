@@ -65,8 +65,9 @@ pub(crate) struct TestWindowState {
     background_appearance: WindowBackgroundAppearance,
 }
 
+/// Window used by the in-process test platform.
 #[derive(Clone)]
-pub(crate) struct TestWindow(pub(crate) Rc<Mutex<TestWindowState>>);
+pub struct TestWindow(pub(crate) Rc<Mutex<TestWindowState>>);
 
 impl HasWindowHandle for TestWindow {
     fn window_handle(
@@ -108,7 +109,7 @@ impl TestWindow {
         self.0.lock().submitted_packet.take()
     }
 
-    pub fn new(
+    pub(crate) fn new(
         handle: AnyWindowHandle,
         params: WindowParams,
         platform: Weak<TestPlatform>,
@@ -165,19 +166,21 @@ impl TestWindow {
         })))
     }
 
+    #[cfg(test)]
     pub(crate) fn simulate_display_change(&mut self, display: Rc<dyn PlatformDisplay>) {
         self.0.lock().display = display;
         self.simulate_resize(self.content_size());
     }
 
-    pub fn simulate_close(&self) {
+    #[cfg(test)]
+    pub(crate) fn simulate_close(&self) {
         let callback = self.0.lock().close_callback.take();
         if let Some(callback) = callback {
             callback();
         }
     }
 
-    pub fn simulate_resize(&mut self, size: Size<Pixels>) {
+    pub(crate) fn simulate_resize(&mut self, size: Size<Pixels>) {
         let scale_factor = self.scale_factor();
         let mut lock = self.0.lock();
         let Some(mut callback) = lock.resize_callback.take() else {
@@ -191,7 +194,7 @@ impl TestWindow {
 
     /// Simulates moving this test window to a display with a different scale factor while
     /// preserving its logical bounds.
-    pub fn simulate_scale_factor_change(&mut self, scale_factor: f32) {
+    pub(crate) fn simulate_scale_factor_change(&mut self, scale_factor: f32) {
         assert!(
             scale_factor.is_finite() && scale_factor > 0.0,
             "test scale factor must be finite and positive"
@@ -214,7 +217,8 @@ impl TestWindow {
         self.0.lock().active_status_change_callback = Some(callback);
     }
 
-    pub fn simulate_appearance_change(&self, appearance: WindowAppearance) {
+    #[cfg(test)]
+    pub(crate) fn simulate_appearance_change(&self, appearance: WindowAppearance) {
         let mut lock = self.0.lock();
         lock.appearance = appearance;
         let Some(mut callback) = lock.appearance_change_callback.take() else {
@@ -225,7 +229,7 @@ impl TestWindow {
         self.0.lock().appearance_change_callback = Some(callback);
     }
 
-    pub fn simulate_input(&mut self, event: PlatformInput) -> bool {
+    pub(crate) fn simulate_input(&mut self, event: PlatformInput) -> bool {
         let mut lock = self.0.lock();
         let Some(mut callback) = lock.input_callback.take() else {
             return false;

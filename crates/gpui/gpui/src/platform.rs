@@ -126,5 +126,7 @@ pub(crate) use nova::{AtlasPixelEncodingBenchmarkCore, AtlasUploadBenchmarkCore,
 pub use presentation_owner::OwnedNovaRenderer;
 pub use semantic_version::SemanticVersion;
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
+pub use test::TestWindow;
+#[cfg(any(test, feature = "test-support", feature = "bench-support"))]
 pub(crate) use test::*;
 pub use traits::*;
