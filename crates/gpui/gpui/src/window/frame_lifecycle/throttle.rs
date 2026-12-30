@@ -111,7 +111,7 @@ impl WindowFrameThrottle {
             let interval = now.saturating_duration_since(previous);
             if interval >= MIN_PLATFORM_FRAME_INTERVAL {
                 self.observed_platform_frame_interval =
-                    Some(interval.min(MAX_PLATFORM_FRAME_INTERVAL));
+                    (interval <= MAX_PLATFORM_FRAME_INTERVAL).then_some(interval);
             }
         }
         self.last_platform_frame_started_at = Some(now);
@@ -133,11 +133,15 @@ impl WindowFrameThrottle {
         if let Some(previous) = self.last_presented_frame_at {
             let interval = now.saturating_duration_since(previous);
             if interval >= MIN_PLATFORM_FRAME_INTERVAL {
-                let interval = interval.min(MAX_PLATFORM_FRAME_INTERVAL);
-                self.observed_present_interval = Some(match self.observed_present_interval {
-                    Some(current) if current > interval => average_duration(current, interval),
-                    _ => interval,
-                });
+                if interval <= MAX_PLATFORM_FRAME_INTERVAL {
+                    self.observed_present_interval = Some(match self.observed_present_interval {
+                        Some(current) if current > interval => average_duration(current, interval),
+                        _ => interval,
+                    });
+                } else {
+                    // A long idle gap is not this window's presentation cadence.
+                    self.observed_present_interval = None;
+                }
             }
         }
         self.last_presented_frame_at = Some(now);
@@ -386,5 +390,19 @@ mod tests {
 
         assert!(!throttle.should_delay(now));
         assert!(!throttle.retry_timer_fired(generation, now + Duration::from_millis(8)));
+    }
+
+    #[test]
+    fn long_idle_gaps_do_not_become_watchdog_cadence_hints() {
+        let mut throttle = WindowFrameThrottle::default();
+        let now = Instant::now();
+        throttle.record_presented_frame(now);
+        throttle.record_platform_frame_start(now);
+        let idle = Duration::from_secs(600);
+        throttle.record_presented_frame(now + idle);
+        throttle.record_platform_frame_start(now + idle);
+
+        assert_eq!(throttle.present_interval_hint(now + idle), None);
+        assert_eq!(throttle.platform_frame_interval_hint(now + idle), None);
     }
 }

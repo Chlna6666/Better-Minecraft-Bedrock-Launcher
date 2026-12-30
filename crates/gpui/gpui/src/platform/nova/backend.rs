@@ -277,6 +277,52 @@ impl NovaBackend {
         }
     }
 
+    /// Releases a stalled native present-readiness wait for one retry.
+    pub(super) fn reset_present_readiness(&mut self, swapchain: SwapchainId) -> Result<bool> {
+        match self {
+            #[cfg(all(
+                feature = "nova-gfx-opengl",
+                any(target_os = "windows", target_os = "linux", target_os = "android")
+            ))]
+            Self::OpenGl(device) => Ok(gfx_core::PresentationDevice::reset_present_readiness(
+                device, swapchain,
+            )?),
+            #[cfg(all(feature = "nova-gfx-dx11", target_os = "windows"))]
+            Self::Dx11(device) => Ok(gfx_core::PresentationDevice::reset_present_readiness(
+                device, swapchain,
+            )?),
+            #[cfg(all(feature = "nova-gfx-dx12", target_os = "windows"))]
+            Self::Dx12(device) => Ok(gfx_core::PresentationDevice::reset_present_readiness(
+                device, swapchain,
+            )?),
+            #[cfg(all(feature = "nova-gfx-metal", target_os = "macos"))]
+            Self::Metal(device) => Ok(gfx_core::PresentationDevice::reset_present_readiness(
+                device, swapchain,
+            )?),
+            #[cfg(all(
+                feature = "nova-gfx-vulkan",
+                any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
+            ))]
+            Self::Vulkan(device) => Ok(gfx_core::PresentationDevice::reset_present_readiness(
+                device, swapchain,
+            )?),
+            #[cfg(not(any(
+                all(
+                    feature = "nova-gfx-opengl",
+                    any(target_os = "windows", target_os = "linux", target_os = "android")
+                ),
+                all(feature = "nova-gfx-dx11", target_os = "windows"),
+                all(feature = "nova-gfx-dx12", target_os = "windows"),
+                all(feature = "nova-gfx-metal", target_os = "macos"),
+                all(
+                    feature = "nova-gfx-vulkan",
+                    any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
+                )
+            )))]
+            Self::Unavailable => Ok(false),
+        }
+    }
+
     pub(super) fn request_frame_ready(
         &mut self,
         _swapchain: SwapchainId,

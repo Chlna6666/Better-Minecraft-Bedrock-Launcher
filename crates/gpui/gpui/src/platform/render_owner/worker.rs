@@ -14,8 +14,12 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
+
+// Flip-model swapchains can stop signaling native readiness while occluded.
+// After this bounded wait the owner releases the stalled wait for one attempt.
+const PRESENT_READINESS_STALL_TIMEOUT: Duration = Duration::from_millis(250);
 
 #[cfg(all(
     test,
@@ -174,6 +178,7 @@ pub(super) struct Entry {
     // A resize resource/fence wait cannot be satisfied by a DXGI frame-ready
     // notification. Keep its latest packet alive with bounded GPU-owner polling.
     ready_poll_required: bool,
+    readiness_wait_started: Option<Instant>,
     /// A native readiness registration after a successful Present, without
     /// a scene waiting for submission. It releases producer credit only.
     #[cfg(target_os = "windows")]
@@ -217,6 +222,7 @@ impl Entry {
             ready_registration: Arc::new(AtomicU64::new(0)),
             next_ready_registration: 0,
             ready_poll_required: false,
+            readiness_wait_started: None,
             #[cfg(target_os = "windows")]
             producer_credit_only: false,
             #[cfg(target_os = "windows")]
@@ -730,10 +736,12 @@ impl Entry {
             Err(error) => return Err(error),
         };
         if readiness == PresentReadiness::Ready {
+            self.readiness_wait_started = None;
             self.ready_poll_required = false;
             return Ok(true);
         }
         if readiness == PresentReadiness::Resources {
+            self.readiness_wait_started = None;
             // The size change is still waiting on resources/submission retirement,
             // not on the old swapchain's frame latency event. Such an event may
             // never fire again, especially across a Vulkan swapchain recreation.
@@ -741,6 +749,44 @@ impl Entry {
             self.ready_poll_required = true;
             self.arm_resource_readiness();
             return Ok(false);
+        }
+        let waited = self
+            .readiness_wait_started
+            .get_or_insert_with(Instant::now)
+            .elapsed();
+        if waited >= PRESENT_READINESS_STALL_TIMEOUT {
+            self.readiness_wait_started = None;
+            self.ready_registration.store(0, Ordering::Release);
+            self.ready_poll_required = false;
+            match self.renderer.reset_present_readiness() {
+                Ok(true) => {
+                    log::warn!(
+                        target: "gpui_gpu_stall",
+                        "released stalled native present readiness: owner_id={} window_id={:?} waited_us={}",
+                        self.id,
+                        self.window_id,
+                        waited.as_micros()
+                    );
+                    match self
+                        .renderer
+                        .presentation_readiness(scene_epoch, scene_extent)?
+                    {
+                        PresentReadiness::Ready => return Ok(true),
+                        PresentReadiness::Resources => {
+                            self.ready_poll_required = true;
+                            self.arm_resource_readiness();
+                            return Ok(false);
+                        }
+                        PresentReadiness::NativeFrame => {}
+                    }
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    log::debug!(
+                        "failed to release stalled native present readiness: {error:#}"
+                    );
+                }
+            }
         }
         // Count only native pacing preflight rejections, never resize or resource deferrals.
         crate::diagnostics::performance_metrics::record_present_preflight_deferred(self.id);

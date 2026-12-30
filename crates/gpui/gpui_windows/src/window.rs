@@ -239,6 +239,8 @@ const SIZE_MOVE_LOOP_TIMER_ID: usize = 0x4750_5549;
 // WM_PAINT / winit RedrawRequested must never become a second high-frequency
 // animation clock alongside DWM VSync. Recover only if native frame delivery stalls.
 const UNPACED_FRAME_WATCHDOG_INTERVAL: Duration = Duration::from_millis(33);
+// A stalled GPU readiness wait must not gate UI frame requests forever.
+const UI_FRAME_BACKPRESSURE_STALL_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Prefer DWM's cadence even during live resizing. Running a full GPUI
 /// commit on every WM_SIZE/WM_APP wake can starve the native drag loop when
@@ -1276,10 +1278,10 @@ impl WindowsWindow {
     }
 
     pub(crate) fn request_frame(&self, options: PlatformFrameRequest) {
-        if !self.0.queue_frame_request(options) {
-            return;
+        let newly_pending = self.0.queue_frame_request(options);
+        if newly_pending {
+            record_redraw_request(self.0.handle.window_id().data().as_ffi());
         }
-        record_redraw_request(self.0.handle.window_id().data().as_ffi());
         if self.is_content_ready() && self.current_visibility() != WindowVisibility::Visible {
             return;
         }
@@ -1290,6 +1292,8 @@ impl WindowsWindow {
         {
             return;
         }
+        // A retry may merge into an already-latched slot after its native wake was
+        // lost. Re-arming is cheap: the scheduler coalesces pending wakes.
         if !self.request_native_frame_tick() {
             self.window().request_redraw();
         }
@@ -1699,6 +1703,7 @@ pub(crate) struct WindowsWindowInner {
     // Retain one retry bit so the next native cadence re-reads the authoritative HWND size.
     pending_native_size_retry: Cell<bool>,
     frame_dispatch_in_progress: Cell<bool>,
+    backpressure_since: Cell<Option<Instant>>,
     ui_frame_cadence: Cell<gpui::platform::FrameCadence>,
 
     // Native and watchdog frame starts are separate clocks. OS WM_PAINT and modal
@@ -1816,9 +1821,19 @@ impl WindowsWindow {
     }
 
     fn ui_frame_backpressured(&self) -> bool {
-        self.0.renderer.try_borrow().ok().is_some_and(|renderer| {
+        let backpressured = self.0.renderer.try_borrow().ok().is_some_and(|renderer| {
             matches!(&*renderer, WindowsRendererState::Ready(owner) if owner.ui_frame_backpressured())
-        })
+        });
+        if !backpressured {
+            self.0.backpressure_since.set(None);
+            return false;
+        }
+        let started = self.0.backpressure_since.get().unwrap_or_else(|| {
+            let now = Instant::now();
+            self.0.backpressure_since.set(Some(now));
+            now
+        });
+        started.elapsed() < UI_FRAME_BACKPRESSURE_STALL_TIMEOUT
     }
 
     fn claim_ui_frame(&self, display_tick: Option<Instant>, geometry_pending: bool) -> bool {
@@ -1917,7 +1932,7 @@ impl WindowsWindow {
 
     fn submit_render_packet(
         &self,
-        packet: PresentationPacket,
+        mut packet: PresentationPacket,
         framebuffer_only: bool,
     ) -> PlatformFrameResult {
         // A redraw already in transit can outlive minimization. Keep its latest
@@ -1964,6 +1979,11 @@ impl WindowsWindow {
             packet.layout_epoch(),
         ) {
             return defer_scene_until_native_frame(self, packet, framebuffer_only);
+        }
+        if !framebuffer_only
+            && let Some(stale) = self.0.pending_scene.borrow_mut().take()
+        {
+            packet.merge_pending_damage_from(&stale.packet);
         }
         let (result, has_submitted_frame, pending_gpu_work) = {
             let renderer_state = self.0.renderer.borrow();
@@ -2186,6 +2206,7 @@ impl WindowsWindow {
             committed_scale_factor: Cell::new(scale_factor),
             pending_native_size_retry: Cell::new(false),
             frame_dispatch_in_progress: Cell::new(false),
+            backpressure_since: Cell::new(None),
             ui_frame_cadence: Cell::default(),
 
             last_native_vsync_frame_at: Cell::new(None),

@@ -20,6 +20,7 @@ const MIN_FRAME_WATCHDOG_TIMEOUT: Duration = Duration::from_millis(16);
 const MAX_FRAME_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(2);
 const FRAME_WATCHDOG_MISSED_FRAME_COUNT: u32 = 2;
 const MAX_FRAME_WATCHDOG_BACKOFF_SHIFT: u32 = 5;
+const DIRECT_FRAME_RECOVERY_ATTEMPT: u8 = 2;
 const RECENT_INPUT_DIRTY_FRAME_GRACE: Duration = Duration::from_millis(500);
 #[cfg(test)]
 pub(super) const DIRTY_FRAME_BACKPRESSURE_BUDGET: Duration = Duration::from_millis(4);
@@ -738,7 +739,7 @@ impl Window {
             .clamp(MIN_FRAME_WATCHDOG_TIMEOUT, MAX_FRAME_WATCHDOG_TIMEOUT)
     }
 
-    pub(super) fn recover_stalled_platform_frame(&mut self, generation: u64, _cx: &mut App) {
+    pub(super) fn recover_stalled_platform_frame(&mut self, generation: u64, cx: &mut App) {
         let watchdog = self.frame_watchdog.get();
         if !watchdog.platform_pending || watchdog.platform_generation != generation {
             return;
@@ -775,10 +776,11 @@ impl Window {
         self.platform_window.frame_request_timed_out(frame_request);
         let mut watchdog = self.frame_watchdog.get();
         watchdog.platform_recovery_attempts = watchdog.platform_recovery_attempts.saturating_add(1);
+        let direct_recovery = watchdog.platform_recovery_attempts >= DIRECT_FRAME_RECOVERY_ATTEMPT;
         self.frame_watchdog.set(watchdog);
         let watchdog_timeout = self.platform_frame_watchdog_timeout();
         log::warn!(
-            "gpui stalled platform frame; retrying window frame request: window={} generation={} watchdog_timeout_us={} active={} visible={} minimized={} dirty={} refreshing={} scheduled={} ui_commit={} presentation={}",
+            "gpui stalled platform frame; retrying window frame request: window={} generation={} watchdog_timeout_us={} active={} visible={} minimized={} dirty={} refreshing={} scheduled={} ui_commit={} presentation={} direct={}",
             self.handle.window_id().as_u64(),
             generation,
             watchdog_timeout.as_micros(),
@@ -789,15 +791,24 @@ impl Window {
             self.refreshing,
             self.dirty_frame_scheduled,
             frame_request.ui_commit_required(),
-            frame_request.presentation_required()
+            frame_request.presentation_required(),
+            direct_recovery
         );
 
-        // Keep the window's native frame source as the only cadence owner. Running the frame
-        // directly here would sample animations on the watchdog timer and could create a second
-        // presentation outside this window's VSync/request coalescing path.
         self.clear_platform_frame_watchdog();
         self.record_frame_request_reason(FrameRequestReason::Recovery);
-        self.retry_platform_frame(frame_request);
+        if direct_recovery {
+            // Native wakeups have repeatedly failed to reach the UI owner. Run the
+            // coalesced frame directly so a lost platform callback or stalled
+            // compositor wait cannot strand dirty work indefinitely.
+            self.run_platform_frame(frame_request, cx);
+        } else {
+            // Keep the window's native frame source as the cadence owner for the
+            // first recovery attempt. Running every retry directly would sample
+            // animations on the watchdog timer and could create a second
+            // presentation outside this window's VSync/request coalescing path.
+            self.retry_platform_frame(frame_request);
+        }
     }
 
     pub(super) fn rearm_platform_frame_watchdog(&mut self) {

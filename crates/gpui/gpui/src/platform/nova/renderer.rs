@@ -524,6 +524,10 @@ impl NovaRenderer {
         lock_backend(&self.backend).request_frame_ready(self.swapchain, callback)
     }
 
+    pub(crate) fn reset_present_readiness(&mut self) -> Result<bool> {
+        lock_backend(&self.backend).reset_present_readiness(self.swapchain)
+    }
+
     pub(crate) fn surface_capabilities(&self) -> gfx_core::SurfaceCapabilities {
         lock_backend(&self.backend).surface_capabilities(self.swapchain)
     }

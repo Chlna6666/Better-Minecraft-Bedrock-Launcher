@@ -3782,6 +3782,8 @@ fn stalled_platform_frame_request_retries_through_platform_scheduler(cx: &mut Te
         window.dirty_frame_deferred_pending = false;
         window.frame_throttle.clear_delay();
         window.frame_watchdog.set(FrameWatchdog::default());
+        window.frame_clock_state.borrow_mut().platform_request_pending = false;
+        window.frame_clock_state.borrow_mut().pending_request = None;
 
         window.schedule_dirty_frame();
 
@@ -3812,6 +3814,40 @@ fn stalled_platform_frame_request_retries_through_platform_scheduler(cx: &mut Te
 }
 
 #[gpui::test]
+fn repeated_stalled_platform_frame_runs_through_ui_owner(cx: &mut TestAppContext) {
+    let (_view, visual) = cx.add_window_view(|_, _| PaintedTestView);
+    visual.update(|window, cx| {
+        let test_window = window.platform_window.as_test().unwrap().clone();
+        let baseline_requests = test_window.requested_frame_count();
+        let baseline_draws = test_window.draw_count();
+        window.active.set(true);
+        window.invalidator.set_dirty(true);
+        window.refreshing = false;
+        window.dirty_frame_scheduled = false;
+        window.dirty_frame_throttle_pending = false;
+        window.dirty_frame_deferred_pending = false;
+        window.frame_throttle.clear_delay();
+        window.frame_watchdog.set(FrameWatchdog::default());
+        window.frame_clock_state.borrow_mut().platform_request_pending = false;
+        window.frame_clock_state.borrow_mut().pending_request = None;
+
+        window.schedule_dirty_frame();
+        let first = window.frame_watchdog.get().platform_generation;
+        window.recover_stalled_platform_frame(first, cx);
+        assert!(window.frame_watchdog.get().platform_pending);
+        assert_eq!(test_window.requested_frame_count(), baseline_requests + 2);
+
+        let second = window.frame_watchdog.get().platform_generation;
+        window.recover_stalled_platform_frame(second, cx);
+        assert!(!window.frame_watchdog.get().platform_pending);
+        assert!(!window.dirty_frame_scheduled);
+        assert!(!window.refreshing);
+        assert!(test_window.draw_count() > baseline_draws);
+        assert_eq!(test_window.requested_frame_count(), baseline_requests + 2);
+    });
+}
+
+#[gpui::test]
 fn stalled_animation_engine_frame_retries_through_platform_scheduler(cx: &mut TestAppContext) {
     let visual = cx.add_empty_window();
     visual.update(|window, cx| {
@@ -3823,6 +3859,8 @@ fn stalled_animation_engine_frame_retries_through_platform_scheduler(cx: &mut Te
         window.refreshing = false;
         window.dirty_frame_scheduled = false;
         window.frame_watchdog.set(FrameWatchdog::default());
+        window.frame_clock_state.borrow_mut().platform_request_pending = false;
+        window.frame_clock_state.borrow_mut().pending_request = None;
 
         window.animation_engine.borrow_mut().start_transition(
             &element_id,
@@ -3866,6 +3904,8 @@ fn stalled_hidden_platform_frame_waits_until_window_activation(cx: &mut TestAppC
         window.dirty_frame_deferred_pending = false;
         window.frame_throttle.clear_delay();
         window.frame_watchdog.set(FrameWatchdog::default());
+        window.frame_clock_state.borrow_mut().platform_request_pending = false;
+        window.frame_clock_state.borrow_mut().pending_request = None;
 
         window.schedule_dirty_frame();
         let stalled_generation = window.frame_watchdog.get().platform_generation;
