@@ -85,7 +85,8 @@ impl PlatformFrameRequest {
     }
 
     /// Whether the caller explicitly requires a scene rebuild, rather than just a UI tick.
-    pub(crate) const fn ui_rebuild_required(self) -> bool {
+    #[doc(hidden)]
+    pub const fn ui_rebuild_required(self) -> bool {
         matches!(self.ui_commit, UiCommitRequest::Required)
     }
 

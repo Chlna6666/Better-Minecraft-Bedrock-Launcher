@@ -134,7 +134,7 @@ pub fn record_native_vsync_wake(
 #[cfg(all(feature = "wayland", any(target_os = "linux", target_os = "freebsd")))]
 #[doc(hidden)]
 pub fn record_wayland_presentation_feedback(
-    window_id: u64,
+    window_id: crate::WindowId,
     clock_id: Option<u32>,
     presented: bool,
     timestamp_ns: Option<u64>,
@@ -142,7 +142,7 @@ pub fn record_wayland_presentation_feedback(
     sequence: Option<u64>,
 ) {
     if let Ok(mut window_metrics) = shared_metrics().window_metrics.lock() {
-        let Some(metrics) = window_metrics.get_mut(&window_id) else { return; };
+        let Some(metrics) = window_metrics.get_mut(&window_id.as_u64()) else { return; };
         if presented {
             metrics.wayland_presented_count = metrics.wayland_presented_count.saturating_add(1);
             metrics.wayland_clock_id = clock_id;

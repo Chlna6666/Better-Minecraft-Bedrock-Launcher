@@ -162,14 +162,15 @@ impl OwnedNovaRenderer {
 
     #[cfg(all(feature = "wayland", any(target_os = "linux", target_os = "freebsd")))]
     #[doc(hidden)]
-    pub fn presentation_metrics_id(&self) -> u64 {
-        self.owner().presentation_metrics_id()
-    }
-
-    #[cfg(all(feature = "wayland", any(target_os = "linux", target_os = "freebsd")))]
-    #[doc(hidden)]
     pub fn presentation_feedback_mailbox(&self) -> Result<Arc<Mutex<Option<gfx_core::PresentationFeedback>>>> {
         self.owner().presentation_feedback_mailbox()
+    }
+
+    #[doc(hidden)]
+    #[cfg(all(feature = "wayland", any(target_os = "linux", target_os = "freebsd")))]
+    pub fn queue_wayland_surface_commit(&self, commit: impl FnOnce() + Send + 'static) -> Result<()> {
+        self.owner.as_ref().ok_or_else(|| anyhow::anyhow!("Wayland window has closed"))?
+            .control(move |_| commit())
     }
 
     #[doc(hidden)]

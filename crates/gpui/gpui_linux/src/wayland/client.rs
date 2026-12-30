@@ -19,7 +19,6 @@ use calloop::{
     EventLoop, LoopHandle,
     timer::{TimeoutAction, Timer},
 };
-use calloop_wayland_source::WaylandSource;
 use collections::HashMap;
 use filedescriptor::Pipe;
 use http_client::Url;
@@ -825,9 +824,7 @@ impl WaylandClient {
             event_loop: Some(event_loop),
         }));
 
-        WaylandSource::new(conn, event_queue)
-            .insert(handle)
-            .unwrap();
+        super::queue_source::insert(conn, event_queue, handle).unwrap();
 
         Self(state)
     }
@@ -900,6 +897,7 @@ impl LinuxClient for WaylandClient {
             parent,
         )?;
         state.windows.insert(surface_id, window.0.clone());
+        window.0.commit_initial_role();
 
         Ok(Box::new(window))
     }

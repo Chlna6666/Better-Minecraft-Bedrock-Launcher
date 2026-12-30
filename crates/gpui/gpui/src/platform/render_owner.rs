@@ -267,11 +267,6 @@ impl RenderOwner {
         })
     }
 
-    #[cfg(all(feature = "wayland", any(target_os = "linux", target_os = "freebsd")))]
-    pub(super) fn presentation_metrics_id(&self) -> u64 {
-        self.id
-    }
-
     fn enqueue(&self, command: Command) -> Result<()> {
         let id = self.id;
         let sender = self.sender.clone();
@@ -282,7 +277,7 @@ impl RenderOwner {
         })
     }
 
-    fn control(&self, operation: impl FnOnce(&mut NovaRenderer) + Send + 'static) -> Result<()> {
+    pub(super) fn control(&self, operation: impl FnOnce(&mut NovaRenderer) + Send + 'static) -> Result<()> {
         self.enqueue(Command::Call(Box::new(operation)))
     }
 

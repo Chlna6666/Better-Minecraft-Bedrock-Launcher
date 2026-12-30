@@ -5,7 +5,6 @@
 
 use anyhow::{Context, Result, anyhow};
 use calloop::{EventLoop, channel};
-use calloop_wayland_source::WaylandSource;
 use parking_lot::Mutex;
 use std::{
     collections::HashMap,
@@ -42,6 +41,9 @@ struct Signal {
 struct RequestState {
     visible: bool,
     requested: bool,
+    // A completed native frame callback contributes at most one UI wake.
+    // Arming another buffer, hiding, or closing invalidates the credit.
+    idle_ui_credit: bool,
     generation: u64,
     // Keep at most one outstanding feedback object per surface, independently of frame callbacks.
     feedback_pending: Option<(u64, bool)>,
@@ -57,6 +59,7 @@ impl Signal {
         }
         state.generation = state.generation.wrapping_add(1);
         state.requested = true;
+        state.idle_ui_credit = false;
         let feedback = feedback_available && state.feedback_pending.is_none();
         if feedback {
             state.feedback_pending = Some((state.generation, true));
@@ -73,6 +76,7 @@ impl Signal {
         state.visible = visible;
         state.generation = state.generation.wrapping_add(1);
         state.requested = false;
+        state.idle_ui_credit = false;
         if let Some(mailbox) = &self.feedback_mailbox {
             *mailbox.lock() = None;
         }
@@ -111,6 +115,18 @@ impl Signal {
             return false;
         }
         state.requested = false;
+        state.idle_ui_credit = true;
+        true
+    }
+
+    fn take_idle_ui_credit(&self) -> bool {
+        let mut state = self.state.lock();
+        if !state.visible || state.requested
+            || state.feedback_pending.is_some() || !state.idle_ui_credit
+        {
+            return false;
+        }
+        state.idle_ui_credit = false;
         true
     }
 }
@@ -151,7 +167,7 @@ impl Clock {
         self: &Arc<Self>,
         surface: wl_surface::WlSurface,
         tick: Tick,
-        metrics_id: u64,
+        window_id: gpui::WindowId,
         feedback_mailbox: FeedbackMailbox,
     ) -> Result<FrameClock> {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -167,7 +183,7 @@ impl Clock {
                 Entry {
                     signal: signal.clone(),
                     tick: tick.clone(),
-                    metrics_id,
+                    window_id,
                 },
                 reply,
             ))
@@ -212,6 +228,10 @@ pub(super) struct FrameClock {
 }
 
 impl FrameClock {
+    pub(super) fn take_idle_ui_credit(&self) -> bool {
+        !self.closed && self.signal.take_idle_ui_credit()
+    }
+
     pub(super) fn request_callback(&self) -> Tick {
         let qh = self.clock.qh.clone();
         let surface = self.surface.clone();
@@ -267,7 +287,7 @@ impl Drop for FrameClock {
 struct Entry {
     signal: Arc<Signal>,
     tick: Tick,
-    metrics_id: u64,
+    window_id: gpui::WindowId,
 }
 
 struct State {
@@ -357,13 +377,13 @@ impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, (u64, u64)> for 
                     }
                 });
                 if entry.signal.complete_feedback(generation, sample) {
-                    record_wayland_presentation_feedback(entry.metrics_id, state.presentation_clock_id,
+                    record_wayland_presentation_feedback(entry.window_id, state.presentation_clock_id,
                         true, timestamp, refresh, Some(sequence));
                 }
             }
             Event::Discarded => {
                 if entry.signal.complete_feedback(generation, None) {
-                    record_wayland_presentation_feedback(entry.metrics_id, state.presentation_clock_id,
+                    record_wayland_presentation_feedback(entry.window_id, state.presentation_clock_id,
                         false, None, None, None);
                 }
             }
@@ -376,6 +396,33 @@ impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, (u64, u64)> for 
 #[cfg(test)]
 mod tests {
     use super::Signal;
+
+    #[test]
+    fn idle_ui_credit_is_single_use_scoped_to_completed_visible_native_frame() {
+        let signal = Signal::default();
+        assert!(signal.set_visible(true));
+        assert!(!signal.take_idle_ui_credit());
+        let first = signal.arm(true, |_, _| {}).unwrap();
+        assert!(!signal.take_idle_ui_credit());
+        assert!(signal.complete(first));
+        // Callback readiness is insufficient while the preceding buffer is
+        // still awaiting presentation/discard feedback.
+        assert!(!signal.take_idle_ui_credit());
+        assert!(signal.complete_feedback(first, None));
+        assert!(signal.take_idle_ui_credit());
+        assert!(!signal.take_idle_ui_credit());
+        let second = signal.arm(false, |_, _| {}).unwrap();
+        assert!(signal.complete(second));
+        let third = signal.arm(false, |_, _| {}).unwrap();
+        assert!(!signal.take_idle_ui_credit());
+        assert!(signal.complete(third));
+        assert!(!signal.set_visible(false));
+        assert!(!signal.take_idle_ui_credit());
+        assert!(signal.set_visible(true));
+        assert!(!signal.take_idle_ui_credit());
+        assert!(!signal.complete(third));
+        assert!(!signal.take_idle_ui_credit());
+    }
 
     #[test]
     fn requests_coalesce_until_callback_completes() {
@@ -457,12 +504,7 @@ fn run(
         let event_loop = EventLoop::<State>::try_new()?;
         let queue = connection.new_event_queue::<State>();
         let qh = queue.handle();
-        // InsertError owns a WaylandSource (and raw wl_display pointers), so it is
-        // not Send + Sync and cannot be converted directly into anyhow::Error.
-        // Preserve the diagnostic without moving the Wayland source across threads.
-        WaylandSource::new(connection, queue)
-            .insert(event_loop.handle())
-            .map_err(|error| anyhow!("failed to register Wayland presentation source: {error}"))?;
+        super::queue_source::insert(connection, queue, event_loop.handle())?;
         event_loop
             .handle()
             .insert_source(receiver, |event, _, state| match event {

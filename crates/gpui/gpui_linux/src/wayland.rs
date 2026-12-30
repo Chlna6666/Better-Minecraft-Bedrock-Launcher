@@ -5,6 +5,9 @@ mod clipboard;
 mod cursor;
 mod display;
 mod presentation_clock;
+mod queue_source;
+#[cfg(test)]
+mod queue_source_tests;
 mod serial;
 mod window;
 

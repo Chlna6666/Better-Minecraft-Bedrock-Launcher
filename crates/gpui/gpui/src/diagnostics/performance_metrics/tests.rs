@@ -420,6 +420,26 @@ fn records_scene_and_refresh_metrics() {
     assert_eq!(snapshot.pod_upload_bytes, 4096);
 }
 
+#[cfg(all(feature = "wayland", any(target_os = "linux", target_os = "freebsd")))]
+#[test]
+fn wayland_feedback_is_scoped_to_the_registered_surface_window() {
+    let _lock = lock_performance_metrics();
+    let first = crate::WindowId::from(0x0000_0001_0000_7fa1);
+    let second = crate::WindowId::from(0x0000_0001_0000_7fa2);
+    let first_registration = window::WindowMetricsRegistration::new(first.as_u64());
+    let _second_registration = window::WindowMetricsRegistration::new(second.as_u64());
+    window::record_wayland_presentation_feedback(first, Some(1), true, Some(1_000), Some(8_333_334), Some(3));
+    window::record_wayland_presentation_feedback(second, Some(1), false, None, None, None);
+    let a = window::snapshot_for_window(first).unwrap().native_vsync;
+    let b = window::snapshot_for_window(second).unwrap().native_vsync;
+    assert_eq!((a.wayland_presented_count, a.wayland_discarded_count), (1, 0));
+    assert_eq!(a.wayland_last_refresh_ns, Some(8_333_334));
+    assert_eq!((b.wayland_presented_count, b.wayland_discarded_count), (0, 1));
+    drop(first_registration);
+    window::record_wayland_presentation_feedback(first, None, false, None, None, None);
+    assert!(window::snapshot_for_window(first).is_none());
+}
+
 #[test]
 fn window_metrics_follow_open_window_identity() {
     let _lock = lock_performance_metrics();

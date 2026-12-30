@@ -9,7 +9,7 @@ use std::{
     num::NonZeroU32,
     ptr::NonNull,
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, atomic::{AtomicBool, Ordering}},
     time::{Duration, Instant},
 };
 
@@ -99,7 +99,6 @@ use util::ResultExt;
 
 #[derive(Default)]
 pub(crate) struct Callbacks {
-    request_frame: Option<gpui::platform::frame::PlatformFrameRequestSender>,
     presentation_animation_completed:
         Option<gpui::platform::frame::SceneAnimationCompletionSender>,
     input: Option<Box<dyn FnMut(gpui::PlatformInput) -> gpui::DispatchEventResult>>,
@@ -156,9 +155,72 @@ struct InProgressConfigure {
     tiling: Tiling,
 }
 
+/// The compositor's relative callback phase is only meaningful while it shares
+/// the cadence anchor. A frame scheduled from the local clock starts a new phase.
+#[derive(Default)]
+struct WaylandFrameCadence {
+    cadence: gpui::platform::FrameCadence,
+    callback_timestamp: Option<(u32, Instant)>,
+}
+
+impl WaylandFrameCadence {
+    fn set_interval(&mut self, interval: Option<Duration>) {
+        if self.cadence.interval() != interval {
+            self.reset_callback_phase();
+        }
+        self.cadence.set_interval(interval);
+    }
+
+    fn record_idle_frame(&mut self, now: Instant) {
+        self.cadence = self.cadence.record(now, None);
+        // The one-shot idle credit uses local time rather than a compositor
+        // tick. Do not carry the previous callback phase across that boundary.
+        self.reset_callback_phase();
+    }
+
+    fn reset_callback_phase(&mut self) {
+        self.callback_timestamp = None;
+    }
+
+    fn claim_callback(&mut self, now: Instant, callback_data: u32) -> bool {
+        // wl_callback timestamps are compositor milliseconds with an arbitrary
+        // origin. Preserve their relative phase (including u32 wrap) rather than
+        // accumulating delivery latency on the GPUI thread.
+        let tick = self
+            .callback_timestamp
+            .and_then(|(previous, instant)| {
+                let elapsed = callback_data.wrapping_sub(previous);
+                (elapsed > 0 && elapsed <= 60_000)
+                    .then(|| instant + Duration::from_millis(u64::from(elapsed)))
+            })
+            .unwrap_or(now);
+        // A compositor clock can jump on resume, output migration or
+        // server-side throttling. Preserve relative phase only while it remains
+        // near the local delivery clock; never carry a stale/future anchor.
+        let tick = if now.saturating_duration_since(tick) > Duration::from_millis(50)
+            || tick.saturating_duration_since(now) > Duration::from_millis(10)
+        {
+            now
+        } else {
+            tick
+        };
+        self.callback_timestamp = Some((callback_data, tick));
+        self.cadence.claim(
+            now,
+            gpui::platform::FrameSignal {
+                source: gpui::platform::FrameSource::Wayland,
+                at: tick,
+            },
+            false,
+        )
+    }
+}
+
 pub struct WaylandWindowState {
     xdg_surface: xdg_surface::XdgSurface,
     acknowledged_first_configure: bool,
+    first_draw_pending: bool,
+    surface_commit: Arc<SurfaceCommitGate>,
     pub surface: wl_surface::WlSurface,
     decoration: Option<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1>,
     app_id: Option<String>,
@@ -192,6 +254,9 @@ pub struct WaylandWindowState {
     in_progress_window_controls: Option<WindowControls>,
     window_controls: WindowControls,
     client_inset: Option<Pixels>,
+    // A send-only queue handle belongs to scheduler state, not the callbacks
+    // RefCell which may be borrowed while dispatching native input.
+    frame_request_sender: Option<gpui::platform::frame::PlatformFrameRequestSender>,
     pending_frame_request: PlatformFrameRequest,
     frame_callback_pending: Option<u64>,
     frame_callback_generation: u64,
@@ -201,8 +266,7 @@ pub struct WaylandWindowState {
     /// callback is committed together with the current rendered surface, rather than by an early
     /// empty wl_surface commit.
     frame_in_progress: bool,
-    ui_frame_cadence: gpui::platform::FrameCadence,
-    callback_timestamp: Option<(u32, Instant)>,
+    ui_frame_cadence: WaylandFrameCadence,
     client_frame: Option<AdwaitaFrame<WaylandClientStatePtr>>,
     text_system: Arc<dyn PlatformTextSystem>,
     title: String,
@@ -216,7 +280,45 @@ pub struct WaylandWindowStatePtr {
     callbacks: Rc<RefCell<Callbacks>>,
 }
 
+/// One queued state-only commit per top-level surface. Clear the latch before committing:
+/// a request arriving during a commit must queue a follow-up instead of losing its state.
+#[derive(Default)]
+struct SurfaceCommitGate(AtomicBool);
+
+impl SurfaceCommitGate {
+    fn request(&self) -> bool { !self.0.swap(true, Ordering::AcqRel) }
+    fn take(&self) { self.0.store(false, Ordering::Release); }
+}
+
 impl WaylandWindowState {
+    fn commit_surface_state(&self) {
+        if !self.surface_commit.request() {
+            return;
+        }
+        let pending = self.surface_commit.clone();
+        let surface = self.surface.clone();
+        // VK_KHR_wayland_surface requires attach/damage/commit inside vkQueuePresentKHR.
+        // A UI-thread commit in the middle consumes Mesa's pending DRM acquire/release
+        // points without its buffer and causes a fatal compositor protocol error.
+        // Marshal commits on the same per-window queue as native presents and shutdown.
+        // The UI never waits on a GPU fence; cursor and CSD subsurfaces have other owners.
+        let queued = self.renderer.queue_wayland_surface_commit(move || {
+            pending.take();
+            surface.commit();
+            // The UI event loop can already be asleep, particularly for a newly opened window.
+            if let Some(backend) = surface.backend().upgrade()
+                && let Err(error) = backend.flush()
+                && !matches!(&error, wayland_client::backend::WaylandError::Io(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock)
+            {
+                log::debug!("failed to flush Wayland surface state: {error}");
+            }
+        });
+        if let Err(error) = queued {
+            self.surface_commit.take();
+            log::debug!("Wayland surface owner unavailable: {error}");
+        }
+    }
     pub(crate) fn new(
         handle: AnyWindowHandle,
         surface: wl_surface::WlSurface,
@@ -264,7 +366,7 @@ impl WaylandWindowState {
             .register(
                 surface.clone(),
                 renderer.presentation_tick_sender(),
-                renderer.presentation_metrics_id(),
+                handle.window_id(),
                 renderer.presentation_feedback_mailbox()?,
             )?;
         renderer.set_presentation_clock(presentation_clock.request_callback());
@@ -307,6 +409,8 @@ impl WaylandWindowState {
         let mut state = Self {
             xdg_surface,
             acknowledged_first_configure: false,
+            first_draw_pending: true,
+            surface_commit: Arc::default(),
             surface,
             decoration,
             app_id: None,
@@ -340,12 +444,12 @@ impl WaylandWindowState {
             in_progress_window_controls: None,
             window_controls: WindowControls::default(),
             client_inset: None,
+            frame_request_sender: None,
             pending_frame_request: PlatformFrameRequest::default(),
             frame_callback_pending: None,
             frame_callback_generation: 0,
             frame_in_progress: false,
-            ui_frame_cadence: gpui::platform::FrameCadence::default(),
-            callback_timestamp: None,
+            ui_frame_cadence: WaylandFrameCadence::default(),
             client_frame,
             text_system,
             title,
@@ -660,16 +764,15 @@ impl WaylandWindow {
             callbacks: Rc::new(RefCell::new(Callbacks::default())),
         });
 
-        // Kick things off
-        surface.commit();
-
         Ok((this, surface.id()))
     }
 }
 
-fn arm_frame_callback(state: &mut WaylandWindowState) {
-    if state.frame_callback_pending.is_some() {
-        return;
+fn needs_callback_commit(requested: bool, armed: bool) -> bool { requested && !armed }
+
+fn arm_frame_callback(state: &mut WaylandWindowState) -> bool {
+    if !needs_callback_commit(state.pending_frame_request.requires_frame(), state.frame_callback_pending.is_some()) {
+        return false;
     }
 
     let generation = state.frame_callback_generation.wrapping_add(1);
@@ -678,12 +781,35 @@ fn arm_frame_callback(state: &mut WaylandWindowState) {
         .surface
         .frame(&state.globals.qh, (state.surface.id(), generation));
     state.frame_callback_pending = Some(generation);
+    true
 }
 
 impl WaylandWindowStatePtr {
+    pub(super) fn commit_initial_role(&self) {
+        // No WSI attach is permitted before initial configure. Register routing
+        // before soliciting it; later commits must always use the render owner.
+        self.state.borrow().surface.commit();
+    }
+
+    fn request_first_draw(&self) -> bool {
+        let mut state = self.state.borrow_mut();
+        let sender = state.frame_request_sender.clone();
+        if !state.first_draw_pending || !state.acknowledged_first_configure {
+            return false;
+        }
+        let Some(sender) = sender else { return false };
+        state.first_draw_pending = false;
+        let request = std::mem::take(&mut state.pending_frame_request)
+            .merge(PlatformFrameRequest::ui_commit());
+        drop(state);
+        // The compositor may never tick an unmapped surface until it gets its
+        // first buffer. Only this first frame bypasses the native frame clock.
+        sender.request(request)
+    }
+
     pub(super) fn refresh_background_effects(&self) {
         update_window(self.state.borrow_mut());
-        self.surface().commit();
+        self.state.borrow().commit_surface_state();
     }
 
     pub(super) fn refresh_shadow_capabilities(&self) {
@@ -722,7 +848,7 @@ impl WaylandWindowStatePtr {
         _timing: Option<gpui::platform::frame::ActivePresentationTiming>,
     ) -> anyhow::Result<Option<gpui::platform::frame::ActivePresentationFrame>> {
         let state = self.state.borrow_mut();
-        if state.visibility != WindowVisibility::Visible {
+        if !state.acknowledged_first_configure || state.visibility != WindowVisibility::Visible {
             return Ok(None);
         }
         state.renderer.present_active_frame(now)
@@ -740,10 +866,11 @@ impl WaylandWindowStatePtr {
     fn finish_frame(&self) {
         let mut state = self.state.borrow_mut();
         state.frame_in_progress = false;
-        if state.pending_frame_request.requires_frame() {
-            arm_frame_callback(&mut state);
+        // The WSI already committed the actual buffer. A second empty commit
+        // can supersede its presentation feedback and add a whole refresh.
+        if arm_frame_callback(&mut state) {
+            state.commit_surface_state();
         }
-        state.surface.commit();
     }
 
     pub fn handle_client_frame_pointer_motion(
@@ -765,7 +892,7 @@ impl WaylandWindowStatePtr {
         );
         if cursor.is_some() && frame.is_dirty() {
             frame.draw();
-            state.surface.commit();
+            state.commit_surface_state();
         }
         cursor.map(client_frame_cursor_style)
     }
@@ -776,7 +903,7 @@ impl WaylandWindowStatePtr {
             frame.click_point_left();
             if frame.is_dirty() {
                 frame.draw();
-                state.surface.commit();
+                state.commit_surface_state();
             }
         }
     }
@@ -801,7 +928,7 @@ impl WaylandWindowStatePtr {
                 frame.on_click(Duration::from_millis(u64::from(timestamp)), click, pressed);
             if frame.is_dirty() {
                 frame.draw();
-                state.surface.commit();
+                state.commit_surface_state();
             }
             action
         };
@@ -853,12 +980,42 @@ impl WaylandWindowStatePtr {
     pub fn request_frame(&self, options: PlatformFrameRequest) {
         let mut state = self.state.borrow_mut();
         state.pending_frame_request = state.pending_frame_request.merge(options);
-        if !state.frame_in_progress
+        if state.acknowledged_first_configure
+            && !state.frame_in_progress
             && state.frame_callback_pending.is_none()
             && state.pending_frame_request.requires_frame()
         {
-            arm_frame_callback(&mut state);
-            state.surface.commit();
+            // An idle mapped surface already has a native cadence credit after
+            // the previous buffer's callback and feedback finish. Sending
+            // another empty surface commit here can wait on a Vulkan FIFO
+            // barrier for a whole refresh, or discard a pending mailbox buffer.
+            // Only explicit UI rebuilds can consume this one-shot credit;
+            // continuation, background and rate-limited frames retain their
+            // original native scheduling. The GPU still presents via WSI.
+            let now = Instant::now();
+            let sender = state.frame_request_sender.clone();
+            if let Some(sender) = sender
+                && state.active
+                && state.visibility == WindowVisibility::Visible
+                && state.pending_frame_request.ui_rebuild_required()
+                && state.ui_frame_cadence.cadence.is_due(now, None)
+                && state.presentation_clock.take_idle_ui_credit()
+            {
+                state.ui_frame_cadence.record_idle_frame(now);
+                let request = std::mem::take(&mut state.pending_frame_request);
+                drop(state);
+                // This queues a coalesced UI request, rather than running its
+                // frame synchronously. Do not latch frame_in_progress across
+                // a possible core frame-clock delay.
+                if !sender.request(request) {
+                    log::trace!("discarding idle Wayland wake after its UI receiver closed");
+                }
+                return;
+            }
+
+            if arm_frame_callback(&mut state) {
+                state.commit_surface_state();
+            }
         }
     }
 
@@ -869,8 +1026,8 @@ impl WaylandWindowStatePtr {
     }
 
     pub fn frame(&self, generation: u64, callback_data: u32) {
-        let callback_registered = self.callbacks.borrow().request_frame.is_some();
         let mut state = self.state.borrow_mut();
+        let callback_registered = state.frame_request_sender.is_some();
         if state.frame_callback_pending != Some(generation) {
             return;
         }
@@ -880,34 +1037,10 @@ impl WaylandWindowStatePtr {
             return;
         }
 
-        // wl_callback timestamps are compositor milliseconds with an arbitrary
-        // origin. Preserve their relative phase (including u32 wrap) rather than
-        // accumulating delivery latency on the GPUI thread.
         let now = Instant::now();
-        let tick = state.callback_timestamp
-            .and_then(|(previous, instant)| {
-                let elapsed = callback_data.wrapping_sub(previous);
-                (elapsed > 0 && elapsed <= 60_000)
-                    .then(|| instant + Duration::from_millis(u64::from(elapsed)))
-            })
-            .unwrap_or(now);
-        // A compositor clock can jump on resume, output migration or
-        // server-side throttling. Preserve relative phase only while it remains
-        // near the local delivery clock; never carry a stale/future anchor.
-        let tick = if now.saturating_duration_since(tick) > Duration::from_millis(50)
-            || tick.saturating_duration_since(now) > Duration::from_millis(10)
-        {
-            now
-        } else {
-            tick
-        };
-        state.callback_timestamp = Some((callback_data, tick));
-        if !state.ui_frame_cadence.claim(now, gpui::platform::FrameSignal {
-            source: gpui::platform::FrameSource::Wayland,
-            at: tick,
-        }, false) {
+        if !state.ui_frame_cadence.claim_callback(now, callback_data) {
             arm_frame_callback(&mut state);
-            state.surface.commit();
+            state.commit_surface_state();
             return;
         }
         let request = std::mem::take(&mut state.pending_frame_request);
@@ -931,7 +1064,7 @@ impl WaylandWindowStatePtr {
             }
         }
 
-        let sender = self.callbacks.borrow().request_frame.clone();
+        let sender = self.state.borrow().frame_request_sender.clone();
         if let Some(sender) = sender
             && !sender.request(request)
         {
@@ -943,9 +1076,8 @@ impl WaylandWindowStatePtr {
         let mut state = self.state.borrow_mut();
         if state.frame_in_progress {
             state.frame_in_progress = false;
-            if state.pending_frame_request.requires_frame() {
-                arm_frame_callback(&mut state);
-                state.surface.commit();
+            if arm_frame_callback(&mut state) {
+                state.commit_surface_state();
             }
         }
     }
@@ -962,7 +1094,7 @@ impl WaylandWindowStatePtr {
                 if let Some(window_controls) = state.in_progress_window_controls.take() {
                     state.window_controls = window_controls;
                     state.refresh_client_frame();
-                    state.surface.commit();
+                    state.commit_surface_state();
 
                     drop(state);
                     let mut callbacks = self.callbacks.borrow_mut();
@@ -987,6 +1119,11 @@ impl WaylandWindowStatePtr {
                     }
                     let visibility_changed = state.visibility != configure.visibility;
                     state.visibility = configure.visibility;
+                    if visibility_changed {
+                        // The next visible callback may come from a different
+                        // compositor timing phase after suspension.
+                        state.ui_frame_cadence.reset_callback_phase();
+                    }
                     state.refresh_client_frame();
                     // Every xdg_surface.configure must be acknowledged. Dropping a
                     // throttled configure here can strand the compositor on a stale size.
@@ -1047,7 +1184,7 @@ impl WaylandWindowStatePtr {
             if request_frame_callback {
                 state.acknowledged_first_configure = true;
                 drop(state);
-                self.request_frame(PlatformFrameRequest::ui_commit());
+                self.request_first_draw();
             }
         }
     }
@@ -1078,7 +1215,7 @@ impl WaylandWindowStatePtr {
                 }
                 state.decoration_mode_configured = true;
                 state.refresh_client_frame();
-                state.surface.commit();
+                state.commit_surface_state();
                 drop(state);
                 if let Some(appearance_changed) =
                     self.callbacks.borrow_mut().appearance_changed.as_mut()
@@ -1350,13 +1487,15 @@ impl WaylandWindowStatePtr {
                 state.scale,
                 needs_destination,
             );
-            state.surface.commit();
+            // Geometry and viewport are double buffered. Publish them with the
+            // replacement content rather than committing the previous image.
             (state.bounds.size, state.scale)
         };
 
         if let Some(ref mut fun) = self.callbacks.borrow_mut().resize {
             fun(size, scale);
         }
+        self.request_frame(PlatformFrameRequest::ui_commit());
     }
 
     pub fn resize(&self, size: Size<Pixels>) {
@@ -1397,7 +1536,7 @@ impl WaylandWindowStatePtr {
         let mut state = self.state.borrow_mut();
         state.active = is_focused;
         state.refresh_client_frame();
-        state.surface.commit();
+        state.commit_surface_state();
         drop(state);
         if let Some(ref mut fun) = self.callbacks.borrow_mut().active_status_change {
             fun(is_focused);
@@ -1431,7 +1570,7 @@ impl WaylandWindowStatePtr {
             });
         }
         state.refresh_client_frame();
-        state.surface.commit();
+        state.commit_surface_state();
         drop(state);
 
         let mut callbacks = self.callbacks.borrow_mut();
@@ -1695,7 +1834,7 @@ impl PlatformWindow for WaylandWindow {
         }
         state.refresh_client_frame_title();
         state.refresh_client_frame();
-        state.surface.commit();
+        state.commit_surface_state();
     }
 
     fn set_app_id(&mut self, app_id: &str) {
@@ -1714,7 +1853,7 @@ impl PlatformWindow for WaylandWindow {
             state.native_shadow.take();
         }
         update_window(state);
-        self.0.surface().commit();
+        self.borrow().commit_surface_state();
         self.0.request_frame(PlatformFrameRequest::ui_commit());
         if let Some(callback) = self.0.callbacks.borrow_mut().appearance_changed.as_mut() {
             callback();
@@ -1770,7 +1909,7 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn native_frame_clock_interval(&self) -> Option<Duration> {
-        self.0.state.borrow().ui_frame_cadence.interval()
+        self.0.state.borrow().ui_frame_cadence.cadence.interval()
     }
 
     fn frame_request_timed_out(&self, options: PlatformFrameRequest) {
@@ -1778,12 +1917,14 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn set_frame_request_sender(&self, sender: gpui::platform::frame::PlatformFrameRequestSender) {
-        self.0.callbacks.borrow_mut().request_frame = Some(sender.clone());
-        self.0
-            .state
-            .borrow()
-            .renderer
-            .set_frame_request_sender(sender);
+        {
+            let mut state = self.0.state.borrow_mut();
+            state.frame_request_sender = Some(sender.clone());
+            state.renderer.set_frame_request_sender(sender);
+        }
+        if self.0.request_first_draw() {
+            return;
+        }
         let should_request_frame = {
             let state = self.0.state.borrow();
             state.pending_frame_request.requires_frame() && state.frame_callback_pending.is_none()
@@ -1848,7 +1989,14 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn draw(&self, packet: PresentationPacket) -> PlatformFrameResult {
-        let result = self.borrow_mut().renderer.draw(packet);
+        // xdg-shell forbids attaching the first buffer until the initial configure
+        // has been acknowledged. That handler explicitly requests the deferred frame.
+        let mut state = self.borrow_mut();
+        if !state.acknowledged_first_configure {
+            return PlatformFrameResult::Deferred;
+        }
+        let result = state.renderer.draw(packet);
+        drop(state);
         if result == PlatformFrameResult::Deferred {
             self.0.request_frame(PlatformFrameRequest::ui_commit());
         }
@@ -1856,7 +2004,14 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn present_framebuffer_only(&self, packet: PresentationPacket) -> PlatformFrameResult {
-        let result = self.borrow_mut().renderer.present_framebuffer_only(packet);
+        // xdg-shell forbids attaching the first buffer until the initial configure
+        // has been acknowledged. That handler explicitly requests the deferred frame.
+        let mut state = self.borrow_mut();
+        if !state.acknowledged_first_configure {
+            return PlatformFrameResult::Deferred;
+        }
+        let result = state.renderer.present_framebuffer_only(packet);
+        drop(state);
         if result == PlatformFrameResult::Deferred {
             self.0.request_frame(PlatformFrameRequest::ui_commit());
         }
@@ -1949,7 +2104,7 @@ impl PlatformWindow for WaylandWindow {
             }
         }
         state.refresh_client_frame();
-        state.surface.commit();
+        state.commit_surface_state();
         if decorations == WindowDecorations::Server && state.client_frame.is_none() {
             log::info!(
                 "wayland: independent client decorations unavailable; window remains undecorated"
@@ -2174,7 +2329,151 @@ fn inset_by_tiling(mut bounds: Bounds<Pixels>, inset: Pixels, tiling: Tiling) ->
 
 #[cfg(test)]
 mod client_frame_tests {
+    #[test]
+    fn only_new_per_surface_callback_work_needs_a_commit() {
+        assert!(super::needs_callback_commit(true, false));
+        assert!(!super::needs_callback_commit(false, false));
+        assert!(!super::needs_callback_commit(true, true));
+        assert!(!super::needs_callback_commit(false, true));
+    }
+
     use super::*;
+
+    #[test]
+    fn surface_commit_gate_coalesces_per_window_without_losing_a_racing_request() {
+        let a = SurfaceCommitGate::default();
+        let b = SurfaceCommitGate::default();
+        assert!(a.request());
+        assert!(!a.request());
+        assert!(b.request());
+        a.take();
+        assert!(a.request());
+        assert!(!b.request());
+        b.take();
+        assert!(b.request());
+    }
+
+    #[test]
+    fn idle_native_wake_reanchors_next_callback_without_losing_a_refresh() {
+        let start = Instant::now();
+        let interval = Duration::from_micros(8_333);
+        let idle = start + Duration::from_secs(2);
+        let received_at = idle + Duration::from_millis(9);
+        let mut stale = WaylandFrameCadence::default();
+        stale.cadence.set_interval(Some(interval));
+        assert!(stale.claim_callback(start, 1_000));
+        // Reproduce the old idle-credit path: the local cadence is advanced,
+        // but the compositor's earlier relative phase survives. A callback
+        // that arrives after the deadline gets incorrectly rejected.
+        stale.cadence = stale.cadence.record(idle, None);
+        assert!(!stale.claim_callback(received_at, 3_004));
+
+        let mut clock = WaylandFrameCadence::default();
+        clock.cadence.set_interval(Some(interval));
+        assert!(clock.claim_callback(start, 1_000));
+        clock.record_idle_frame(idle);
+        assert!(clock.claim_callback(received_at, 3_004));
+        assert_eq!(clock.cadence.deadline(), Some(idle + interval * 2));
+
+        // Ordinary pacing remains active after the first callback.
+        assert!(!clock.claim_callback(received_at + Duration::from_millis(1), 3_005));
+        assert!(clock.claim_callback(received_at + Duration::from_millis(8), 3_012));
+    }
+
+    #[test]
+    fn idle_reanchor_does_not_change_another_windows_callback_phase() {
+        let start = Instant::now();
+        let mut foreground = WaylandFrameCadence::default();
+        let mut background = WaylandFrameCadence::default();
+        let interval = Duration::from_millis(16);
+        for clock in [&mut foreground, &mut background] {
+            clock.cadence.set_interval(Some(interval));
+            assert!(clock.claim_callback(start, 100));
+        }
+        foreground.record_idle_frame(start + Duration::from_secs(2));
+        assert_eq!(foreground.callback_timestamp, None);
+        assert_eq!(background.callback_timestamp, Some((100, start)));
+        assert!(background.claim_callback(start + interval, 116));
+        assert!(!foreground.claim_callback(
+            start + Duration::from_secs(2) + Duration::from_millis(1),
+            2_101,
+        ));
+    }
+
+    #[test]
+    fn idle_reanchor_keeps_custom_fps_caps() {
+        let start = Instant::now();
+        let idle = start + Duration::from_secs(2);
+        for fps in [30, 60, 120] {
+            let interval = Duration::from_secs(1) / fps;
+            let mut clock = WaylandFrameCadence::default();
+            clock.cadence.set_interval(Some(interval));
+            assert!(clock.claim_callback(start, 100));
+            clock.record_idle_frame(idle);
+
+            let early = interval / 2;
+            let due = interval + Duration::from_millis(2);
+            assert!(!clock.claim_callback(idle + early, 5_000));
+            let elapsed_ms = u32::try_from((due - early).as_millis()).unwrap();
+            assert!(clock.claim_callback(idle + due, 5_000 + elapsed_ms));
+        }
+    }
+
+    #[test]
+    fn changing_the_cap_reanchors_while_reapplying_it_preserves_phase() {
+        let start = Instant::now();
+        let new_interval = Duration::from_millis(33);
+        let received_at = start + Duration::from_secs(2);
+
+        // Old behavior: a new cap resets cadence, but the surviving raw
+        // timestamp history anchors the accepted frame 15 ms before arrival.
+        let mut stale = WaylandFrameCadence::default();
+        stale.set_interval(Some(Duration::from_millis(8)));
+        assert!(stale.claim_callback(start, 100));
+        stale.cadence.set_interval(Some(new_interval));
+        assert!(stale.claim_callback(received_at, 2_085));
+        assert_eq!(
+            stale.cadence.deadline(),
+            Some(received_at + Duration::from_millis(18)),
+        );
+
+        let mut clock = WaylandFrameCadence::default();
+        clock.set_interval(Some(Duration::from_millis(8)));
+        assert!(clock.claim_callback(start, 100));
+        clock.set_interval(Some(new_interval));
+        assert!(clock.claim_callback(received_at, 2_085));
+        assert_eq!(clock.cadence.deadline(), Some(received_at + new_interval));
+
+        clock.set_interval(Some(new_interval));
+        assert_eq!(clock.callback_timestamp, Some((2_085, received_at)));
+        assert!(!clock.claim_callback(received_at + Duration::from_millis(20), 2_105));
+        assert!(clock.claim_callback(received_at + Duration::from_millis(33), 2_118));
+    }
+
+    #[test]
+    fn callback_phase_is_scoped_to_window_visibility_and_lifetime() {
+        let start = Instant::now();
+        let interval = Duration::from_millis(16);
+        let mut other = WaylandFrameCadence::default();
+        other.cadence.set_interval(Some(interval));
+        assert!(other.claim_callback(start, 700));
+        {
+            let mut returning = WaylandFrameCadence::default();
+            returning.cadence.set_interval(Some(interval));
+            assert!(returning.claim_callback(start, 100));
+            // The xdg visibility transition clears the old phase without
+            // consuming a timer or changing the configured frame interval.
+            returning.reset_callback_phase();
+            assert_eq!(returning.cadence.interval(), Some(interval));
+            let resumed = start + Duration::from_secs(2);
+            assert!(returning.claim_callback(resumed, 105));
+            assert_eq!(returning.callback_timestamp, Some((105, resumed)));
+        } // Closing this window drops its private clock state.
+        let fresh = WaylandFrameCadence::default();
+        assert_eq!(fresh.callback_timestamp, None);
+        assert_eq!(other.callback_timestamp, Some((700, start)));
+        assert!(other.claim_callback(start + interval, 716));
+    }
 
     #[test]
     fn maps_client_frame_resize_cursors() {
