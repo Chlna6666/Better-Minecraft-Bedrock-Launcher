@@ -1,5 +1,18 @@
 use super::*;
 
+fn remove_window_reader(
+    index: &mut FxHashMap<EntityId, FxHashMap<WindowId, WindowInvalidator>>,
+    entity: EntityId,
+    window: WindowId,
+) {
+    if let Some(readers) = index.get_mut(&entity) {
+        readers.remove(&window);
+        if readers.is_empty() {
+            index.remove(&entity);
+        }
+    }
+}
+
 impl App {
     /// Arrange a callback to be invoked when the given entity calls `notify` on its respective context.
     pub fn observe<W>(
@@ -40,9 +53,7 @@ impl App {
         if let Some(tracked) = self.tracked_entities.get_mut(&window_handle.id) {
             for entity in entities {
                 if tracked.remove(entity) {
-                    if let Some(windows) = self.window_invalidators_by_entity.get_mut(entity) {
-                        windows.remove(&window_handle.id);
-                    }
+                    remove_window_reader(&mut self.window_invalidators_by_entity, *entity, window_handle.id);
                 }
             }
         }
@@ -63,9 +74,7 @@ impl App {
             if entities.contains(entity) {
                 return true;
             }
-            if let Some(windows) = self.window_invalidators_by_entity.get_mut(entity) {
-                windows.remove(&window_handle.id);
-            }
+            remove_window_reader(&mut self.window_invalidators_by_entity, *entity, window_handle.id);
             false
         });
         for entity in entities.iter().copied() {
@@ -84,6 +93,16 @@ impl App {
         let (subscription, activate) = self.observers.insert_pending(key, value);
         self.defer(move |_| activate());
         subscription
+    }
+
+    // Each reverse edge owns an Rc to this window's invalidator. Removing the
+    // window handle alone does not release its committed render dependencies.
+    pub(super) fn release_window_readers(&mut self, window: WindowId) {
+        if let Some(entities) = self.tracked_entities.remove(&window) {
+            for entity in entities {
+                remove_window_reader(&mut self.window_invalidators_by_entity, entity, window);
+            }
+        }
     }
 
     pub(crate) fn observe_internal<W>(

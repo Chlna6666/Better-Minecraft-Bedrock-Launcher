@@ -125,6 +125,7 @@ impl App {
             cx.window_update_stack.pop();
 
             if window.removed {
+                cx.release_window_readers(id);
                 cx.window_handles.remove(&id);
                 cx.inactive_frame_clock_by_window.remove(&id);
                 cx.windows.remove(id);
@@ -132,6 +133,11 @@ impl App {
                     cx.primary_window_id = cx.window_handles.keys().next().copied();
                 }
 
+                if cx.global::<WindowTabRegistry>().tabs(id).is_some() {
+                    WindowTabRegistry::remove_tab(cx, id);
+                }
+                #[cfg(feature = "profiler")]
+                crate::diagnostics::foreground_profiler::record_window_closed(id.as_u64());
                 cx.window_closed_observers.clone().retain(|callback| {
                     callback(id, cx);
                     true
