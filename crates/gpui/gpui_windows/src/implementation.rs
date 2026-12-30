@@ -1460,6 +1460,7 @@ impl ApplicationHandler<WindowsUserEvent> for WindowsApplication {
                 // callback, so invoking the resize/frame callbacks here would borrow Window twice.
             }
             ::winit::event::WindowEvent::Moved(_) => {
+                window.resend_ime_position();
                 // Moving this HWND can change its monitor, not the system's
                 // monitor topology. The per-window callback reads the HWND's
                 // live monitor ID. Keep polling only as a listener fallback.
@@ -1477,6 +1478,7 @@ impl ApplicationHandler<WindowsUserEvent> for WindowsApplication {
             }
             ::winit::event::WindowEvent::Focused(active) => {
                 if !active {
+                    window.clear_ime_position();
                     window.0.pressed_button.set(None);
                 }
                 if active {
@@ -1841,7 +1843,13 @@ impl ApplicationHandler<WindowsUserEvent> for WindowsApplication {
                     // Cancelling an IME session must also discard provisional
                     // text; otherwise it can linger in an RDP-disconnected field.
                     ::winit::event::Ime::Disabled => Some(PlatformInput::TextPreedit(String::new())),
-                    ::winit::event::Ime::Enabled => None,
+                    ::winit::event::Ime::Enabled => {
+                        // A new native composition session may reset the
+                        // candidate rectangle even when the logical caret
+                        // hasn't moved.
+                        window.resend_ime_position();
+                        None
+                    }
                 };
                 if let Some(input) = input {
                     let callback = window.0.state.borrow_mut().callbacks.input.take();

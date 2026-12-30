@@ -208,6 +208,32 @@ impl Window {
         });
     }
 
+    /// Publish the logical selection of the committed text handler. Native
+    /// candidates must follow the insertion point, not a compositor animation
+    /// of the painted caret. Do this only after a successful UI commit.
+    pub(super) fn publish_ime_geometry(&mut self, cx: &mut App) {
+        if !self.platform_window.tracks_ime_geometry() {
+            return;
+        }
+        if !self.active.get()
+            || self.focus.is_none()
+            || self.rendered_frame.focus != self.focus
+        {
+            self.platform_window.clear_ime_position();
+            return;
+        }
+        let bounds = self.platform_window.take_input_handler().and_then(|mut handler| {
+            let bounds = handler.selected_bounds(self, cx);
+            self.platform_window.set_input_handler(handler);
+            bounds
+        });
+        if let Some(bounds) = bounds {
+            self.platform_window.update_ime_position(bounds);
+        } else {
+            self.platform_window.clear_ime_position();
+        }
+    }
+
     /// Performs the platform titlebar double-click action.
     ///
     /// On macOS this follows the user's system titlebar preference. Other platforms toggle

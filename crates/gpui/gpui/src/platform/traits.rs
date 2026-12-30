@@ -484,6 +484,15 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
 
     fn update_ime_position(&self, _bounds: Bounds<Pixels>);
 
+    /// Whether the native input method requires the application to publish
+    /// the focused caret's geometry after completed layout/paint commits.
+    fn tracks_ime_geometry(&self) -> bool {
+        false
+    }
+
+    /// Stop publishing the previous editor's geometry when focus is lost.
+    fn clear_ime_position(&self) {}
+
     #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
     fn as_test(&mut self) -> Option<&mut TestWindow> {
         None

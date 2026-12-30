@@ -74,7 +74,7 @@ use crate::winit_support::{
 use gpui::platform::{NovaRenderer, NovaRendererAtlas, render_owner::RenderOwner};
 use gpui::*;
 use crate::*;
-use ::winit::dpi::{LogicalPosition, LogicalSize};
+use ::winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
 use ::winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use ::winit::platform::windows::{CornerPreference, WindowAttributesExtWindows, WindowExtWindows};
 use ::winit::raw_window_handle;
@@ -85,6 +85,52 @@ mod startup;
 use startup::StartupBackground;
 
 pub(crate) struct WindowsWindow(pub Rc<WindowsWindowInner>);
+
+impl WindowsWindow {
+    /// Winit routes this to both ImmSetCompositionWindow and
+    /// ImmSetCandidateWindow. IMM expects native *client* pixel coordinates,
+    /// never the desktop position or an already transformed caret quad.
+    pub(crate) fn resend_ime_position(&self) {
+        if let Some(area) = self.0.ime_cursor_area.get() {
+            self.window().set_ime_cursor_area(area.origin, area.extent);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ImeCursorArea {
+    origin: PhysicalPosition<i32>,
+    extent: PhysicalSize<u32>,
+}
+
+impl ImeCursorArea {
+    fn from_bounds(bounds: Bounds<Pixels>, scale: f32, client: Size<Pixels>) -> Option<Self> {
+        if !scale.is_finite() || scale <= 0.0 {
+            return None;
+        }
+        let to_px = |value: Pixels| f32::from(value) * scale;
+        let (width, height) = (to_px(client.width).round(), to_px(client.height).round());
+        let (left, top, right, bottom) = (
+            to_px(bounds.left()), to_px(bounds.top()),
+            to_px(bounds.right()), to_px(bounds.bottom()),
+        );
+        if width < 1. || height < 1.
+            || ![width, height, left, top, right, bottom].iter().all(|v| v.is_finite())
+        {
+            return None;
+        }
+        // A collapsed selection legitimately reports a zero-sized width.
+        // IMM's exclusion rectangle must still contain a pixel of the caret.
+        let left = left.min(right).round().clamp(0., width - 1.);
+        let top = top.min(bottom).round().clamp(0., height - 1.);
+        let right = right.round().clamp(left + 1., width);
+        let bottom = bottom.round().clamp(top + 1., height);
+        Some(Self {
+            origin: PhysicalPosition::new(left as i32, top as i32),
+            extent: PhysicalSize::new((right - left) as u32, (bottom - top) as u32),
+        })
+    }
+}
 
 /// Latest deferred GPU scene; owned by the native window, never a secondary UI proxy.
 pub(crate) struct QueuedScene {
@@ -1627,6 +1673,7 @@ pub(crate) struct WindowsWindowInner {
     pub(crate) state: RefCell<WindowsWindowState>,
     pub(crate) pressed_button: Cell<Option<MouseButton>>,
     pub(crate) input_handler: RefCell<Option<PlatformInputHandler>>,
+    ime_cursor_area: Cell<Option<ImeCursorArea>>,
     pub(crate) handle: AnyWindowHandle,
     pub(crate) executor: ForegroundExecutor,
     power_event: Rc<dyn Fn(WPARAM)>,
@@ -2117,6 +2164,7 @@ impl WindowsWindow {
                 click_state: RefCell::new(ClickState::new()),
             }),
             input_handler: RefCell::new(None),
+            ime_cursor_area: Cell::new(None),
             display_ids,
             handle,
             executor,
@@ -3499,8 +3547,23 @@ impl PlatformWindow for WindowsWindow {
         renderer.trim_gpui_memory(level);
     }
 
-    fn update_ime_position(&self, _bounds: Bounds<Pixels>) {
-        // There is no such thing on Windows.
+    fn tracks_ime_geometry(&self) -> bool {
+        true
+    }
+
+    fn clear_ime_position(&self) {
+        self.0.ime_cursor_area.set(None);
+    }
+
+    fn update_ime_position(&self, bounds: Bounds<Pixels>) {
+        let area = ImeCursorArea::from_bounds(
+            bounds,
+            self.0.committed_scale_factor.get(),
+            self.0.committed_logical_size.get(),
+        );
+        if self.0.ime_cursor_area.replace(area) != area {
+            self.resend_ime_position();
+        }
     }
 
     fn map_window(&mut self) -> anyhow::Result<()> {
@@ -3703,6 +3766,35 @@ mod tests {
         USER_TIMER_MINIMUM, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_NCDESTROY,
         WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGED,
     };
+
+    #[test]
+    fn ime_cursor_area_uses_client_pixels_once_at_multiple_dpi_scales() {
+        use super::{ImeCursorArea, PhysicalPosition, PhysicalSize};
+        use gpui::{Bounds, px, size};
+        let client = size(px(1069.), px(660.));
+        let caret = Bounds::new(point(px(76.), px(180.)), size(px(0.), px(20.)));
+        for (scale, x, y, height) in [
+            (1., 76, 180, 20), (1.25, 95, 225, 25),
+            (1.5, 114, 270, 30), (2., 152, 360, 40),
+        ] {
+            let actual = ImeCursorArea::from_bounds(caret, scale, client).unwrap();
+            assert_eq!(actual.origin, PhysicalPosition::new(x, y));
+            assert_eq!(actual.extent, PhysicalSize::new(1, height));
+        }
+    }
+
+    #[test]
+    fn ime_cursor_area_is_bounded_when_scrolled_or_window_is_too_small() {
+        use super::{ImeCursorArea, PhysicalPosition, PhysicalSize};
+        use gpui::{Bounds, px, size};
+        let client = size(px(50.), px(30.));
+        let caret = Bounds::new(point(px(49.8), px(-4.)), size(px(0.), px(13.)));
+        let actual = ImeCursorArea::from_bounds(caret, 2., client).unwrap();
+        assert_eq!(actual.origin, PhysicalPosition::new(99, 0));
+        assert_eq!(actual.extent, PhysicalSize::new(1, 18));
+        assert!(ImeCursorArea::from_bounds(caret, 1., size(px(0.), px(30.))).is_none());
+        assert!(ImeCursorArea::from_bounds(caret, f32::NAN, client).is_none());
+    }
 
     #[test]
     fn gpu_report_mailbox_coalesces_status_without_losing_first_present() {

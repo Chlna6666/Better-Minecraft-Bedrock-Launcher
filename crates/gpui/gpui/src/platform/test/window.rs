@@ -54,6 +54,10 @@ pub(crate) struct TestWindowState {
     #[cfg(test)]
     scene_animation_query_count: usize,
     input_handler: Option<PlatformInputHandler>,
+    #[cfg(test)]
+    ime_geometry: Option<Bounds<Pixels>>,
+    #[cfg(test)]
+    ime_geometry_enabled: bool,
     is_maximized: bool,
     is_fullscreen: bool,
     scale_factor: f32,
@@ -83,6 +87,15 @@ impl HasDisplayHandle for TestWindow {
 }
 
 impl TestWindow {
+    #[cfg(test)]
+    pub(crate) fn enable_ime_geometry(&self) {
+        self.0.lock().ime_geometry_enabled = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ime_geometry(&self) -> Option<Bounds<Pixels>> {
+        self.0.lock().ime_geometry
+    }
     /// Opt into consuming submitted packets in a native integration fixture.
     #[cfg(test)]
     pub(crate) fn capture_submitted_packets(&self) {
@@ -140,6 +153,10 @@ impl TestWindow {
             #[cfg(test)]
             scene_animation_query_count: 0,
             input_handler: None,
+            #[cfg(test)]
+            ime_geometry: None,
+            #[cfg(test)]
+            ime_geometry_enabled: false,
             is_maximized: false,
             is_fullscreen: false,
             // Preserve the test platform's historical 2x default.
@@ -587,7 +604,26 @@ impl PlatformWindow for TestWindow {
         Ok(())
     }
 
-    fn update_ime_position(&self, _bounds: Bounds<Pixels>) {}
+    fn update_ime_position(&self, _bounds: Bounds<Pixels>) {
+        #[cfg(test)]
+        {
+            self.0.lock().ime_geometry = Some(_bounds);
+        }
+    }
+
+    fn tracks_ime_geometry(&self) -> bool {
+        #[cfg(test)]
+        { self.0.lock().ime_geometry_enabled }
+        #[cfg(not(test))]
+        { false }
+    }
+
+    fn clear_ime_position(&self) {
+        #[cfg(test)]
+        {
+            self.0.lock().ime_geometry = None;
+        }
+    }
 
     fn gpu_specs(&self) -> Option<GpuSpecs> {
         None

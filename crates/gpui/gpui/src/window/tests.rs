@@ -11,6 +11,7 @@ use std::{cell::Cell, cell::RefCell, rc::Rc};
 
 mod completion_render;
 mod incremental_scene_oracle;
+mod ime_geometry;
 mod native_close;
 mod presentation_ownership;
 mod resize;

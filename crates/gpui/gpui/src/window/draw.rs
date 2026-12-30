@@ -275,6 +275,7 @@ impl Window {
             &directly_dirty_views,
             cx,
         );
+        self.publish_ime_geometry(cx);
         self.global_ids.get_mut().finish_frame();
         phase_metrics.build = frame_started_at.elapsed();
         self.record_debug_frame_time(phase_metrics.build, cx);
