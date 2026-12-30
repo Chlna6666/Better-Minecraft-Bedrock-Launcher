@@ -6,22 +6,34 @@ use gfx_core::BufferWriteDescriptor;
 fn fresh_storage_and_resident_patches_join_before_readback() {
     let mut device = Dx12Device::new(&gfx_core::DeviceDescriptor::default()).unwrap();
     let resident = buffer(&mut device, MemoryLocation::GpuOnly);
-    let input = device.create_buffer(&BufferDescriptor {
+    let desc = BufferDescriptor {
         label: None,
         size: 65536,
         usage: BufferUsage::STORAGE | BufferUsage::COPY_DST,
         memory_location: MemoryLocation::GpuOnly,
-    }).unwrap();
+    };
+    let input = device.create_buffer(&desc).unwrap();
     let transfer = device.async_transfer.as_ref().unwrap().next_fence_value;
     let bytes = vec![5; 32768];
     device.upload_buffer_batch([
         write(input, 0, &bytes), write(resident, 0, &[9; 16]), write(input, 32768, &bytes),
     ]).unwrap();
-    assert_eq!(device.async_transfer.as_ref().unwrap().next_fence_value, transfer + 1);
-    device.upload_buffer_batch([write(input, 8, &[7; 8])]).unwrap();
-    assert_eq!(device.async_transfer.as_ref().unwrap().next_fence_value, transfer + 1);
-    assert_eq!(read(&mut device, input), [[5; 8], [7; 8]].concat());
+    // Idle mixed writes stay on one DIRECT list.
+    assert_eq!(device.async_transfer.as_ref().unwrap().next_fence_value, transfer);
+    assert_eq!(read(&mut device, input), [5; 16]);
     assert_eq!(read(&mut device, resident), [9; 16]);
+    // A fresh single-resource batch still runs on COPY. Retire it and
+    // exercise the same path again with different data and a DIRECT patch.
+    for step in 1..=2 {
+        let input = device.create_buffer(&desc).unwrap();
+        let value = step as u8;
+        device.upload_buffer_batch([write(input, 0, &vec![value; 65536])]).unwrap();
+        device.upload_buffer_batch([write(input, 8, &[7; 8])]).unwrap();
+        assert_eq!(device.async_transfer.as_ref().unwrap().next_fence_value, transfer + step);
+        assert_eq!(read(&mut device, input), [[value; 8], [7; 8]].concat());
+        device.poll_cleanup();
+        assert!(device.free_upload_copy.is_some());
+    }
 }
 
 #[test]

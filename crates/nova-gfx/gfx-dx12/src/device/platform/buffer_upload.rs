@@ -84,7 +84,15 @@ impl Dx12Device {
         let result = (|| {
             // Amortize the extra queue submission. Use a separate staging
             // allocation so a failed DIRECT batch cannot release COPY bytes.
-            if ordered && fresh_bytes >= 64 * 1024 && let Some(id) = fresh {
+            // poll_cleanup just retired completed lists. Splitting a mixed
+            // batch on an idle DIRECT queue would add a signal and a wait
+            // without any work to overlap. A pure COPY still needs one list.
+            if ordered && fresh_bytes >= 64 * 1024
+                && (fresh_bytes == staging_size || self.deferred_command_encoders.iter().any(|pending| {
+                    pending._encoder.command_type == D3D12_COMMAND_LIST_TYPE_DIRECT
+                }))
+                && let Some(id) = fresh
+            {
                 let allocation = self.upload_ring.allocate(fresh_bytes)?;
                 self.ensure_upload_page(allocation.page_index)?;
                 let page = self.upload_pages[allocation.page_index].as_ref()

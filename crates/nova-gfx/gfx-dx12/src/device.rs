@@ -256,6 +256,7 @@ mod platform {
         /// using an unrelated future graphics fence.
         orphaned_native_encoders: Vec<Dx12CommandEncoder>,
         free_command_encoders: Vec<Dx12CommandEncoder>,
+        free_upload_copy: Option<Dx12CommandEncoder>,
         pending_texture_uploads: DeferredFreeQueue<Dx12SubmittedCommandList>,
         upload_command_pool: Vec<Dx12UploadCommands>,
         timestamp_frequency: Option<u64>,
@@ -490,6 +491,7 @@ mod platform {
                 deferred_command_encoders: Vec::new(),
                 orphaned_native_encoders: Vec::new(),
                 free_command_encoders: Vec::with_capacity(command_encoder_pool_capacity),
+                free_upload_copy: None,
                 pending_texture_uploads: DeferredFreeQueue::new(),
                 upload_command_pool: Vec::new(),
                 timestamp_frequency,
@@ -989,11 +991,15 @@ mod platform {
             tag: Option<gfx_core::GpuTimestampTag>,
             record: impl FnOnce(&ID3D12GraphicsCommandList, &mut Vec<ID3D12Resource>),
         ) -> Result<()> {
-            let encoder = self.create_copy_command_encoder()?;
+            let encoder = match self.free_upload_copy.take() {
+                Some(retired) => self.command_encoders.insert(retired),
+                None => self.create_copy_command_encoder()?,
+            };
             let result = (|| {
                 self.begin_texture_command_encoder(encoder, None)?;
+                let recycled = self.command_encoders.get_mut(encoder)?.timestamps.take();
                 let queries = if trace_queue_timeline() || tag.is_some() {
-                    let queries = copy_timestamp_queries(&self.device);
+                    let queries = recycled.or_else(|| copy_timestamp_queries(&self.device));
                     if queries.is_none() {
                         eprintln!("gfx-dx12 timeline copy timestamps unavailable");
                     }
@@ -3330,6 +3336,7 @@ mod platform {
             // their fence has completed. Recycle both native COM objects as a
             // unit, with bounded residency under GPU memory pressure.
             let free_encoders = &mut self.free_command_encoders;
+            let free_upload_copy = &mut self.free_upload_copy;
             let resource_heap = &mut self.resource_heap;
             let compute = &mut self.compute;
             let command_encoder_pool_capacity = self.command_encoder_pool_capacity;
@@ -3414,10 +3421,20 @@ mod platform {
                 for resource in pending._encoder.indirect_resources.drain(..) {
                     compute.recycle_indirect(resource, true);
                 }
-                // The primary pool is strictly DIRECT typed. A COMPUTE
-                // command allocator/list cannot legally be reset or executed
-                // as a DIRECT list; release typed objects after the primary
-                // GPU join fence rather than contaminating this cache.
+                // The primary join completed and all timestamp reads are
+                // finished. Keep one COPY list separate from the DIRECT
+                // pool. Drop owners, submission flags and tags on retirement.
+                if pending._encoder.command_type == D3D12_COMMAND_LIST_TYPE_COPY
+                    && free_upload_copy.is_none()
+                {
+                    *free_upload_copy = Some(Dx12CommandEncoder {
+                        command_type: D3D12_COMMAND_LIST_TYPE_COPY,
+                        allocator: pending._encoder.allocator.take(),
+                        command_list: pending._encoder.command_list.take(),
+                        timestamps: pending._encoder.timestamps.take(),
+                        ..Default::default()
+                    });
+                }
                 if pending._encoder.command_type == D3D12_COMMAND_LIST_TYPE_DIRECT
                     && free_encoders.len() < command_encoder_pool_capacity
                 {
@@ -3492,6 +3509,7 @@ mod platform {
             self.free_command_encoders
                 .truncate(retained_upload_commands);
             if matches!(level, MemoryTrimLevel::Aggressive) {
+                self.free_upload_copy = None;
                 self.upload_pages.shrink_to_fit();
                 self.upload_command_pool.shrink_to_fit();
                 self.free_command_encoders.shrink_to_fit();
