@@ -499,6 +499,7 @@ pub struct World3dWaterTexture {
 /// World resource information emitted once after the worker initializes.
 #[derive(Clone, Debug, Default)]
 pub struct ChunkServiceInfo {
+    pub rain: f32,
     pub cloud_texture: Option<Arc<gpui_3d::TextureAsset>>,
     pub water_textures: [Option<World3dWaterTexture>; 2],
     pub block_model_count: usize,
@@ -519,6 +520,7 @@ pub enum ChunkServiceCommand {
         forward_y: f32,
         radius: i32,
         view_distance: f32,
+        detail_distance: i32,
     },
     ProbeSurface {
         request_id: u64,

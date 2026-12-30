@@ -220,11 +220,15 @@ fn streaming_editor_presents_while_moving() {
             let warming = Instant::now();
             let deadline = warming + Duration::from_secs(if settle { 600 } else { 120 });
             let mut next_log = warming;
+            let mut loading = None;
             loop {
                 let ready = cx
                     .update(|cx| {
                         handle.update(cx, |editor, window, _| {
                             let status = &editor.worker_status;
+                            if loading.is_none() && editor.scene_view.is_some() && !editor.chunk_meshes.is_empty() {
+                                loading = Some((Instant::now(), latest_owner_job(), presents()));
+                            }
                             let ready = editor.chunk_meshes.len() >= 1056 && editor.scene_view.is_some()
                                 && (!settle || (status.stream_idle && status.radius == view_radius
                                     && status.generation == editor.stream_generation
@@ -254,6 +258,9 @@ fn streaming_editor_presents_while_moving() {
                     return;
                 }
                 Timer::after(Duration::from_millis(50)).await;
+            }
+            if let Some((start, owner, frames)) = loading {
+                report_phase("loading", owner, presents().saturating_sub(frames), start.elapsed());
             }
             let idle_owner = latest_owner_job();
             let idle_frames = presents();

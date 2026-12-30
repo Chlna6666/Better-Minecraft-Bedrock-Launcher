@@ -450,6 +450,7 @@ impl StreamState {
         self.generation += 1;
         let forward = STREAM_LOOK.normalized().unwrap();
         self.service.send(ChunkServiceCommand::SetView {
+            detail_distance: i32::MAX,
             generation: self.generation,
             dimension: self.dimension,
             camera: position,

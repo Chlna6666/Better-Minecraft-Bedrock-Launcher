@@ -67,7 +67,6 @@ const CACHE_HYSTERESIS_CHUNKS: i32 = 2;
 const MESH_BAND_BLOCKS: i32 = 64;
 const MESH_BAND_HEIGHT: f64 = MESH_BAND_BLOCKS as f64;
 const TERRAIN_REFERENCE_Y: i32 = 64;
-const FAR_LOD_SCALE: i32 = 4;
 const TEXTURE_MAX_DIMENSION: u32 = 4096;
 const CHUNK_MESH_ID_SALT: u64 = 0x574f_524c_4433_444d;
 const MATERIAL_INDEX_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
@@ -256,9 +255,43 @@ struct ChunkCursor {
     ring: i32,
     offset: usize,
     ring_positions: Vec<(i32, i32)>,
+    // World coordinates not yet visited after moving a completed disk.
+    entering: Vec<ChunkPos>,
 }
 
 impl ChunkCursor {
+    fn shift(&mut self, view: ViewState, from: (i32, i32), to: (i32, i32)) {
+        let r = view.radius;
+        if self.ring <= r || from.0.abs_diff(to.0).max(from.1.abs_diff(to.1)) > r as u32 {
+            // The previous disk was not enumerated, or the camera teleported.
+            *self = Self::default();
+            return;
+        }
+        self.entering.retain(|&p| inside_view(p, view.dimension, to.0, to.1, r));
+        // Subtract the two circular scanlines. Unconsumed entries from the
+        // previous disk are disjoint from the new strips, even on reversal.
+        let width = |dz: i32| (r * r - dz * dz).isqrt();
+        for dz in -r..=r {
+            let z = to.1 + dz;
+            let (left, right) = (to.0 - width(dz), to.0 + width(dz));
+            let mut push = |x| self.entering.push(ChunkPos { x, z, dimension: view.dimension });
+            let old_dz = z - from.1;
+            if old_dz.abs() > r {
+                (left..=right).for_each(push);
+            } else {
+                let half = width(old_dz);
+                (left..=right.min(from.0 - half - 1)).for_each(&mut push);
+                (left.max(from.0 + half + 1)..=right).for_each(push);
+            }
+        }
+        self.order_entering(view);
+    }
+
+    fn order_entering(&mut self, view: ViewState) {
+        self.entering
+            .sort_unstable_by_key(|&p| std::cmp::Reverse(renderable_dirty_priority(p, view)));
+    }
+
     /// Re-rank only the unconsumed part of the current ring. Changing yaw
     /// must not restart DB reads or revisit already considered columns.
     fn reprioritize_remaining(&mut self, forward_xz: [f32; 2]) {
@@ -277,8 +310,10 @@ impl ChunkCursor {
         radius: i32,
         forward_xz: [f32; 2],
     ) -> Option<ChunkPos> {
-        (self.ring <= radius)
-            .then(|| self.next_in_ring(dimension, center_x, center_z, radius, forward_xz))
+        if self.ring > radius {
+            return self.entering.pop();
+        }
+        Some(self.next_in_ring(dimension, center_x, center_z, radius, forward_xz))
     }
 
     fn next_in_ring(
@@ -530,13 +565,24 @@ fn section_priority(pos: ChunkPos, section_y: i32, view: ViewState) -> (bool, u6
     )
 }
 
-fn coarse_lod_for_view(pos: ChunkPos, view: ViewState) -> bool {
-    let center_x = (view.camera[0] / 16.0).floor() as i32;
-    let center_z = (view.camera[2] / 16.0).floor() as i32;
-    // The selected circular radius is the full-detail region. A coarse mesh must
-    // switch back immediately when it enters that region, even if it was already
-    // coarse; hysteresis there would leave visibly inaccurate blocks inside it.
-    !inside_view(pos, view.dimension, center_x, center_z, view.radius.max(1))
+fn coarse_lod_for_view(
+    pos: ChunkPos,
+    view: ViewState,
+    detail_distance: i32,
+    was_coarse: bool,
+) -> bool {
+    if view.dimension != Dimension::Overworld
+        || view.camera[1] < f64::from(TERRAIN_REFERENCE_Y)
+        || detail_distance == i32::MAX
+    {
+        return false;
+    }
+    // Compare the nearest point on the column, not the far corner. A
+    // three-chunk gap keeps a small reversal from immediately rebuilding it.
+    let dx = ((f64::from(pos.x) * 16. + 8. - view.camera[0]).abs() - 8.).max(0.);
+    let dz = ((f64::from(pos.z) * 16. + 8. - view.camera[2]).abs() - 8.).max(0.);
+    let limit = f64::from(detail_distance) + if was_coarse { 0. } else { 48. };
+    dx * dx + dz * dz > limit * limit
 }
 
 fn partition_section_faces(
@@ -596,6 +642,14 @@ fn local_edit_material_matches_full_scene_across_an_edge_and_height_boundary() {
         World::open(&path, OpenOptions { read_only: true, ..Default::default() }).unwrap());
     worker.view = ViewState { generation: 1, dimension: dim, camera: [8.,96.,8.],
         forward_xz: [0., -1.], forward_y: -0.5, radius:64, view_distance:1024. };
+    // A column deferred by an earlier visibility snapshot can become
+    // reachable when the last neighbour arrives, with no new SetView.
+    let ahead = ChunkPos { z: -3, ..pos };
+    worker.deferred_db_reads.insert(ahead);
+    worker.index_hidden_columns.insert(ahead);
+    worker.reconcile_visibility();
+    assert!(worker.urgent_chunks.remove(&ahead));
+    assert!(!worker.deferred_db_reads.contains(&ahead));
     let coords: Vec<_> = (-2..=2).flat_map(|z| (-2..=2).map(move |x| ChunkPos {x,z,..pos})).collect();
     for (p, chunk) in worker.load_batch(&coords).chunks { worker.cache.insert(p, chunk.unwrap().unwrap()); }
     let (tx, rx) = sync_channel(512);
@@ -608,6 +662,18 @@ fn local_edit_material_matches_full_scene_across_an_edge_and_height_boundary() {
         (p == pos || p == east).then(|| ((p,y),m.upgrade().unwrap()))).collect::<BTreeMap<_,_>>();
     let before = meshes(&worker);
     assert!(before.contains_key(&(pos,2)));
+    worker.mark_bands_changed(pos, (0, 0));
+    assert_eq!(worker.mesh_deltas[&pos], [(0, 0)]);
+    worker.dirty_meshes.remove(&pos);
+    worker.mesh_targets(&tx, &[pos], MeshTargetScope::ChangedOnly);
+    held.extend(hold());
+    assert!(Arc::ptr_eq(&before[&(pos, 2)], &meshes(&worker)[&(pos, 2)]));
+    assert!(worker.last_reused_sections > 0 && worker.mesh_deltas.is_empty());
+    worker.mark_bands_changed(pos, (0, 0));
+    worker.mark_geometry_changed(pos);
+    worker.mark_bands_changed(pos, (2, 2));
+    assert!(!worker.mesh_deltas.contains_key(&pos));
+    worker.dirty_meshes.remove(&pos);
     assert!(worker.boundary_pairs.contains(&(pos.min(east), pos.max(east))),
         "co-meshed neighbors are resident even while temporarily owned by the builder");
     write(edge,"minecraft:dirt");
@@ -1025,7 +1091,18 @@ fn take_renderable_dirty_meshes(
             {
                 let dx = i64::from(pos.x) - i64::from(x);
                 let dz = i64::from(pos.z) - i64::from(z);
-                key = (1, dx * dx + dz * dz, false, 0, distance, pos);
+                key = (
+                    1,
+                    (dx * dx + dz * dz).min(distance),
+                    false,
+                    0,
+                    distance,
+                    pos,
+                );
+            } else if distance <= 16 && focus.is_some() {
+                // Interleave holes near the moving camera with the focus
+                // rings rather than waiting behind the entire focus disk.
+                key = (1, distance, false, 0, distance, pos);
             }
         }
         if nearest.len() < limit {
@@ -1786,34 +1863,28 @@ mod view_tests {
     }
 
     #[test]
-    fn coarse_lod_starts_outside_the_selected_circular_radius() {
+    fn surface_lod_tracks_zoom_and_has_a_return_margin() {
         let mut view = super::ViewState {
             generation: 1,
             dimension: Dimension::Overworld,
             camera: [8.0, 96.0, 8.0],
             forward_xz: [1.0, 0.0],
             forward_y: 0.0,
-            radius: 32,
-            view_distance: 528.0,
+            radius: 64,
+            view_distance: 1040.0,
         };
-        for radius in [8, 32, 64] {
-            view.radius = radius;
-            let edge = ChunkPos {
-                x: radius,
-                z: 0,
-                dimension: Dimension::Overworld,
-            };
-            let outside = ChunkPos {
-                x: radius + 1,
-                ..edge
-            };
-            assert!(!coarse_lod_for_view(edge, view));
-            assert!(coarse_lod_for_view(outside, view));
-            assert!(coarse_lod_for_view(ChunkPos { z: radius, ..edge }, view));
-            view.camera[0] = 24.0;
-            assert!(!coarse_lod_for_view(outside, view));
-            view.camera[0] = 8.0;
-        }
+        let pos = ChunkPos {
+            x: 20,
+            z: 0,
+            dimension: view.dimension,
+        };
+        assert!(coarse_lod_for_view(pos, view, 256, false));
+        assert!(!coarse_lod_for_view(pos, view, 512, true));
+        view.camera[0] += 16.;
+        assert!(coarse_lod_for_view(pos, view, 256, true));
+        assert!(!coarse_lod_for_view(pos, view, 256, false));
+        view.camera[1] = 45.;
+        assert!(!coarse_lod_for_view(pos, view, 128, true));
     }
 
     #[test]
@@ -1857,11 +1928,15 @@ mod view_tests {
     #[test]
     fn cube_and_detail_faces_do_not_share_sidedness() {
         use bedrock_scene::stream::StreamPass;
-        assert!(!super::face_double_sided(StreamPass::Opaque));
         for pass in [
-            StreamPass::DetailOpaque,
+            StreamPass::Opaque,
             StreamPass::Glass,
             StreamPass::DetailGlass,
+        ] {
+            assert!(!super::face_double_sided(pass));
+        }
+        for pass in [
+            StreamPass::DetailOpaque,
             StreamPass::Water,
             StreamPass::Lava,
         ] {
@@ -2000,6 +2075,7 @@ mod view_tests {
             assert!(handle.send(super::ChunkServiceCommand::SetView {
                 generation,
                 dimension: Dimension::Overworld,
+                detail_distance: i32::MAX,
                 camera: [generation as f64, 96.0, 0.0],
                 forward_xz: [0.0, -1.0],
                 forward_y: 0.0,
@@ -2048,6 +2124,7 @@ mod view_tests {
                 forward_y: 0.0,
                 radius: 8,
                 view_distance: 320.0,
+                detail_distance: i32::MAX,
             }));
         }
         assert!(matches!(
@@ -2248,6 +2325,47 @@ mod view_tests {
                 positions,
                 desired_chunk_positions(Dimension::Overworld, 10, -10, radius)
             );
+        }
+    }
+
+    #[test]
+    fn chunk_cursor_shifts_only_unvisited_edges_even_during_reversal() {
+        let view = ViewState {
+            generation: 1,
+            dimension: Dimension::Overworld,
+            camera: [8., 96., 8.],
+            forward_xz: [0., -1.],
+            forward_y: 0.,
+            radius: 64,
+            view_distance: 1040.,
+        };
+        let disk = |(x, z)| {
+            let mut c = ChunkCursor::default();
+            std::iter::from_fn(|| c.next(view.dimension, x, z, view.radius, view.forward_xz))
+                .collect::<BTreeSet<_>>()
+        };
+        let mut cursor = ChunkCursor::default();
+        let mut center = (-16, -2);
+        let mut seen = disk(center);
+        while cursor.next(view.dimension, center.0, center.1, view.radius, view.forward_xz).is_some() {}
+        for (i, next) in [(-15, -2), (-14, 0), (-16, -2), (-17, -3)].into_iter().enumerate() {
+            cursor.shift(view, center, next);
+            center = next;
+            let current = disk(center);
+            seen.retain(|p| current.contains(p));
+            let expected: BTreeSet<_> = current.difference(&seen).copied().collect();
+            if i == 0 {
+                assert_eq!(expected.len(), 129);
+            }
+            assert_eq!(cursor.entering.len(), expected.len());
+            assert_eq!(cursor.entering.iter().copied().collect::<BTreeSet<_>>(), expected);
+            for _ in 0..if i == 3 { usize::MAX } else { 12 } {
+                let Some(p) = cursor.next(view.dimension, next.0, next.1, view.radius, view.forward_xz) else { break };
+                assert!(seen.insert(p));
+            }
+            if i == 3 {
+                assert_eq!(seen, current);
+            }
         }
     }
 
@@ -2453,7 +2571,6 @@ mod view_tests {
                 FaceColorOptions {
                     has_texture: true,
                     uses_tint: false,
-                    opaque_glass: false,
                     alpha_content: super::TextureAlphaContent::Opaque,
                 },
             ),
@@ -2465,7 +2582,6 @@ mod view_tests {
                 FaceColorOptions {
                     has_texture: true,
                     uses_tint: true,
-                    opaque_glass: false,
                     alpha_content: super::TextureAlphaContent::Opaque,
                 },
             ),
@@ -3099,7 +3215,63 @@ fn request_for_stream_batch(
     options
 }
 
+type BiomeBorders = Arc<Mutex<FxHashMap<ChunkPos, bedrock_scene::biome::BiomeBorder>>>;
+
+fn blend_biomes(
+    world: &World,
+    chunks: &[ChunkData],
+    cache: &BiomeBorders,
+    cancel: Option<CancelFlag>,
+) -> Result<bedrock_scene::biome::BiomeBlendField, String> {
+    use bedrock_scene::biome::{BiomeBlendField, BiomeBorder};
+    let own: FxHashSet<_> = chunks.iter().map(|chunk| chunk.pos).collect();
+    let mut halo = FxHashSet::default();
+    for data in chunks.iter().filter(|chunk| chunk.is_loaded) {
+        for (dx, dz) in CHUNK_NEIGHBOR_OFFSETS {
+            let pos = ChunkPos {
+                x: data.pos.x + dx,
+                z: data.pos.z + dz,
+                ..data.pos
+            };
+            if !own.contains(&pos) {
+                halo.insert(pos);
+            }
+        }
+    }
+    let mut borders = Vec::with_capacity(halo.len());
+    {
+        let cache = cache.lock().expect("biome border cache");
+        halo.retain(|pos| {
+            if let Some(edge) = cache.get(pos) {
+                borders.push((*pos, edge.clone()));
+                false
+            } else {
+                true
+            }
+        });
+    }
+    // No subchunk keys, block entities, lighting or models for the halo.
+    // The lock is never held over storage reads or palette work.
+    if !halo.is_empty() {
+        let options = ChunkLoadOptions {
+            data_request: ChunkDataRequest::new().biome(BiomeDataRequirement::All),
+            threading: WorldThreadingOptions::Single,
+            cancel,
+            ..Default::default()
+        };
+        let data = world
+            .load_render_chunks(halo, options)
+            .map_err(|err| format!("读取邻接群系失败：{err}"))?;
+        let fresh = borders.len();
+        borders.extend(data.iter().map(|c| (c.pos, BiomeBorder::from_chunk(c))));
+        let mut cache = cache.lock().expect("biome border cache");
+        cache.extend(borders[fresh..].iter().cloned());
+    }
+    Ok(BiomeBlendField::with_borders(chunks, borders))
+}
+
 fn load_batch_from_world(
+    borders: &BiomeBorders,
     world: &World,
     models: &bedrock_block_model::BlockModelRepository,
     positions: &[ChunkPos],
@@ -3241,8 +3413,9 @@ fn load_batch_from_world(
     // A batch containing only deferred rear columns never touches expensive
     // biome/model collection. When any foreground column is present, keep
     // its original neighbor biomes for exact tinting at chunk boundaries.
-    let biome_blend =
-        need_mesh_data.then(|| bedrock_scene::biome::BiomeBlendField::from_chunks(&chunks));
+    let biome_blend = need_mesh_data
+        .then(|| blend_biomes(world, &chunks, borders, cancel.clone()))
+        .transpose();
     let collect_started = Instant::now();
     let processed = chunks
         .into_par_iter()
@@ -3265,7 +3438,10 @@ fn load_batch_from_world(
                         data,
                         models,
                         trace,
-                        biome_blend.as_ref(),
+                        match &biome_blend {
+                            Ok(field) => field.as_ref(),
+                            Err(error) => return (pos, Err(error.clone())),
+                        },
                         &hidden,
                         preflight_masks.get(&pos),
                     )
@@ -3291,6 +3467,7 @@ fn load_batch_from_world(
 }
 
 struct Worker {
+    biome_borders: BiomeBorders,
     lighting: super::rendering::LightingMode,
     world: Arc<World>,
     resolver: Arc<ObjTextureResolver>,
@@ -3325,8 +3502,13 @@ struct Worker {
     /// Unlike a per-column flag, a newly arrived neighbour still causes
     /// the previously meshed column to refresh its shared boundary exactly once.
     boundary_pairs: BTreeSet<(ChunkPos, ChunkPos)>,
+    detail_distance: i32,
     lod_modes: HashMap<ChunkPos, bool>,
     dirty_meshes: BTreeSet<ChunkPos>,
+    /// Dirty columns with a known subset of affected height bands.
+    /// An empty list is a cancellable LOD-only request. A full rebuild
+    /// removes the entry and always wins over subsequent deltas.
+    mesh_deltas: BTreeMap<ChunkPos, Vec<(i32, i32)>>,
     /// Loaded metadata-only columns awaiting a camera-visible mesh request.
     /// Unlike dirty_meshes, these are NOT automatically processed in the
     /// background while the camera still faces away.
@@ -3382,7 +3564,7 @@ struct Worker {
     read_floors: FxHashMap<ChunkPos, i8>,
     planned_columns: usize,
     partial_columns: FxHashMap<ChunkPos, i8>,
-    index_plan_key: Option<(Dimension, i32, i32, i32, i32, [i8; 3])>,
+    index_plan_key: Option<(Dimension, [i32; 3], bool, i32, [i8; 3])>,
     index_plan_epoch: u64,
     index_plan_at: Instant,
 }
@@ -3417,6 +3599,7 @@ impl Worker {
         );
         Self {
             world: Arc::new(world),
+            biome_borders: Default::default(),
             lighting: super::rendering::LightingMode::default(),
             resolver,
             models,
@@ -3440,8 +3623,10 @@ impl Worker {
             revisit_cache: BTreeMap::new(),
             revisit_order: std::collections::VecDeque::new(),
             boundary_pairs: BTreeSet::new(),
+            detail_distance: i32::MAX,
             lod_modes: HashMap::new(),
             dirty_meshes: BTreeSet::new(),
+            mesh_deltas: BTreeMap::new(),
             deferred_columns: BTreeSet::new(),
             deferred_db_reads: BTreeSet::new(),
             deferred_bands: BTreeSet::new(),
@@ -3614,6 +3799,17 @@ impl Worker {
         )
     }
 
+    fn forget_deferred_bands(&mut self, pos: ChunkPos) {
+        while let Some(key) = self
+            .deferred_bands
+            .range((pos, i32::MIN)..=(pos, i32::MAX))
+            .next()
+            .copied()
+        {
+            self.deferred_bands.remove(&key);
+        }
+    }
+
     fn cached_texture_count(&self) -> usize {
         self.textures_by_path.iter().map(FxHashMap::len).sum::<usize>() + self.map_textures.len()
     }
@@ -3655,6 +3851,20 @@ impl Worker {
                 self.cache.len(),
             );
         }
+        if !stale.is_empty() {
+            self.biome_borders
+                .lock()
+                .expect("biome border cache")
+                .retain(|&pos, _| {
+                    inside_view(
+                        pos,
+                        self.view.dimension,
+                        center_x,
+                        center_z,
+                        self.view.radius + 2,
+                    )
+                });
+        }
         for pos in stale {
             self.partial_columns.remove(&pos);
             self.cache.remove(&pos);
@@ -3664,8 +3874,9 @@ impl Worker {
             forget_boundary_pairs(&mut self.boundary_pairs, pos);
             self.lod_modes.remove(&pos);
             self.dirty_meshes.remove(&pos);
+            self.mesh_deltas.remove(&pos);
             self.deferred_columns.remove(&pos);
-            self.deferred_bands.retain(|(column, _)| *column != pos);
+            self.forget_deferred_bands(pos);
             self.mark_neighbor_meshes(pos);
             let _ = tx.send(ChunkServiceEvent::Unloaded {
                 generation: self.view.generation,
@@ -3749,8 +3960,23 @@ impl Worker {
             // One outstanding read can overlap the ready wave. Stop
             // admitting more reads once two waves of decoded columns could
             // accumulate. The bounded event channel controls upload backlog.
-            if !reads_exhausted && pending_batch.is_none() && queued <= LOAD_BATCH_CHUNKS {
-                let positions = self.next_batch(center_x, center_z);
+            // A new camera ring gets one read even if older terrain has
+            // filled the ready queue. Never make the nearest holes wait
+            // for the distant backlog to drain after a fast strafe.
+            if !reads_exhausted && pending_batch.is_none()
+                && (queued <= LOAD_BATCH_CHUNKS || self.cursor.ring == 0)
+            {
+                let mut positions = self.next_batch(center_x, center_z);
+                if positions.is_empty() && batch_number != 0 {
+                    // Neighbour arrivals can open a previously hidden passage
+                    // or expose the bed under a platform. Reconcile deferred
+                    // reads against the final probes before declaring idle,
+                    // even when the camera has not moved another voxel.
+                    self.reconcile_visibility();
+                    if !self.urgent_chunks.is_empty() {
+                        positions = self.next_batch(center_x, center_z);
+                    }
+                }
                 reads_exhausted = positions.is_empty();
                 if !reads_exhausted {
                     *pending_batch = Some(self.prefetch_batch(positions));
@@ -3869,7 +4095,7 @@ impl Worker {
                         if self.cache.contains_key(&pos) {
                             self.light_columns.remove(&pos);
                             self.light_fields.remove(&pos);
-                            self.deferred_bands.retain(|(column, _)| *column != pos);
+                            self.forget_deferred_bands(pos);
                             forget_boundary_pairs(&mut self.boundary_pairs, pos);
                         }
                         let deferred = chunk.blocks.is_none() && lazy_mesh_column(pos, self.view);
@@ -3882,7 +4108,7 @@ impl Worker {
                             self.deferred_columns.insert(pos);
                         } else {
                             self.deferred_columns.remove(&pos);
-                            self.dirty_meshes.insert(pos);
+                            self.mark_geometry_changed(pos);
                             loaded_chunks += 1;
                         }
                     }
@@ -3902,7 +4128,7 @@ impl Worker {
                         }
                         self.failed_positions.remove(&pos);
                         if self.missing.insert(pos) && self.lighting.is_lit() && !floors.contains_key(&pos) {
-                            self.refresh_published_neighbors(pos);
+                            self.refresh_published_neighbors(pos, None);
                         }
                         self.light_fields.remove(&pos);
                         self.lod_modes.remove(&pos);
@@ -3975,10 +4201,8 @@ impl Worker {
         None
     }
 
-    /// Reuse persistent palette-certified connectivity before *any* LevelDB
-    /// value lookup. The graph is recomputed when the camera changes its
-    /// voxel/height, when the index changes, or when the source DB revision
-    /// differs. In-flight source changes fail open rather than hiding terrain.
+    /// Reuse the connected air region before any LevelDB value lookup.
+    /// A changed graph or storage revision invalidates its hidden columns.
     fn refresh_visibility(&mut self, refresh: VisibilityRefresh) {
         let changed = match refresh {
             VisibilityRefresh::Verify => self.visibility_index.refresh(),
@@ -4016,14 +4240,21 @@ impl Worker {
             (self.view.forward_y * 8.0).round() as i8,
             (self.view.forward_xz[1] * 8.0).round() as i8,
         ];
-        let key = (
-            self.view.dimension,
-            camera[0],
-            camera[1],
-            camera[2],
-            self.view.radius,
-            direction,
-        );
+        let (center_x, center_z) = self.view_center_chunk();
+        let center = ChunkPos { x: center_x, z: center_z, dimension: self.view.dimension };
+        // The portal solver treats absent section masks in a decoded
+        // column as completely open. All 4096 camera cells then have
+        // identical exits. Inside geometry retain exact voxel resolution.
+        let open = self.cache.get(&center).is_some_and(|chunk| {
+            i8::try_from(camera[1].div_euclid(16))
+                .is_ok_and(|y| !chunk.probe.visibility.contains_key(&y))
+        });
+        let anchor = if open {
+            camera.map(|v| v.div_euclid(16) * 16 + 8)
+        } else {
+            camera
+        };
+        let key = (self.view.dimension, anchor, open, self.view.radius, direction);
         let epoch = self.visibility_index.epoch();
         if self.index_plan_key == Some(key) {
             if self.index_plan_epoch == epoch {
@@ -4037,7 +4268,6 @@ impl Worker {
                 return;
             }
         }
-        let (center_x, center_z) = self.view_center_chunk();
         let mut probes = self
             .visibility_index
             .probes_in_view(
@@ -4080,7 +4310,15 @@ impl Worker {
             camera,
             self.view.radius,
         );
-        hidden.extend(frustum_hidden_bands(&candidates, self.view));
+        // Use the same centre for the cone as for the cache key. The
+        // section sphere is < 34 blocks and displacement from this
+        // anchor is <= sqrt(3) * 8, fitting the 48-block test radius.
+        let cone = if open {
+            ViewState { camera: anchor.map(f64::from), ..self.view }
+        } else {
+            self.view
+        };
+        hidden.extend(frustum_hidden_bands(&candidates, cone));
         self.index_hidden_columns = fully_hidden_mesh_columns(&candidates, &hidden)
             .into_iter()
             // Never defer the player's immediate interaction neighbourhood;
@@ -4140,6 +4378,17 @@ impl Worker {
         }
     }
 
+    fn reconcile_visibility(&mut self) {
+        if !self.partial_columns.is_empty() {
+            self.plan_section_reads();
+        }
+        if !self.deferred_db_reads.is_empty() {
+            self.index_plan_key = None;
+            self.promote_deferred_db_reads();
+        }
+        self.promote_visible_bands();
+    }
+
     fn needs_deeper_read(&self, pos: ChunkPos) -> bool {
         self.partial_columns
             .get(&pos)
@@ -4180,6 +4429,11 @@ impl Worker {
         let mut deferred_this_wave =
             self.fill_camera_read_batch(center, 0, &mut batch);
         let includes_camera = !batch.is_empty();
+        if !includes_camera && !self.cache.is_empty() {
+            // Fill missing neighbours before deepening previously visible
+            // columns. At most eight slots, leaving room for urgent work.
+            deferred_this_wave += self.fill_camera_read_batch(center, 1, &mut batch);
+        }
         let urgent = take_visible_urgent_chunks(
             &mut self.urgent_chunks,
             self.view.dimension,
@@ -4259,7 +4513,10 @@ impl Worker {
         batch: &mut Vec<ChunkPos>,
     ) -> usize {
         let mut deferred = 0;
-        while batch.len() < LOAD_BATCH_CHUNKS && self.cursor.ring <= through_ring {
+        while batch.len() < LOAD_BATCH_CHUNKS
+            && (self.cursor.ring <= through_ring
+                || (through_ring == self.view.radius && !self.cursor.entering.is_empty()))
+        {
             let Some(pos) = self.cursor.next(
                 self.view.dimension,
                 center_x,
@@ -4321,7 +4578,7 @@ impl Worker {
             );
         }
         let view = self.view;
-        let probes = self.portal_probe_snapshot();
+        let probes = self.portal_probe_snapshot(positions.iter().copied());
         let predecoded = positions.iter().filter_map(|&pos| {
             self.resident_sections(pos).or_else(|| self.idle_reads.take(pos)).map(|read| (pos, read))
         }).collect::<BTreeMap<_, _>>();
@@ -4333,9 +4590,11 @@ impl Worker {
                 view.generation, predecoded.len(), reused_keys, decoded_subchunks,
             );
         }
+        let borders = self.biome_borders.clone();
         rayon::spawn(move || {
             let started = Instant::now();
             let loaded = load_batch_from_world(
+                &borders,
                 &world,
                 &models,
                 &positions,
@@ -4380,18 +4639,34 @@ impl Worker {
     // whose own mesh is deferred. Only columns already built without this
     // input need repair. The dirty set coalesces a whole arriving wave.
     fn install_column(&mut self, pos: ChunkPos, chunk: CachedChunk) {
+        // A first arrival can only add geometry within its own height
+        // range. A replacement can also remove old faces at other heights.
+        let band_range = if !self.cache.contains_key(&pos) && !self.retained_invalidated.contains(&pos) {
+            let sections = &chunk.probe.subchunks;
+            sections.first_key_value().zip(sections.last_key_value()).map(
+                |((&low, _), (&high, _))| {
+                    neighbor_affected_bands(i32::from(low) * 16, i32::from(high) * 16 + 15)
+                },
+            )
+        } else {
+            None
+        };
         self.cache.insert(pos, chunk);
-        self.refresh_published_neighbors(pos);
+        self.refresh_published_neighbors(pos, band_range);
     }
 
-    fn refresh_published_neighbors(&mut self, pos: ChunkPos) {
+    fn refresh_published_neighbors(&mut self, pos: ChunkPos, band_range: Option<(i32, i32)>) {
         for (dx, dz) in CHUNK_NEIGHBOR_OFFSETS {
             let adjacent = ChunkPos { x: pos.x + dx, z: pos.z + dz, ..pos };
             if !self.lod_modes.contains_key(&adjacent) || self.deferred_columns.contains(&adjacent) {
                 continue;
             }
             if dx == 0 || dz == 0 || self.lighting.is_lit() {
-                self.dirty_meshes.insert(adjacent);
+                if let Some(range) = band_range {
+                    self.mark_bands_changed(adjacent, range);
+                } else {
+                    self.mark_geometry_changed(adjacent);
+                }
             }
         }
     }
@@ -4401,17 +4676,70 @@ impl Worker {
             mesh_target_positions(&[pos], MeshTargetScope::WithNeighbors, |_, neighbor| {
                 self.cache.contains_key(neighbor)
             });
-        self.dirty_meshes.extend(
-            neighbors
-                .into_iter()
-                .filter(|neighbor| *neighbor != pos && !self.deferred_columns.contains(neighbor)),
-        );
+        for neighbor in neighbors {
+            if neighbor != pos && !self.deferred_columns.contains(&neighbor) {
+                self.mark_geometry_changed(neighbor);
+            }
+        }
+    }
+
+    fn mark_bands_changed(&mut self, pos: ChunkPos, range: (i32, i32)) {
+        if self.dirty_meshes.insert(pos) {
+            self.mesh_deltas.insert(pos, vec![range]);
+        } else if let Some(bands) = self.mesh_deltas.get_mut(&pos)
+            && !bands.contains(&range)
+        {
+            bands.push(range);
+        }
+    }
+
+    fn mark_geometry_changed(&mut self, pos: ChunkPos) {
+        self.mesh_deltas.remove(&pos);
+        self.dirty_meshes.insert(pos);
     }
 
     /// Reuse the UI's conservative 6-face portal graph before any Section
     /// mesh exists. Cached metadata-only columns are deliberately represented
     /// as open space; they can never make another Section falsely invisible.
-    fn portal_probe_snapshot(&self) -> BTreeMap<ChunkPos, Arc<World3dChunkProbe>> {
+    fn portal_probe_snapshot(
+        &self,
+        targets: impl ExactSizeIterator<Item = ChunkPos>,
+    ) -> BTreeMap<ChunkPos, Arc<World3dChunkProbe>> {
+        // A small mesh/read wave must not copy the whole resident scene and
+        // flood every subchunk. The portal solver treats the outer boundary
+        // as open, so a truncated graph can only keep extra geometry.
+        if targets.len() * 25 < self.cache.len() {
+            let mut probes = BTreeMap::new();
+            let mut add = |pos| {
+                if let Some(probe) = self
+                    .cache
+                    .get(&pos)
+                    .map(|entry| &entry.probe)
+                    .or_else(|| self.probe_stash.get(&pos).map(|entry| &entry.0))
+                {
+                    probes.entry(pos).or_insert_with(|| Arc::clone(probe));
+                }
+            };
+            let (x, z) = self.view_center_chunk();
+            add(ChunkPos {
+                x,
+                z,
+                dimension: self.view.dimension,
+            });
+            let mut previous = None;
+            for pos in targets {
+                if previous == Some(pos) {
+                    continue;
+                }
+                previous = Some(pos);
+                for x in pos.x - 2..=pos.x + 2 {
+                    for z in pos.z - 2..=pos.z + 2 {
+                        add(ChunkPos { x, z, ..pos });
+                    }
+                }
+            }
+            return probes;
+        }
         let mut probes = self
             .cache
             .iter()
@@ -4432,7 +4760,7 @@ impl Worker {
         if candidates.is_empty() || portal_culling_disabled() {
             return BTreeSet::new();
         }
-        let probes = self.portal_probe_snapshot();
+        let probes = self.portal_probe_snapshot(candidates.iter().map(|&(pos, _)| pos));
         super::visibility::hidden_render_band_keys(
             &probes,
             candidates,
@@ -4450,7 +4778,11 @@ impl Worker {
         candidates: &BTreeSet<(ChunkPos, i32)>,
     ) -> BTreeSet<(ChunkPos, i32)> {
         let mut hidden = frustum_hidden_bands(candidates, self.view);
-        hidden.extend(self.portal_hidden_bands(candidates));
+        if hidden.is_empty() {
+            return self.portal_hidden_bands(candidates);
+        }
+        let visible = candidates.difference(&hidden).copied().collect();
+        hidden.extend(self.portal_hidden_bands(&visible));
         hidden
     }
 
@@ -4470,7 +4802,7 @@ impl Worker {
         for (pos, band) in visible {
             self.deferred_bands.remove(&(pos, band));
             if self.cache.contains_key(&pos) {
-                self.dirty_meshes.insert(pos);
+                self.mark_bands_changed(pos, (band, band));
             }
         }
     }
@@ -4525,6 +4857,12 @@ impl Worker {
         // discarded Sections back from LevelDB. In particular, a fully sealed
         // underground column does not need any DB rehydration, texture lookup,
         // biome work or GPU mesh until its portal becomes reachable.
+        let mut mesh_deltas = BTreeMap::new();
+        for &pos in &targets {
+            if let Some(bands) = self.mesh_deltas.remove(&pos) {
+                mesh_deltas.insert(pos, bands);
+            }
+        }
         let early_candidates = targets
             .iter()
             .filter_map(|pos| self.cache.get(pos).map(|chunk| (pos, &chunk.probe)))
@@ -4619,7 +4957,14 @@ impl Worker {
             HashMap::new()
         } else {
             let started = Instant::now();
-            let loaded = self.load_batch(&rehydrate_positions);
+            // The probe still owns the decoded palettes and packed indices.
+            // Mesh eviction only discarded models. Fetch auxiliary records
+            // again, but never re-read the same subchunk for a LOD change.
+            let resident = rehydrate_positions
+                .iter()
+                .filter_map(|&pos| self.resident_sections(pos).map(|read| (pos, read)))
+                .collect();
+            let loaded = self.load_batch_with_sections(&rehydrate_positions, resident);
             if trace {
                 rehydrate_time += started.elapsed();
             }
@@ -4766,7 +5111,14 @@ impl Worker {
         let coarse_targets = targets
             .iter()
             .copied()
-            .filter(|pos| coarse_lod_for_view(*pos, self.view))
+            .filter(|pos| {
+                coarse_lod_for_view(
+                    *pos,
+                    self.view,
+                    self.detail_distance,
+                    self.lod_modes.get(pos) == Some(&true),
+                )
+            })
             .collect::<HashSet<_>>();
         // Only reuse untouched height bands for previously published, unchanged cube-only
         // neighbors. Models and edit invalidations can affect geometry beyond this range.
@@ -4837,6 +5189,23 @@ impl Worker {
                 }
             }
         }
+        if scope == MeshTargetScope::ChangedOnly && edited_bands.is_none() {
+            for (pos, mut bands) in mesh_deltas {
+                if bands.is_empty()
+                    || self.lod_modes.get(&pos) != Some(&coarse_targets.contains(&pos))
+                    || !self.probe_stash.contains_key(&pos)
+                    || self.retained_invalidated.contains(&pos)
+                {
+                    continue;
+                }
+                if let Some(Ok(light)) = light_fields.get(&pos) {
+                    bands.extend(light.changed_bands(self.light_fields.get(&pos).map(Arc::as_ref)));
+                } else if self.lighting.is_lit() {
+                    continue;
+                }
+                partial_bands.insert(pos, bands);
+            }
+        }
         if let Some(bands) = edited_bands {
             for &pos in &targets { partial_bands.insert(pos, vec![bands]); }
         }
@@ -4866,8 +5235,6 @@ impl Worker {
                 )
             })
             .collect::<FxHashMap<_, _>>();
-        let mut coarse_faces_by_pos =
-            None::<HashMap<ChunkPos, bedrock_scene::stream::ChunkFaces>>;
         let (first, remaining) = targets.split_at(targets.len().min(4));
         for batch in std::iter::once(first).chain(remaining.chunks(8)) {
             let face_started = Instant::now();
@@ -4912,35 +5279,9 @@ impl Worker {
                     ..Default::default()
                 },
             );
-            if !coarse.is_empty() && coarse_faces_by_pos.is_none() {
-                coarse_faces_by_pos = Some(
-                    builder
-                        .build_stream_lod_faces(
-                            &coarse_targets.iter().copied().collect::<Vec<_>>(),
-                            FAR_LOD_SCALE,
-                        )
-                        .into_iter()
-                        .map(|chunk| (chunk.pos, chunk))
-                        .collect(),
-                );
+            if !coarse.is_empty() {
+                faces.extend(builder.build_stream_surface_faces(&coarse, &hidden_bands));
             }
-            let coarse_faces = coarse_faces_by_pos.as_mut();
-            let coarse_fallback = coarse
-                .iter()
-                .copied()
-                .filter(|pos| {
-                    coarse_faces
-                        .as_ref()
-                        .is_none_or(|faces| !faces.contains_key(pos))
-                })
-                .collect::<Vec<_>>();
-            if let Some(coarse_faces) = coarse_faces {
-                faces.extend(coarse.iter().filter_map(|pos| coarse_faces.remove(pos)));
-            }
-            faces.extend(builder.build_stream_faces(
-                &coarse_fallback,
-                bedrock_scene::stream::StreamFaceOptions::default(),
-            ));
             for pos in &fine {
                 completed_modes.insert(*pos, false);
             }
@@ -5031,7 +5372,22 @@ impl Worker {
                 } else {
                     0
                 };
-                (column, section_priority(*pos, *section_y, self.view))
+                // At distance the top occupied band is the first visible
+                // silhouette, even when the camera is below a high plateau.
+                let distant = (f64::from(pos.x) * 16. + 8. - self.view.camera[0])
+                    .abs()
+                    .max((f64::from(pos.z) * 16. + 8. - self.view.camera[2]).abs())
+                    > 80.;
+                let surface = distant
+                    && self.view.camera[1] >= f64::from(TERRAIN_REFERENCE_Y)
+                    && builder
+                        .stream_height_range(*pos)
+                        .is_some_and(|(_, top)| top.div_euclid(MESH_BAND_BLOCKS) == *section_y);
+                (
+                    column,
+                    !surface,
+                    section_priority(*pos, *section_y, self.view),
+                )
             });
             if scope == MeshTargetScope::ChangedOnly && batch.len() > 1 {
                 // Publish the nearest visible band of each column before
@@ -5129,9 +5485,25 @@ impl Worker {
                             // A revisit-cache hit can survive removal of the weak
                             // published index. Restore it for face accounting,
                             // partial re-meshes and future neighbour lookups.
-                            self.published_sections.insert(key, Arc::downgrade(old));
+                            let resident = self
+                                .published_sections
+                                .insert(key, Arc::downgrade(old))
+                                .is_some_and(|weak| weak.ptr_eq(&Arc::downgrade(old)));
                             reused_sections += 1;
-                            retained_sections.entry(pos).or_default().push(old.clone());
+                            if resident {
+                                retained_sections.entry(pos).or_default().push(old.clone());
+                            } else {
+                                // A revisit hit is cached on the worker only. Publish it
+                                // in wave order, before newly built underground sections.
+                                let payload = World3dChunkPayload {
+                                    lighting: self.lighting,
+                                    generation,
+                                    mesh: old.clone(),
+                                    probe,
+                                };
+                                send_wait_time +=
+                                    send_mesh_event(tx, ChunkServiceEvent::Chunk(payload));
+                            }
                         } else {
                             if let Some(old) = previous.as_ref() {
                                 // Occluder-only Section deltas must not retire
@@ -5196,18 +5568,16 @@ impl Worker {
                 self.retained_invalidated.remove(&pos);
                 let mut sections = completed_sections.remove(&pos).unwrap_or_default();
                 let mut retained = retained_sections.remove(&pos).unwrap_or_default();
-                if !coarse_targets.contains(&pos) {
-                    // A partially skipped column still has resident meshes for
-                    // its deferred bands. Completion must not evict those
-                    // meshes: the camera may have moved back before it arrives.
-                    retained_deferred += retain_deferred_sections(
-                        pos,
-                        &hidden_bands,
-                        &self.published_sections,
-                        &mut sections,
-                        &mut retained,
-                    );
-                }
+                // A camera change can expose a deferred band before this
+                // completion reaches the UI, including during LOD transitions.
+                // Only keep explicitly deferred bands, never absent geometry.
+                retained_deferred += retain_deferred_sections(
+                    pos,
+                    &hidden_bands,
+                    &self.published_sections,
+                    &mut sections,
+                    &mut retained,
+                );
                 let faces = sections
                     .iter()
                     .filter_map(|band| {
@@ -5349,10 +5719,13 @@ impl Worker {
     // heights below the previous cutoff, retaining the published mesh until
     // the replacement has been built.
     fn resident_sections(&self, pos: ChunkPos) -> Option<ReadSubchunks> {
-        let &floor = self.partial_columns.get(&pos)?;
         let probe = &self.cache.get(&pos)?.probe;
+        let requested = match self.partial_columns.get(&pos) {
+            Some(&floor) => (floor..=19).collect(),
+            None => probe.subchunks.keys().copied().collect(),
+        };
         Some(ReadSubchunks {
-            requested: (floor..=19).collect(),
+            requested,
             present: probe
                 .subchunks
                 .iter()
@@ -5361,7 +5734,17 @@ impl Worker {
         })
     }
 
+    // Editing must observe the new LevelDB snapshot, including changes
+    // within a previously cached, fully materialized column.
     fn load_batch(&mut self, positions: &[ChunkPos]) -> LoadedChunkBatch {
+        self.load_batch_with_sections(positions, BTreeMap::new())
+    }
+
+    fn load_batch_with_sections(
+        &mut self,
+        positions: &[ChunkPos],
+        resident: BTreeMap<ChunkPos, ReadSubchunks>,
+    ) -> LoadedChunkBatch {
         let sections = positions
             .iter()
             .filter_map(|&pos| {
@@ -5372,16 +5755,14 @@ impl Worker {
             })
             .collect();
         load_batch_from_world(
+            &self.biome_borders,
             &self.world,
             &self.models,
             positions,
             self.batch_load_options(positions.len()),
             None,
             None,
-            positions
-                .iter()
-                .filter_map(|&pos| self.resident_sections(pos).map(|read| (pos, read)))
-                .collect(),
+            resident,
             &sections,
         )
     }
@@ -5393,8 +5774,12 @@ impl Worker {
             .load_render_chunk(pos, self.chunk_load_options())
             .map_err(|error| format!("读取区块 {},{} 失败：{error}", pos.x, pos.z))?;
         let trace = trace_verbose();
-        let biome_blend =
-            bedrock_scene::biome::BiomeBlendField::from_chunks(std::slice::from_ref(&data));
+        let biome_blend = blend_biomes(
+            &self.world,
+            std::slice::from_ref(&data),
+            &self.biome_borders,
+            None,
+        )?;
         let chunk = collect_cached_chunk(
             data,
             self.models.as_ref(),
@@ -5562,7 +5947,6 @@ impl Worker {
                         is_missing,
                         tint_mask,
                         grass_side_sources,
-                        opaque_glass: material_name.starts_with("minecraft_glass_"),
                     };
                     self.face_material_cache
                         .insert((Arc::clone(&face.material), face.normal), result.clone());
@@ -5721,7 +6105,6 @@ impl Worker {
                 FaceColorOptions {
                     has_texture: texture.is_some(),
                     uses_tint,
-                    opaque_glass: properties.opaque_glass,
                     alpha_content: properties.alpha_content,
                 },
             );
@@ -6219,6 +6602,7 @@ impl Worker {
         let fresh = World::open(self.world.path(), OpenOptions { read_only: true, ..Default::default() })
             .map_err(|e| format!("重新读取已编辑地图失败：{e}"))?;
         self.world = Arc::new(fresh);
+        self.biome_borders = Default::default();
         self.idle_reads.clear();
         Ok(())
     }
@@ -6235,7 +6619,7 @@ impl Worker {
             self.partial_columns.contains_key(p)
                 || self.dirty_meshes.contains(p) || self.retained_invalidated.contains(p)
                 || self.deferred_columns.contains(p) || self.lod_modes.get(p) != Some(&false)
-                || coarse_lod_for_view(*p, self.view)
+                || coarse_lod_for_view(*p, self.view, self.detail_distance, false)
                 || self.deferred_bands.range((*p, i32::MIN)..=(*p, i32::MAX)).next().is_some()
                 || !self.cache.get(p).is_some_and(CachedChunk::complete_plain_cubes)
                 || !self.published_sections.range((*p, i32::MIN)..=(*p, i32::MAX))
@@ -6264,6 +6648,7 @@ impl Worker {
     fn invalidate(&mut self, chunks: &[ChunkPos]) {
         for pos in chunks {
             self.idle_reads.take(*pos);
+            self.mesh_deltas.remove(pos);
             self.partial_columns.remove(pos);
             self.visibility_index.invalidate(*pos);
             self.index_hidden_columns.remove(pos);
@@ -6279,7 +6664,7 @@ impl Worker {
             self.light_fields.remove(pos);
             self.deferred_columns.remove(pos);
             self.deferred_db_reads.remove(pos);
-            self.deferred_bands.retain(|(column, _)| column != pos);
+            self.forget_deferred_bands(*pos);
             self.urgent_chunks.insert(*pos);
         }
     }
@@ -6422,7 +6807,6 @@ fn grass_block_side_texture_keys(material: &str) -> Option<(&'static str, &'stat
 struct FaceColorOptions {
     has_texture: bool,
     uses_tint: bool,
-    opaque_glass: bool,
     alpha_content: TextureAlphaContent,
 }
 
@@ -6433,7 +6817,6 @@ fn face_vertex_color(
     let FaceColorOptions {
         has_texture,
         uses_tint,
-        opaque_glass,
         alpha_content,
     } = options;
     let tinted = has_texture
@@ -6449,21 +6832,14 @@ fn face_vertex_color(
     };
     let shade = face.shade.clamp(0.0, 1.0);
     let alpha = match face.pass {
-        bedrock_scene::stream::StreamPass::Glass
-        | bedrock_scene::stream::StreamPass::DetailGlass
-            if opaque_glass =>
-        {
-            1.0
-        }
+        // Authored glass alpha already encodes its opacity. The palette
+        // fallback is only for previews without texture information.
         bedrock_scene::stream::StreamPass::Glass
         | bedrock_scene::stream::StreamPass::DetailGlass => {
-            // Textures with hard 0/255 alpha (vanilla glass) render as cutout;
-            // only genuinely translucent textures keep the vertex alpha.
-            match alpha_content {
-                TextureAlphaContent::Binary | TextureAlphaContent::Opaque => 1.0,
-                TextureAlphaContent::Partial | TextureAlphaContent::Unknown => {
-                    face.color[3].clamp(0.08, 1.0)
-                }
+            if has_texture && alpha_content != TextureAlphaContent::Unknown {
+                1.0
+            } else {
+                face.color[3].clamp(0.08, 1.0)
             }
         }
         bedrock_scene::stream::StreamPass::Water => face.color[3].clamp(0.08, 1.0),
@@ -7006,7 +7382,6 @@ struct FaceMaterialProperties {
     tint_mask: bool,
     /// Dirt and grass-overlay textures used to rebuild a grass block side per biome.
     grass_side_sources: Option<(Arc<TextureAsset>, Arc<TextureAsset>)>,
-    opaque_glass: bool,
 }
 
 const TEXTURE_ALPHA_CONTENT_UNKNOWN: TextureAlphaContent = TextureAlphaContent::Unknown;
@@ -7103,6 +7478,13 @@ fn run_worker(
         }
     };
     let mut worker = Worker::new(&config, world);
+    if let Ok(document) = worker.world.read_level_dat()
+        && let bedrock_world::NbtTag::Compound(root) = document.root
+        && let Some(bedrock_world::NbtTag::Float(level)) = root.get("rainLevel")
+        && level.is_finite()
+    {
+        worker.info.rain = level.clamp(0., 1.);
+    }
     worker.info.water_textures = worker.load_water_textures();
     worker.info.cloud_texture = worker
         .resolver
@@ -7194,6 +7576,7 @@ fn run_worker(
                     worker.boundary_pairs.clear();
                     worker.revisit_cache.clear();
                     worker.revisit_order.clear();
+                    worker.mesh_deltas.clear();
                     worker.dirty_meshes.extend(worker.cache.keys().copied());
                     true
                 } else {
@@ -7210,7 +7593,10 @@ fn run_worker(
                 forward_y,
                 radius,
                 view_distance,
+                detail_distance,
             } => {
+                let projection_changed = worker.detail_distance != detail_distance;
+                worker.detail_distance = detail_distance;
                 let old_center = worker.view_center_chunk();
                 let old_radius = worker.view.radius;
                 let old_dimension = worker.view.dimension;
@@ -7234,17 +7620,22 @@ fn run_worker(
                 }) {
                     pending_batch.take();
                 }
-                if old_center != new_center
-                    || worker.view.dimension != dimension
-                    || worker.view.radius != radius
-                {
+                if worker.view.dimension != dimension || worker.view.radius != radius {
                     worker.cursor = ChunkCursor::default();
+                    worker.focus_cursor = None;
+                } else if old_center != new_center {
+                    worker.cursor.shift(
+                        ViewState { camera, forward_xz, forward_y, ..worker.view },
+                        old_center,
+                        new_center,
+                    );
                     worker.focus_cursor = None;
                 } else if worker.view.forward_xz != forward_xz {
                     // Position did not change, but a fast turn can make the
                     // rest of the current ring's old camera-first ordering
                     // irrelevant. Reprioritize without repeating DB work.
                     worker.cursor.reprioritize_remaining(forward_xz);
+                    worker.cursor.order_entering(ViewState { camera, forward_xz, forward_y, ..worker.view });
                 }
                 if worker.view.dimension != dimension {
                     worker.published_sections.clear();
@@ -7255,6 +7646,7 @@ fn run_worker(
                         let _ = events.send(ChunkServiceEvent::Unloaded { generation, pos });
                     }
                     worker.dirty_meshes.clear();
+                    worker.mesh_deltas.clear();
                     worker.partial_columns.clear();
                     worker.deferred_columns.clear();
                     worker.deferred_db_reads.clear();
@@ -7292,7 +7684,7 @@ fn run_worker(
                     .collect::<Vec<_>>();
                 for pos in newly_visible {
                     worker.deferred_columns.remove(&pos);
-                    worker.dirty_meshes.insert(pos);
+                    worker.mark_geometry_changed(pos);
                 }
                 worker.promote_deferred_db_reads();
                 if first_view || old_center != new_center || old_radius != worker.view.radius
@@ -7302,9 +7694,13 @@ fn run_worker(
                 }
                 worker.promote_visible_bands();
                 if old_center != new_center || old_radius != worker.view.radius {
-                    worker.failed_positions.clear();
+                    worker.urgent_chunks.append(&mut worker.failed_positions);
                 }
-                if old_center != new_center || old_radius != worker.view.radius {
+                if projection_changed
+                    || old_center != new_center
+                    || old_radius != worker.view.radius
+                    || old_section_y != (camera[1] / 16.).floor()
+                {
                     for pos in worker.cache.keys().copied() {
                         if inside_view(
                             pos,
@@ -7312,10 +7708,19 @@ fn run_worker(
                             new_center.0,
                             new_center.1,
                             worker.view.radius,
-                        ) && let Some(&was_coarse) = worker.lod_modes.get(&pos)
-                            && coarse_lod_for_view(pos, worker.view) != was_coarse
-                        {
-                            worker.dirty_meshes.insert(pos);
+                        ) && let Some(&was_coarse) = worker.lod_modes.get(&pos) {
+                            if coarse_lod_for_view(pos, worker.view, detail_distance, was_coarse)
+                                != was_coarse
+                            {
+                                if worker.dirty_meshes.insert(pos) {
+                                    worker.mesh_deltas.insert(pos, Vec::new());
+                                }
+                            } else if worker.mesh_deltas.get(&pos).is_some_and(Vec::is_empty) {
+                                // The camera crossed back before the worker
+                                // started. Keep the existing GPU identity.
+                                worker.mesh_deltas.remove(&pos);
+                                worker.dirty_meshes.remove(&pos);
+                            }
                         }
                     }
                 }

@@ -8,6 +8,8 @@ mod artifacts {
 pub(super) struct Vibrant;
 
 impl gpui_3d::ScreenShader for Vibrant {
+    const LAYERED_SURFACES: bool = true;
+
     fn lookup(backend: BackendKind, entry: &str) -> Option<EmbeddedShader> {
         match backend {
             #[cfg(target_os = "windows")]

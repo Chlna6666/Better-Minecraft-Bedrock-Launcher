@@ -181,6 +181,7 @@ fn collect_world_with_timeout(
     // forward vector bypasses the streaming camera's rear and band deferral.
     let forward_xz = if coverage.is_some() { [0.0, 0.0] } else { [0.0, -1.0] };
     service.send(ChunkServiceCommand::SetView {
+        detail_distance: i32::MAX,
         generation,
         dimension,
         camera: spawn,

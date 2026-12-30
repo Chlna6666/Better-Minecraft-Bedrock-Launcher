@@ -125,6 +125,17 @@ fn stream_upload_budget_reached(bytes: usize, sections: usize) -> bool {
     host_pressure || device_pressure
 }
 pub(super) const STREAM_SCENE_INTERVAL: Duration = Duration::from_millis(50);
+
+fn stream_scene_interval(navigating: bool) -> Duration {
+    if navigating {
+        // Leave camera-only frames between structural scene updates.
+        STREAM_SCENE_INTERVAL
+    } else {
+        // Avoid collecting three or four poll budgets into one large
+        // upload while the initial terrain is the only source of frames.
+        POLL_INTERVAL + POLL_INTERVAL / 2
+    }
+}
 const SECTION_EPOCH_MAX_TOMBSTONES: usize = 32_768;
 /// Recent connected cave/terrain regions; memory is additionally bounded by
 /// the sum of retained hidden Section keys, not just the entry count.
@@ -898,7 +909,7 @@ pub struct World3dEditorView {
     service: Option<ChunkServiceHandle>,
     poll_task: Option<Task<anyhow::Result<()>>>,
     stream_generation: u64,
-    last_view_key: Option<(Dimension, i32, i32, i32, i32)>,
+    last_view_key: Option<((Dimension, i32, i32, i32, i32), i32)>,
     /// Only cross the worker boundary when camera direction has materially
     /// changed; the render thread samples small rotations independently.
     last_view_forward: Option<[f32; 3]>,
@@ -932,6 +943,7 @@ pub struct World3dEditorView {
     invalidated_visibility: HashSet<ChunkPos>,
     textures: HashMap<gpui_3d::TextureAssetId, Arc<TextureAsset>>,
     texture_bytes: usize,
+    texture_users: TextureUsers,
     texture_prune_pending: bool,
     texture_table_dirty: bool,
     scene_view: Option<Arc<SceneView>>,
@@ -1097,6 +1109,7 @@ impl World3dEditorView {
             invalidated_visibility: HashSet::new(),
             textures: HashMap::new(),
             texture_bytes: 0,
+            texture_users: TextureUsers::default(),
             texture_prune_pending: false,
             texture_table_dirty: true,
             scene_view: None,
@@ -1329,7 +1342,9 @@ impl World3dEditorView {
                     // prospective candidates, so this must not invalidate
                     // a good traversal or briefly clear the GPU portal mask.
                     let key = (payload.mesh.pos, payload.mesh.section_y);
-                    if self.chunk_meshes.insert(key, payload.mesh).is_some() {
+                    self.texture_users.add(&payload.mesh);
+                    if let Some(old) = self.chunk_meshes.insert(key, payload.mesh) {
+                        self.texture_users.remove(&old);
                         textures_may_be_unused = true;
                     }
                     self.dirty_sections.insert(key);
@@ -1374,11 +1389,13 @@ impl World3dEditorView {
                             &mut self.dirty_sections,
                             &mut self.textures,
                             &mut self.texture_bytes,
+                            &mut self.texture_users,
                             completion.retained_meshes,
                         );
                         removed |= retain_chunk_sections(
                             &mut self.chunk_meshes,
                             &mut self.dirty_sections,
+                            &mut self.texture_users,
                             completion.pos,
                             &completion.sections,
                         );
@@ -1405,6 +1422,7 @@ impl World3dEditorView {
                     let removed = retain_chunk_sections(
                         &mut self.chunk_meshes,
                         &mut self.dirty_sections,
+                        &mut self.texture_users,
                         pos,
                         &[],
                     );
@@ -1529,7 +1547,16 @@ impl World3dEditorView {
     }
 
     fn request_view_update(&mut self, force: bool, cx: &mut Context<Self>) {
-        let key = self.current_view_key();
+        // Switch to the surface mesh when quarter-block details project
+        // below one pixel. Keep at least ten full-detail rings for editing.
+        let detail_distance = match self.camera.projection {
+            World3dProjectionKind::Perspective if self.stage_size.1 > 1. => {
+                let focal = self.stage_size.1 / (2. * (self.camera.fov_y_radians * 0.5).tan());
+                ((focal / 64.).ceil() as i32).clamp(10, WORLD3D_MAX_VIEW_RADIUS) * 16
+            }
+            _ => i32::MAX,
+        };
+        let key = (self.current_view_key(), detail_distance);
         let forward = self.camera.forward_f32();
         let direction_changed = self.last_view_forward.is_none_or(|previous| {
             previous
@@ -1571,6 +1598,7 @@ impl World3dEditorView {
             forward_y: forward[1],
             radius: self.view_radius.max(1),
             view_distance: self.camera.view_distance,
+            detail_distance,
         });
         cx.notify();
     }
@@ -1752,10 +1780,12 @@ impl World3dEditorView {
         }
         // Camera/radius changes update SceneView::culling_bounds and trigger
         // GPU visibility, not a full CPU Scene fork and Section-visible walk.
-        if self
-            .last_scene_build_at
-            .is_none_or(|last| last.elapsed() >= STREAM_SCENE_INTERVAL)
-        {
+        let navigating = self.navigation_ui_dirty
+            || self.last_navigation_ui_at.is_some_and(|last| {
+                last.elapsed() < 2 * NAVIGATION_UI_INTERVAL
+            });
+        let interval = stream_scene_interval(navigating || !self.stream_scene_pending);
+        if self.last_scene_build_at.is_none_or(|last| last.elapsed() >= interval) {
             // Drain optional fusion only when the next streaming publication
             // is due. Worker completions cannot independently trigger a new
             // upload on every poll tick. Local edits still use scene_dirty.
@@ -1835,7 +1865,7 @@ impl World3dEditorView {
         self.last_scene_build_at = Some(Instant::now());
         if std::mem::take(&mut self.texture_prune_pending) {
             let previous_count = self.textures.len();
-            self.texture_bytes = retain_chunk_textures(&self.chunk_meshes, &mut self.textures);
+            self.texture_bytes = retain_chunk_textures(&self.texture_users, &mut self.textures);
             self.texture_table_dirty |= self.textures.len() != previous_count;
         }
         let previous_origin = self.render_origin;
@@ -2369,6 +2399,7 @@ impl World3dEditorView {
         self.dirty_light_chunks.clear();
         self.probes.clear();
         self.textures.clear();
+        self.texture_users.0.clear();
         self.texture_bytes = 0;
         self.texture_prune_pending = false;
         self.texture_table_dirty = true;
@@ -4930,8 +4961,18 @@ impl World3dEditorView {
                 .with_camera(camera)
                 .with_fog(fog)
                 .with_hidden_nodes(Arc::clone(&self.hidden_draw_nodes));
-            let snapshot = match snapshot
-                .with_voxel_shading(self.render_settings.shading_for_dimension(self.dimension))
+            let rain = if self.dimension == Dimension::Overworld
+                && self.render_settings.lighting == super::rendering::LightingMode::VibrantPreview
+            {
+                self.worker_info.rain
+            } else {
+                0.
+            };
+            let mut shading = self.render_settings.shading_for_dimension(self.dimension);
+            shading.sun_intensity *= 1. - 0.72 * rain;
+            shading.sky_brightness *= 1. - 0.28 * rain;
+            shading.shadow_strength *= 1. - 0.55 * rain;
+            let snapshot = match snapshot.with_voxel_shading(shading)
             {
                 Ok(view) => view,
                 Err(error) => {
@@ -4951,6 +4992,10 @@ impl World3dEditorView {
                 self.dimension == Dimension::Overworld,
             );
             if let Some(settings) = settings.as_mut() {
+                settings.shader = settings
+                    .shader
+                    .map(|program| program.with_parameters([rain, 0.]));
+                settings.fog_density *= 1. + 1.6 * rain;
                 let flipbook = |index: usize| {
                     self.worker_info.water_textures[index].as_ref().map(|v| {
                         gpui_3d::FlipbookTexture {
@@ -5534,11 +5579,36 @@ fn texture_storage_bytes(texture: &TextureAsset) -> usize {
         .sum()
 }
 
+// Count editor mesh references, not Arc owners. The revisit cache and
+// in-flight GPU submissions can legitimately hold a texture after unload.
+#[derive(Default)]
+struct TextureUsers(HashMap<gpui_3d::TextureAssetId, usize>);
+
+impl TextureUsers {
+    fn add(&mut self, mesh: &World3dChunkMesh) {
+        for texture in mesh.textures.iter() {
+            *self.0.entry(texture.id()).or_default() += 1;
+        }
+    }
+
+    fn remove(&mut self, mesh: &World3dChunkMesh) {
+        for texture in mesh.textures.iter() {
+            let id = texture.id();
+            let count = self.0.get_mut(&id).expect("published texture reference");
+            *count -= 1;
+            if *count == 0 {
+                self.0.remove(&id);
+            }
+        }
+    }
+}
+
 fn restore_retained_sections(
     meshes: &mut BTreeMap<(ChunkPos, i32), Arc<World3dChunkMesh>>,
     changed: &mut BTreeSet<(ChunkPos, i32)>,
     textures: &mut HashMap<gpui_3d::TextureAssetId, Arc<TextureAsset>>,
     texture_bytes: &mut usize,
+    users: &mut TextureUsers,
     retained: Vec<Arc<World3dChunkMesh>>,
 ) -> bool {
     let mut restored = false;
@@ -5553,6 +5623,7 @@ fn restore_retained_sections(
                 entry.insert(texture.clone());
             }
         }
+        users.add(&mesh);
         meshes.insert(key, mesh);
         changed.insert(key);
         restored = true;
@@ -5563,6 +5634,7 @@ fn restore_retained_sections(
 fn retain_chunk_sections(
     meshes: &mut BTreeMap<(ChunkPos, i32), Arc<World3dChunkMesh>>,
     changed: &mut BTreeSet<(ChunkPos, i32)>,
+    users: &mut TextureUsers,
     pos: ChunkPos,
     sections: &[i32],
 ) -> bool {
@@ -5571,21 +5643,19 @@ fn retain_chunk_sections(
         .filter_map(|(key, _)| (!sections.contains(&key.1)).then_some(*key))
         .collect::<Vec<_>>();
     for key in &stale {
-        meshes.remove(key);
+        if let Some(mesh) = meshes.remove(key) {
+            users.remove(&mesh);
+        }
         changed.insert(*key);
     }
     !stale.is_empty()
 }
 
 fn retain_chunk_textures(
-    meshes: &BTreeMap<(ChunkPos, i32), Arc<World3dChunkMesh>>,
+    users: &TextureUsers,
     textures: &mut HashMap<gpui_3d::TextureAssetId, Arc<TextureAsset>>,
 ) -> usize {
-    let used = meshes
-        .values()
-        .flat_map(|mesh| mesh.textures.iter().map(|texture| texture.id()))
-        .collect::<HashSet<_>>();
-    textures.retain(|id, _| used.contains(id));
+    textures.retain(|id, _| users.0.contains_key(id));
     textures.values().fold(0usize, |bytes, texture| {
         bytes.saturating_add(texture_storage_bytes(texture))
     })
@@ -5695,11 +5765,10 @@ mod texture_retention_tests {
     }
 
     #[test]
-    fn streaming_scene_coalescing_has_fixed_latency() {
-        assert_eq!(
-            super::STREAM_SCENE_INTERVAL,
-            std::time::Duration::from_millis(50)
-        );
+    fn streaming_scene_coalescing_reserves_camera_only_frames() {
+        let stationary = super::stream_scene_interval(false);
+        assert!(stationary > super::POLL_INTERVAL && stationary <= 2 * super::POLL_INTERVAL);
+        assert_eq!(super::stream_scene_interval(true), super::STREAM_SCENE_INTERVAL);
     }
 
     #[test]
@@ -5731,11 +5800,13 @@ mod texture_retention_tests {
         let mut textures = HashMap::new();
         let mut changed = BTreeSet::new();
         let mut bytes = 0;
+        let mut users = super::TextureUsers::default();
         assert!(restore_retained_sections(
             &mut meshes,
             &mut changed,
             &mut textures,
             &mut bytes,
+            &mut users,
             vec![old.clone()]
         ));
         assert!(Arc::ptr_eq(&meshes[&(pos, 0)], &old));
@@ -5747,6 +5818,7 @@ mod texture_retention_tests {
             &mut changed,
             &mut textures,
             &mut bytes,
+            &mut users,
             vec![old]
         ));
         assert!(Arc::ptr_eq(&meshes[&(pos, 0)], &newer));
@@ -5774,15 +5846,18 @@ mod texture_retention_tests {
             faces: 0,
             missing_texture_faces: 0,
         });
-        let mut meshes = BTreeMap::from([((pos, 0), mesh)]);
+        let mut users = super::TextureUsers::default();
+        users.add(&mesh);
+        users.add(&mesh);
+        users.remove(&mesh);
         let mut textures = HashMap::from([(used.id(), used.clone()), (stale.id(), stale.clone())]);
 
-        assert_eq!(retain_chunk_textures(&meshes, &mut textures), 4);
+        assert_eq!(retain_chunk_textures(&users, &mut textures), 4);
         assert!(textures.contains_key(&used.id()));
         assert!(!textures.contains_key(&stale.id()));
 
-        meshes.clear();
-        assert_eq!(retain_chunk_textures(&meshes, &mut textures), 0);
+        users.remove(&mesh);
+        assert_eq!(retain_chunk_textures(&users, &mut textures), 0);
         assert!(textures.is_empty());
     }
 
@@ -5812,12 +5887,25 @@ mod texture_retention_tests {
             ((neighbor, 0), mesh),
         ]);
         let mut changed = BTreeSet::new();
-        assert!(retain_chunk_sections(&mut meshes, &mut changed, pos, &[1]));
+        let mut users = super::TextureUsers::default();
+        assert!(retain_chunk_sections(
+            &mut meshes,
+            &mut changed,
+            &mut users,
+            pos,
+            &[1]
+        ));
         assert_eq!(meshes.len(), 2);
         assert_eq!(changed, BTreeSet::from([(pos, 0)]));
         assert!(meshes.contains_key(&(pos, 1)));
         assert!(meshes.contains_key(&(neighbor, 0)));
-        assert!(!retain_chunk_sections(&mut meshes, &mut changed, pos, &[1]));
+        assert!(!retain_chunk_sections(
+            &mut meshes,
+            &mut changed,
+            &mut users,
+            pos,
+            &[1]
+        ));
     }
 }
 

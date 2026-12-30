@@ -43,5 +43,12 @@ pub fn compile() {
             }));
         shaders = shaders.shader(shader.entry(entry, ShaderStage::Fragment));
     }
-    shaders.emit().expect("compile World3D environment shaders");
+    // The Windows shader compiler exceeds the default executable stack
+    // when lowering the MSAA + froxel + layered surface variant.
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || shaders.emit().expect("compile World3D environment shaders"))
+        .expect("start shader compiler")
+        .join()
+        .expect("finish shader compiler");
 }
