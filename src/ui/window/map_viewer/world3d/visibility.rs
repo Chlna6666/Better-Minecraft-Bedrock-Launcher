@@ -589,7 +589,7 @@ mod tests {
 
     #[test]
     fn equal_portal_masks_do_not_merge_disconnected_cave_components() {
-        let mut cells = [(8usize, 8usize, 8usize), (4, 4, 4)];
+        let cells = [(8usize, 8usize, 8usize), (4, 4, 4)];
         let graph = SectionVisibility::from_solid_bits(bits_except_air(&cells));
         let a = graph.camera_region([8, 8, 8]).unwrap();
         let b = graph.camera_region([4, 4, 4]).unwrap();

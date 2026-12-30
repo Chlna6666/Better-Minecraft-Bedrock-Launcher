@@ -2045,7 +2045,7 @@ mod tests {
         cx.update(|cx| cx.set_global(I18n::new()));
         let state = SettingsPageState::default();
         let scroll = state.plugin_detail_scroll.clone();
-        let (_, mut visual) = cx.add_window_view(|_, _| DetailProbe {
+        let (_, visual) = cx.add_window_view(|_, _| DetailProbe {
             state,
             model: PluginSettingsModel {
                 statuses: vec![PluginStatus {

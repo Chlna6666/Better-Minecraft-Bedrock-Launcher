@@ -379,7 +379,6 @@ pub(crate) async fn call(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     #[test]
     fn name_validation_requires_bounded_ascii() {
         assert!(super::super::valid_rpc_name("hello-world"));
