@@ -40,6 +40,15 @@ impl LogDisclosure {
     }
 }
 
+// Completed and cancelled already have their own localized phase label; the
+// task message only adds information when the launch failed.
+fn visible_result_message(phase: LaunchPhase, message: Option<&str>) -> Option<&str> {
+    (phase == LaunchPhase::Error)
+        .then_some(message)
+        .flatten()
+        .filter(|message| !message.is_empty())
+}
+
 pub(super) fn render_launch_dialog(
     snapshot: &LauncherSnapshot,
     dismiss: modal::DismissHandle,
@@ -75,10 +84,13 @@ pub(super) fn render_launch_dialog(
         .and_then(|task| task.percent)
         .filter(|value| value.is_finite())
         .map(|value| value.clamp(0., 100.));
-    let result = (!running)
-        .then(|| snapshot.last_snapshot.as_ref()?.message.clone())
-        .flatten()
-        .filter(|message| !message.is_empty());
+    let result = visible_result_message(
+        phase,
+        snapshot
+            .last_snapshot
+            .as_ref()
+            .and_then(|task| task.message.as_deref()),
+    );
 
     let close = dismiss.clone();
     let header = presentation::header(&colors, move |cx| close.dismiss(cx));
@@ -320,5 +332,27 @@ mod tests {
 
         state.choice = Some(true);
         assert!(state.open(LaunchPhase::Running));
+    }
+
+    #[::core::prelude::v1::test]
+    fn terminal_status_labels_are_not_repeated_as_result_messages() {
+        assert_eq!(
+            visible_result_message(LaunchPhase::Completed, Some("启动完成")),
+            None
+        );
+        assert_eq!(
+            visible_result_message(LaunchPhase::Cancelled, Some("启动已取消")),
+            None
+        );
+        assert_eq!(
+            visible_result_message(LaunchPhase::Running, Some("正在启动")),
+            None
+        );
+        assert_eq!(
+            visible_result_message(LaunchPhase::Error, Some("启动失败: 原因")),
+            Some("启动失败: 原因")
+        );
+        assert_eq!(visible_result_message(LaunchPhase::Error, Some("")), None);
+        assert_eq!(visible_result_message(LaunchPhase::Error, None), None);
     }
 }
