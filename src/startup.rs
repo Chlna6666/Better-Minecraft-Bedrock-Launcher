@@ -679,9 +679,7 @@ mod runtime_boundary_tests {
 pub(crate) fn start_main_services(config: &crate::config::settings::Config) {
     crate::core::bedrock_auth::initialize();
     debug!("system-local Xbox probe and BMCBL managed-account restore scheduled independently");
-    if config.launcher.stats_upload
-        && let Err(error) = crate::utils::telemetry::spawn_startup(config)
-    {
+    if let Err(error) = crate::utils::telemetry::spawn_startup(config) {
         warn!(%error, "failed to schedule startup telemetry");
     }
     spawn_noncritical_startup_work();

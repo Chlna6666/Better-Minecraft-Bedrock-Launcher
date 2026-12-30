@@ -159,10 +159,16 @@ pub fn ensure_dir() -> io::Result<()> {
     Ok(())
 }
 
+pub(super) fn first_run_config() -> Config {
+    let mut config = default_config();
+    config.app_state.onboarding_stats = Some(true);
+    config
+}
+
 pub fn ensure_file() -> io::Result<()> {
     let config_file = file_path();
     if !config_file.exists() {
-        let default_config = default_config();
+        let default_config = first_run_config();
         let toml_content = toml::to_string(&default_config).map_err(|error| {
             io::Error::other(format!("Failed to serialize default config: {error}"))
         })?;

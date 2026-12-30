@@ -67,7 +67,6 @@ struct Draft {
     stats_details: bool,
     legal_document: Option<Arc<crate::ui::components::markdown::Document>>,
     legal_scroll: ScrollHandle,
-    legal_unlocked: bool,
     legal_saving: bool,
     legal_error: bool,
 }
@@ -95,23 +94,10 @@ impl Session {
                     state.locale(),
                 ));
                 state.legal_scroll = ScrollHandle::new();
-                state.legal_unlocked = false;
                 state.legal_error = false;
             }
         });
         cx.notify(self.view);
-    }
-
-    fn check_agreement_scroll(&self, cx: &mut App) {
-        let draft = self.state.read(cx);
-        if draft.page == Page::Agreement
-            && !draft.legal_unlocked
-            && crate::ui::state::agreement::scroll_reached_end(&draft.legal_scroll)
-        {
-            self.state
-                .update(cx, |draft, _| draft.legal_unlocked = true);
-            cx.notify(self.view);
-        }
     }
 
     fn accept_agreement(&self, cx: &mut App) {
@@ -123,7 +109,7 @@ impl Session {
             self.show(Page::Topics, cx);
             return;
         }
-        if !draft.legal_unlocked {
+        if draft.legal_document.is_none() {
             return;
         }
         if self.preview {
@@ -258,11 +244,10 @@ impl RenderOnce for Guide {
                 },
                 system_locale,
                 appearance_override: None,
-                preview_stats: false,
+                preview_stats: true,
                 stats_details: false,
                 legal_document: None,
                 legal_scroll: ScrollHandle::new(),
-                legal_unlocked: false,
                 legal_saving: false,
                 legal_error: false,
                 account_section: AccountSection::Switch,
@@ -272,7 +257,7 @@ impl RenderOnce for Guide {
         let page = draft.page;
         let account_section = draft.account_section;
         let agreement_accepted = !preview && cx.global::<AgreementState>().accepted;
-        let legal_can_accept = (agreement_accepted || draft.legal_unlocked) && !draft.legal_saving;
+        let legal_can_accept = (agreement_accepted || draft.legal_document.is_some()) && !draft.legal_saving;
         let legal_saving = draft.legal_saving;
         let legal_error = draft.legal_error;
         let locale = draft.locale();
@@ -403,6 +388,7 @@ impl RenderOnce for Guide {
                     text(locale, "continue"),
                     lucide_gpui::icon!(arrow_right),
                 )
+                .debug_selector(|| "guide-continue".to_string())
                 .on_click(move |event, _, cx| {
                     if event.standard_click() {
                         go.show(Page::Agreement, cx);
@@ -426,6 +412,7 @@ impl RenderOnce for Guide {
                         label,
                         lucide_gpui::icon!(arrow_right),
                     )
+                    .debug_selector(|| "guide-agreement-accept".to_string())
                     .on_click(move |event, _, cx| {
                         if event.standard_click() {
                             go.accept_agreement(cx);
@@ -444,6 +431,11 @@ impl RenderOnce for Guide {
                         .child(label)
                         .into_any_element()
                 }
+            }
+            Page::Topics if !preview && cx.global::<SettingsPageState>().stats_saving => {
+                crate::ui::components::button::disabled_command(&c, text(locale, "finish"), false, false)
+                    .h(px(38.))
+                    .into_any_element()
             }
             Page::Topics => {
                 let finish = closer.clone();
@@ -524,6 +516,7 @@ impl RenderOnce for Guide {
                                 || (page == Page::Topics && !self.start_at_topics)))
                             .then(|| {
                                 ghost_button(&c, "guide-back", "")
+                                    .debug_selector(|| "guide-back".to_string())
                                     .child(themed_icon(
                                         lucide_gpui::icon!(chevron_left),
                                         15.,
@@ -554,13 +547,13 @@ impl RenderOnce for Guide {
                     })),
             )
             .children(
-                (page == Page::Agreement && !legal_can_accept && !legal_saving && !legal_error)
+                (page == Page::Agreement && preview && !legal_saving)
                     .then(|| {
                         div()
                             .flex_1()
                             .text_size(px(12.))
                             .text_color(c.text_muted)
-                            .child(copy(locale, "AgreementUi.read_to_end"))
+                            .child(copy(locale, "AgreementUi.preview_not_saved"))
                     }),
             )
             .children((page == Page::Agreement && legal_error).then(|| {
@@ -914,6 +907,7 @@ fn statistics_row(c: &ThemeColors, locale: Locale, session: &Session, cx: &App) 
     let details = session.clone();
     let toggle = session.clone();
     let heading = h_stack()
+        .debug_selector(move || format!("guide-statistics-{}", if enabled { "on" } else { "off" }))
         .w_full()
         .items_center()
         .gap(px(10.))
@@ -966,7 +960,7 @@ fn statistics_row(c: &ThemeColors, locale: Locale, session: &Session, cx: &App) 
                         .state
                         .update(cx, |state, _| state.preview_stats = !state.preview_stats);
                 } else {
-                    toggle_usage_stats(cx);
+                    toggle_usage_stats(cx, Some(toggle.view));
                 }
                 cx.notify(toggle.view);
             },
@@ -1026,7 +1020,6 @@ fn agreement_page(
     let Some(document) = draft.legal_document.as_ref() else {
         return div().into_any_element();
     };
-    let check = session.clone();
     v_stack()
         .w_full()
         .max_w(px(792.))
@@ -1044,9 +1037,10 @@ fn agreement_page(
                 &c,
                 c.bg.l < 0.5,
                 draft.legal_scroll.clone(),
-                Some(Rc::new(move |_, cx| check.check_agreement_scroll(cx))),
+                None,
                 DocumentLayout::ReadingPage { narrow },
             )
+            .debug_selector(|| "guide-agreement-document".to_string())
             .flex_1()
             .border_t_1()
             .border_color(c.border)
@@ -1156,8 +1150,8 @@ fn topics_page(
         .max_w(px(660.))
         .gap(px(18.))
         .child(intro)
-        .child(help)
         .child(statistics_row(&c, locale, session, cx))
+        .child(help)
         .into_any_element()
 }
 
@@ -1328,6 +1322,114 @@ fn lesson_page(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn agreement_accepts_explicitly_without_scrolling(cx: &mut TestAppContext) {
+        struct GuideProbe;
+        impl Render for GuideProbe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                preview(ThemeColors::new(0., None), |_| {})
+            }
+        }
+        cx.update(|cx| {
+            cx.set_global(I18n::new());
+            cx.set_global(ThemeState::default());
+            cx.set_global(AgreementState::default());
+        });
+        let (_, visual) = cx.add_window_view(|_, _| GuideProbe);
+        visual.simulate_resize(size(px(1069.), px(660.)));
+        visual.run_until_parked();
+        let next = visual.debug_bounds("guide-continue").expect("welcome");
+        visual.simulate_click(next.center(), Modifiers::none());
+        visual.run_until_parked();
+
+        // No wheel events or scroll gestures: the whole document remains readable,
+        // while the explicitly labelled action is already available.
+        for viewport in [
+            size(px(1069.), px(660.)),
+            size(px(420.), px(520.)),
+            size(px(760.), px(380.)),
+        ] {
+            visual.simulate_resize(viewport);
+            visual.run_until_parked();
+            let document = visual.debug_bounds("guide-agreement-document").expect("readable terms");
+            let accept = visual.debug_bounds("guide-agreement-accept").expect("enabled action");
+            assert!(document.size.height > px(0.) && document.bottom() <= accept.top());
+            assert!(accept.bottom() <= viewport.height);
+            visual.simulate_keystrokes("escape");
+            assert!(visual.debug_bounds("guide-agreement-accept").is_some());
+        }
+
+        let back = visual.debug_bounds("guide-back").expect("back");
+        visual.simulate_click(back.center(), Modifiers::none());
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("guide-continue").is_some());
+        assert!(visual.debug_bounds("guide-agreement-accept").is_none());
+        visual.update(|_, cx| assert!(!cx.global::<AgreementState>().accepted));
+
+        let next = visual.debug_bounds("guide-continue").unwrap();
+        visual.simulate_click(next.center(), Modifiers::none());
+        visual.run_until_parked();
+        let accept = visual.debug_bounds("guide-agreement-accept").unwrap();
+        visual.simulate_click(accept.center(), Modifiers::none());
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("guide-statistics-on").is_some());
+        // A preview records no real consent even when its action is clicked.
+        visual.update(|_, cx| assert!(!cx.global::<AgreementState>().accepted));
+
+        let back = visual.debug_bounds("guide-back").unwrap();
+        visual.simulate_click(back.center(), Modifiers::none());
+        visual.run_until_parked();
+        let accept = visual.debug_bounds("guide-agreement-accept").unwrap();
+        let document = visual.debug_bounds("guide-agreement-document").unwrap().center();
+        // Focus the action but release outside it: this must not accept.
+        visual.simulate_mouse_down(accept.center(), MouseButton::Left, Modifiers::none());
+        visual.simulate_mouse_move(document, Some(MouseButton::Left), Modifiers::none());
+        visual.simulate_mouse_up(document, MouseButton::Left, Modifiers::none());
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("guide-agreement-accept").is_some());
+        visual.simulate_event(KeyUpEvent { keystroke: Keystroke::parse("enter").unwrap() });
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("guide-statistics-on").is_some());
+        visual.update(|_, cx| assert!(!cx.global::<AgreementState>().accepted));
+    }
+
+    #[gpui::test]
+    fn telemetry_guide_switch_starts_on_and_can_be_turned_off(cx: &mut TestAppContext) {
+        struct GuideProbe;
+        impl Render for GuideProbe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                Guide {
+                    colors: ThemeColors::new(0., None),
+                    generation: 0,
+                    preview: true,
+                    start_at_topics: true,
+                    exit: Rc::new(|_| {}),
+                    error: None,
+                }
+            }
+        }
+        cx.update(|cx| {
+            cx.set_global(I18n::new());
+            cx.set_global(ThemeState::default());
+        });
+        let (_, visual) = cx.add_window_view(|_, _| GuideProbe);
+        for viewport in [size(px(1069.), px(660.)), size(px(420.), px(520.))] {
+            visual.simulate_resize(viewport);
+            visual.run_until_parked();
+            for (before, after) in [
+                ("guide-statistics-on", "guide-statistics-off"),
+                ("guide-statistics-off", "guide-statistics-on"),
+            ] {
+                let row = visual.debug_bounds(before).expect("visible statistics control");
+                let button = point(row.right() - px(21.), row.center().y);
+                assert!(button.y > px(0.) && button.y < viewport.height);
+                visual.simulate_click(button, Modifiers::none());
+                visual.run_until_parked();
+                assert!(visual.debug_bounds(after).is_some());
+            }
+        }
+    }
 
     #[::core::prelude::v1::test]
     fn account_help_keeps_compatibility_and_security_in_the_same_topic() {

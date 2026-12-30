@@ -27,6 +27,11 @@ fn finish(cx: &mut App) {
         return;
     }
 
+    let settings = cx.global::<crate::ui::views::settings::state::SettingsPageState>();
+    if settings.stats_saving {
+        return;
+    }
+    let stats_choice = settings.stats_upload;
     let generation = cx.update_global(|state: &mut OnboardingTourState, _| {
         if !state.visible {
             return None;
@@ -41,8 +46,9 @@ fn finish(cx: &mut App) {
         return;
     };
     cx.spawn(async move |cx| {
-        let result =
-            crate::tasks::runtime::blocking::run_io(crate::config::onboarding::complete).await;
+        let result = crate::tasks::runtime::blocking::run_io(move || {
+            crate::config::onboarding::complete(Some(stats_choice))
+        }).await;
         cx.update(|cx| {
             let error = match result {
                 Ok(Ok(())) => None,

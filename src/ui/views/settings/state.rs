@@ -115,7 +115,7 @@ pub struct SettingsPageState {
     pub frame_rate_limit: u32,
     pub frame_rate_limit_input: Option<Entity<InputState>>,
     pub stats_upload: bool,
-    pub(super) stats_saving: bool,
+    pub(crate) stats_saving: bool,
     pub error_report_sentry_enabled: bool,
     pub error_report_sentry_auto: bool,
     pub update_channel_nightly: bool,
@@ -473,7 +473,7 @@ impl SettingsPageState {
             &config.launcher.frame_rate_mode,
         ));
         self.frame_rate_limit = config.launcher.frame_rate_limit.clamp(1, 1000);
-        self.stats_upload = config.launcher.stats_upload;
+        self.stats_upload = config.stats_choice();
         self.error_report_sentry_enabled = config.launcher.error_report_sentry_enabled;
         self.error_report_sentry_auto = config.launcher.error_report_sentry_auto;
         self.update_channel_nightly = matches!(

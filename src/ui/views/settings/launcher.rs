@@ -115,7 +115,7 @@ pub(super) fn render_launcher_tab(
                             "settings-launcher-stats-toggle",
                             colors,
                             state.stats_upload,
-                            toggle_usage_stats,
+                            |cx| toggle_usage_stats(cx, None),
                         )),
                 )
                 .child(setting_toggle_row(
@@ -140,9 +140,9 @@ pub(super) fn render_launcher_tab(
         ))
 }
 
-/// Both entry points edit one opt-in. Keep it out of general settings snapshots:
+/// Both entry points edit one choice. Keep it out of general settings snapshots:
 /// a slower save from a different control must never re-enable telemetry.
-pub(crate) fn toggle_usage_stats(cx: &mut App) {
+pub(crate) fn toggle_usage_stats(cx: &mut App, guide_view: Option<EntityId>) {
     let (requested, busy) = cx.update_global(|state: &mut SettingsPageState, _| {
         state.stats_upload = !state.stats_upload;
         let busy = std::mem::replace(&mut state.stats_saving, true);
@@ -178,6 +178,10 @@ pub(crate) fn toggle_usage_stats(cx: &mut App) {
                 });
                 if failed {
                     toast::error(cx, t!("Settings.save_failed"));
+                }
+                if let Some(view) = guide_view {
+                    cx.notify(view);
+                } else if failed {
                     cx.refresh_windows();
                 }
                 next

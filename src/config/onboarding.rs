@@ -102,13 +102,21 @@ pub fn is_complete() -> bool {
     }
 }
 
-pub fn complete() -> io::Result<()> {
-    super::settings::update(|config| {
-        config.app_state.onboarding_completed_version = CURRENT_VERSION;
-        config.app_state.legacy_onboarding_windows_completed_version = 0;
-        config.app_state.legacy_onboarding_linux_completed_version = 0;
-    })?;
-    super::settings::flush_now();
+fn record_completion(config: &mut super::settings::Config, confirmed_stats: Option<bool>) {
+    if config.app_state.onboarding_stats.take().is_some()
+        && let Some(enabled) = confirmed_stats
+    {
+        config.launcher.stats_upload = enabled;
+    }
+    config.app_state.onboarding_completed_version = CURRENT_VERSION;
+    config.app_state.legacy_onboarding_windows_completed_version = 0;
+    config.app_state.legacy_onboarding_linux_completed_version = 0;
+}
+
+/// None for the classic guide: completing a flow without a statistics control
+/// must not implicitly confirm its suggested value.
+pub fn complete(confirmed_stats: Option<bool>) -> io::Result<()> {
+    super::storage::persist_preference(|config| record_completion(config, confirmed_stats))?;
     remove_legacy()
 }
 
@@ -165,5 +173,107 @@ mod tests {
         assert!(encoded.contains("onboarding_completed_version = 4"));
         assert!(!encoded.contains("onboarding_windows_completed_version"));
         assert!(!encoded.contains("onboarding_linux_completed_version"));
+    }
+
+    #[test]
+    fn telemetry_existing_profiles_keep_their_choice_and_require_both_gates() {
+        for enabled in [false, true] {
+            let mut config = crate::config::settings::default_config();
+            config.launcher.stats_upload = enabled;
+            let serialized = toml::to_string(&config).unwrap();
+            assert!(!serialized.contains("onboarding_stats"));
+            let mut config: crate::config::settings::Config = toml::from_str(&serialized).unwrap();
+            assert_eq!(config.stats_choice(), enabled);
+            assert!(!config.allows_startup_stats());
+            super::record_completion(&mut config, Some(!enabled));
+            assert_eq!(config.launcher.stats_upload, enabled);
+            assert!(!config.allows_startup_stats());
+            config.app_state.agreement_accepted_version =
+                crate::config::agreement::CURRENT_AGREEMENT_VERSION;
+            assert_eq!(config.allows_startup_stats(), enabled);
+            config.app_state.onboarding_completed_version = 0;
+            assert!(!config.allows_startup_stats());
+        }
+    }
+
+    #[test]
+    fn telemetry_classic_guide_does_not_confirm_an_unshown_default() {
+        let mut config = crate::config::storage::first_run_config();
+        config.app_state.agreement_accepted_version =
+            crate::config::agreement::CURRENT_AGREEMENT_VERSION;
+        super::record_completion(&mut config, None);
+        assert!(config.app_state.onboarding_stats.is_none());
+        assert!(!config.allows_startup_stats());
+    }
+
+    /// Exercise the actual settings file and startup decision in fresh processes.
+    /// Never instantiate the telemetry SDK, including in the allowed case.
+    #[cfg(windows)]
+    #[test]
+    fn telemetry_first_run_profile() {
+        use crate::config::settings;
+        use crate::ui::views::settings::state::SettingsPageState;
+        use std::{env, process::Command};
+
+        const PHASE: &str = "BMCBL_TEST_ONBOARDING_STATS_PHASE";
+        if let Ok(phase) = env::var(PHASE) {
+            let fixture =
+                std::path::PathBuf::from(env::var_os("BMCBL_TEST_ONBOARDING_STATS_DIR").unwrap());
+            assert_eq!(
+                crate::config::storage::file_path(),
+                fixture.join("BMCBL/config/settings.toml")
+            );
+            let config = settings::initialize_cache().unwrap();
+            let displayed = SettingsPageState::from_config(&config).stats_upload;
+            match phase.as_str() {
+                "new" => {
+                    assert!(displayed);
+                    assert!(!config.launcher.stats_upload && !config.allows_startup_stats());
+                    crate::config::agreement::accept_current_agreement().unwrap();
+                }
+                "decline" => {
+                    assert!(displayed && !config.allows_startup_stats());
+                    settings::persist_stats_upload(false).unwrap();
+                }
+                "finish-off" | "finish-on" => {
+                    assert_eq!(displayed, phase == "finish-on");
+                    assert!(!config.allows_startup_stats());
+                    super::complete(Some(displayed)).unwrap();
+                }
+                "restarted-off" | "restarted-on" => {
+                    assert_eq!(displayed, phase == "restarted-on");
+                    assert_eq!(config.allows_startup_stats(), displayed);
+                    assert!(config.app_state.onboarding_stats.is_none());
+                }
+                _ => panic!("unknown phase"),
+            }
+            return;
+        }
+
+        for phases in [
+            &["new", "decline", "finish-off", "restarted-off"][..],
+            &["new", "finish-on", "restarted-on"][..],
+        ] {
+            let profile = tempfile::tempdir().unwrap();
+            for phase in phases {
+                let output = Command::new(env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "config::onboarding::tests::telemetry_first_run_profile",
+                    ])
+                    .env("APPDATA", profile.path())
+                    .env("LOCALAPPDATA", profile.path())
+                    .env("USERPROFILE", profile.path())
+                    .env("BMCBL_TEST_ONBOARDING_STATS_DIR", profile.path())
+                    .env(PHASE, phase)
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success() && stdout.contains("1 passed"),
+                    "{phase}: {stdout}"
+                );
+            }
+        }
     }
 }

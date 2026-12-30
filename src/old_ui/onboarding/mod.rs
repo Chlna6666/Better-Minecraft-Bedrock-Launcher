@@ -116,7 +116,7 @@ fn complete(cx: &mut App, route: Option<crate::old_ui::navigation::AppRoute>) {
 
     cx.spawn(async move |cx| {
         let persisted =
-            crate::tasks::runtime::blocking::run_io(crate::config::onboarding::complete).await;
+            crate::tasks::runtime::blocking::run_io(|| crate::config::onboarding::complete(None)).await;
 
         cx.update(|cx| match persisted {
             Ok(Ok(())) => finish_persisted_onboarding(route, cx),

@@ -74,7 +74,7 @@ pub fn persist_language(code: &str) -> std::io::Result<()> {
 }
 
 pub fn persist_stats_upload(enabled: bool) -> std::io::Result<()> {
-    super::storage::persist_preference(|config| config.launcher.stats_upload = enabled)
+    super::storage::persist_preference(|config| config.set_stats_choice(enabled))
 }
 
 /// 立即把内存中未落盘的配置写入磁盘（供应用退出路径调用）。
@@ -511,6 +511,10 @@ pub struct AppStateConfig {
     pub interface: Interface,
     pub agreement_accepted_version: u32,
     pub onboarding_completed_version: u32,
+    /// Only new profiles get a suggested choice. Keep it separate from permission
+    /// to send, including across restarts before the guide is finished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) onboarding_stats: Option<bool>,
     /// v4 及更早版本写入过的平台完成状态。只读取用于迁移，不再写回 settings.toml。
     #[serde(
         default,
@@ -558,7 +562,7 @@ pub struct Launcher {
     pub renderer_backend: String,
     #[serde(default = "default_gpu_adapter_name")]
     pub gpu_adapter_name: String,
-    /// Sonde is opt-in. Missing settings must not start a session before onboarding.
+    /// Confirmed choice. A suggested first-run value is not consent to send.
     #[serde(default)]
     pub stats_upload: bool,
     #[serde(default = "default_telemetry_endpoint")]
@@ -608,6 +612,27 @@ pub struct Config {
     /// v3 及更早版本的协议布尔状态。只读取用于迁移，不再写回 settings.toml。
     #[serde(default, skip_serializing)]
     pub agreement_accepted: bool,
+}
+
+impl Config {
+    pub(crate) fn stats_choice(&self) -> bool {
+        self.app_state.onboarding_stats.unwrap_or(self.launcher.stats_upload)
+    }
+
+    pub(super) fn set_stats_choice(&mut self, enabled: bool) {
+        if let Some(draft) = self.app_state.onboarding_stats.as_mut() {
+            *draft = enabled;
+        } else {
+            self.launcher.stats_upload = enabled;
+        }
+    }
+
+    pub(crate) fn allows_startup_stats(&self) -> bool {
+        self.launcher.stats_upload
+            && self.app_state.onboarding_stats.is_none()
+            && self.app_state.onboarding_completed_version >= super::onboarding::CURRENT_VERSION
+            && self.app_state.agreement_accepted_version >= super::agreement::CURRENT_AGREEMENT_VERSION
+    }
 }
 
 pub(super) fn normalize_language_code(lang: &str) -> String {

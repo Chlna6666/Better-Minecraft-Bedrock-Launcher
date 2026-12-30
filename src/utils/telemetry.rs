@@ -12,8 +12,8 @@ static CLIENT: OnceCell<SondeClient> = OnceCell::new();
 static INITIALIZING: Lazy<AtomicBool> = Lazy::new(|| AtomicBool::new(false));
 
 pub fn spawn_startup(config: &Config) -> Result<(), String> {
-    if !config.launcher.stats_upload {
-        debug!("telemetry skipped: stats_upload is disabled");
+    if !config.allows_startup_stats() {
+        debug!("telemetry skipped: usage statistics disabled or onboarding incomplete");
         return Ok(());
     }
 
