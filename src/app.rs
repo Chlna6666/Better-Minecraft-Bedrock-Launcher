@@ -980,6 +980,7 @@ fn should_quit_after_window_close(closed: u64, main: Option<u64>, remaining: usi
 fn register_lifecycle(cx: &mut App) {
     let subscription = cx.on_window_closed_id(|closed_id, cx| {
         let closed_id = closed_id.as_u64();
+        crate::ui::interface::release_window_overlays(closed_id, cx);
         let (main_id, debug_id) =
             cx.read_global(|state: &crate::ui::window::debug::DebugState, _| {
                 (state.main_window_id, state.debug_window_id)
@@ -1031,6 +1032,43 @@ fn force_exit_after_delay(delay: Duration) {
 #[cfg(test)]
 mod tests {
     use super::{gpu_power_preference_for_adapter, should_quit_after_window_close};
+
+    #[gpui::test]
+    fn closing_child_window_releases_open_dropdown(cx: &mut gpui::TestAppContext) {
+        use crate::ui::{components::dropdown::{Dropdown, DropdownOverlayState}, theme::ThemeColors};
+        use gpui::{prelude::*, *};
+        use std::rc::Rc;
+
+        struct Probe(Rc<()>);
+        impl Render for Probe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let marker = self.0.clone();
+                div().size(px(160.)).debug_selector(|| "dropdown-owner".into()).child(Dropdown::new(
+                    "close-menu", &ThemeColors::new(0., None), px(160.), "One".into(),
+                    vec!["One".into()], 0, true, move |_, _, _| { let _ = &marker; },
+                ))
+            }
+        }
+        cx.update(|cx| {
+            cx.set_global(DropdownOverlayState::default());
+            cx.default_global::<crate::ui::window::debug::DebugState>();
+            cx.default_global::<super::AppSubscriptions>();
+            super::register_lifecycle(cx);
+        });
+        let _main = cx.add_window(|_, _| Probe(Rc::new(())));
+        let marker = Rc::new(());
+        let weak = Rc::downgrade(&marker);
+        let (view, visual) = cx.add_window_view(|_, _| Probe(marker));
+        let bounds = visual.debug_bounds("dropdown-owner").unwrap();
+        visual.simulate_click(bounds.origin + point(px(15.), px(15.)), Modifiers::default());
+        visual.update(|window, cx| {
+            assert!(cx.global::<DropdownOverlayState>().revision_for_window(window.window_handle().window_id().as_u64()).is_some());
+        });
+        drop(view);
+        visual.update(|window, _| window.remove_window());
+        visual.run_until_parked();
+        assert!(weak.upgrade().is_none(), "closed window retained a menu callback");
+    }
 
     #[cfg(windows)]
     #[test]

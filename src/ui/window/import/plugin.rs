@@ -204,6 +204,34 @@ mod tests {
     }
 
     #[gpui::test]
+    fn closing_child_window_releases_only_its_plugin_review(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(crate::ui::state::i18n::I18n::new());
+            cx.set_global(ImportOverlayState::default());
+            cx.set_global(runtime::PluginRegistry::default());
+            cx.on_window_closed_id(|id, cx| crate::ui::interface::release_window_overlays(id.as_u64(), cx)).detach();
+        });
+        let parent = cx.add_window(|_, _| Probe);
+        let child = cx.add_window(|_, _| Probe);
+        let sibling = cx.add_window(|_, _| Probe);
+        let review = child.update(cx, |_, window, cx| {
+            let path = PathBuf::from("not-installed.bmcblx");
+            let manifest = manifest::PluginManifest::parse(&path, &format!(
+                "schema_version=1\nid='test-review'\nname='Test Review'\nversion='1.0.0'\napi_version='{}'\nentry='plugin.wasm'",
+                manifest::CURRENT_API_VERSION,
+            )).unwrap();
+            open(Review { path, manifest, digest: String::new() }, window, cx);
+            cx.global::<ImportOverlayState>().plugin.as_ref().unwrap().review.downgrade()
+        }).unwrap();
+        sibling.update(cx, |_, window, _| window.remove_window()).unwrap();
+        assert!(review.upgrade().is_some());
+        child.update(cx, |_, window, _| window.remove_window()).unwrap();
+        cx.run_until_parked();
+        assert!(review.upgrade().is_none());
+        parent.update(cx, |_, _, cx| assert!(cx.global::<ImportOverlayState>().plugin.is_none())).unwrap();
+    }
+
+    #[gpui::test]
     fn local_plugin_review_cancel_never_starts_install(cx: &mut TestAppContext) {
         use crate::ui::state::i18n::I18n;
         cx.update(|cx| {

@@ -11,6 +11,33 @@ use std::time::Duration;
 
 const REVEAL_MS: u64 = 440;
 
+/// Both presentations can coexist. Retire only the closed window's overlay
+/// snapshots, including callback captures and import view handles; a native
+/// close doesn't run an overlay's ordinary dismissal animation.
+pub(crate) fn release_window_overlays(owner: u64, cx: &mut App) {
+    use crate::ui::{components::dropdown::DropdownOverlayState, state::import::ImportOverlayState};
+    use old_ui::{components::dropdown::DropdownOverlayState as OldDropdown,
+                 state::import::ImportOverlayState as OldImport};
+
+    if cx.try_global::<DropdownOverlayState>().and_then(|s| s.revision_for_window(owner)).is_some() {
+        cx.global_mut::<DropdownOverlayState>().clear_for_window(owner);
+    }
+    if cx.try_global::<OldDropdown>().and_then(|s| s.revision_for_window(owner)).is_some() {
+        cx.global_mut::<OldDropdown>().clear_for_window(owner);
+    }
+    if cx.try_global::<ImportOverlayState>().and_then(|s| s.entity_in(owner)).is_some() {
+        let state = cx.global_mut::<ImportOverlayState>();
+        state.active.take_if(|entry| entry.owner_window_id == owner);
+        state.version.take_if(|entry| entry.owner_window_id == owner);
+        state.plugin.take_if(|entry| entry.owner == owner);
+    }
+    if cx.try_global::<OldImport>().is_some_and(|s| {
+        s.active.as_ref().is_some_and(|entry| entry.owner_window_id == owner)
+    }) {
+        cx.global_mut::<OldImport>().active.take();
+    }
+}
+
 struct Session {
     choice: Interface,
     old: bool,
