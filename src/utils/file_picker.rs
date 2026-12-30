@@ -57,7 +57,7 @@ fn native_file_dialog_gate() -> MutexGuard<'static, NativeFileDialogGate> {
 fn try_open_native_file_dialog() -> Option<NativeFileDialogGuard> {
     native_file_dialog_gate()
         .try_open(Instant::now())
-        .then_some(NativeFileDialogGuard)
+        .then(|| NativeFileDialogGuard)
 }
 
 /// Open a native directory picker and return the selected directory path.
