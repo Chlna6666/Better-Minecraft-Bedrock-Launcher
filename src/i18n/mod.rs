@@ -24,7 +24,15 @@ pub enum Locale {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct I18nKey(&'static str);
 
+include!(concat!(env!("OUT_DIR"), "/locale_target.rs"));
+
 impl I18nKey {
+    #[doc(hidden)]
+    pub const fn target_literal(key: &'static str) -> Self {
+        assert_target_key(key);
+        Self(key)
+    }
+
     pub const fn new(key: &'static str) -> Self {
         Self(key)
     }
@@ -70,23 +78,23 @@ impl LocalizedText {
 #[macro_export]
 macro_rules! i18n_key {
     ($key:literal) => {
-        $crate::i18n::I18nKey::new($key)
+        const { $crate::i18n::I18nKey::target_literal($key) }
     };
 }
 
 #[macro_export]
 macro_rules! t {
     ($key:literal $(,)?) => {{
-        const KEY: $crate::i18n::I18nKey = $crate::i18n::I18nKey::new($key);
+        const KEY: $crate::i18n::I18nKey = $crate::i18n::I18nKey::target_literal($key);
         $crate::ui::state::i18n::global_i18n().t_key(KEY)
     }};
     ($key:literal, $($name:ident = $value:expr),+ $(,)?) => {{
-        const KEY: $crate::i18n::I18nKey = $crate::i18n::I18nKey::new($key);
+        const KEY: $crate::i18n::I18nKey = $crate::i18n::I18nKey::target_literal($key);
         $crate::ui::state::i18n::global_i18n()
             .t_key_args(KEY, $crate::i18n_args![$((stringify!($name), $value)),+])
     }};
     ($key:literal, $($value:expr),+ $(,)?) => {{
-        const KEY: $crate::i18n::I18nKey = $crate::i18n::I18nKey::new($key);
+        const KEY: $crate::i18n::I18nKey = $crate::i18n::I18nKey::target_literal($key);
         $crate::ui::state::i18n::global_i18n()
             .t_key_positional(KEY, $crate::i18n_positional_args![$($value),+])
     }};
@@ -95,11 +103,11 @@ macro_rules! t {
 #[macro_export]
 macro_rules! localized_text {
     ($key:literal) => {{
-        const KEY: $crate::i18n::I18nKey = $crate::i18n::I18nKey::new($key);
+        const KEY: $crate::i18n::I18nKey = $crate::i18n::I18nKey::target_literal($key);
         $crate::i18n::LocalizedText::key(KEY)
     }};
     ($key:literal $(, $name:ident = $value:expr)* $(,)?) => {{
-        const KEY: $crate::i18n::I18nKey = $crate::i18n::I18nKey::new($key);
+        const KEY: $crate::i18n::I18nKey = $crate::i18n::I18nKey::target_literal($key);
         $crate::i18n::LocalizedText::args(
             KEY,
             [$( (stringify!($name), ($value).to_string()) ),*],

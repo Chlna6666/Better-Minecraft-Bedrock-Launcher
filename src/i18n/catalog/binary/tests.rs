@@ -90,7 +90,14 @@ fn expected_entries(source: &LocaleSource) -> BTreeMap<&'static str, &'static st
     let mut entries = BTreeMap::new();
     parse_entries(source.primary, &mut entries);
     parse_entries(source.extra, &mut entries);
-    entries
+    let qualifier = format!("@{}.", std::env::consts::OS);
+    let mut effective: BTreeMap<_, _> = entries.iter()
+        .filter(|(key, _)| !key.starts_with('@'))
+        .map(|(&key, &text)| (key, text)).collect();
+    for (key, text) in entries {
+        if let Some(logical) = key.strip_prefix(&qualifier) { effective.insert(logical, text); }
+    }
+    effective
 }
 
 fn expected_entries_by_locale() -> Vec<BTreeMap<&'static str, &'static str>> {
@@ -380,35 +387,27 @@ fn invalid_placeholder_offsets_do_not_panic_or_resume_iteration() {
 }
 
 #[test]
-fn embedded_catalog_matches_all_11460_locale_entries() {
+fn embedded_catalog_matches_every_effective_target_translation() {
     let expected = expected_entries_by_locale();
     let keys = expected_keys(&expected);
     let total = expected.iter().map(BTreeMap::len).sum::<usize>();
-    assert_eq!(keys.len(), 2_292, "expected locale key count");
-    assert_eq!(
-        total, 11_460,
-        "expected translated entries across five locales"
-    );
-    assert_eq!(total, keys.len() * LOCALE_SOURCES.len());
-
     let catalog = Catalog::read(EMBEDDED).expect("embedded catalog");
     assert_eq!(integer(EMBEDDED, 8), Some(keys.len()));
     assert_eq!(integer(EMBEDDED, 12), Some(LOCALE_SOURCES.len()));
-    assert_eq!(
-        integer(EMBEDDED, 8).expect("key count") * integer(EMBEDDED, 12).expect("locale count"),
-        total
-    );
-
     let embedded = embedded_range();
     let mut checked = 0usize;
     for (locale_index, source) in LOCALE_SOURCES.iter().enumerate() {
         assert_eq!(usize::from(source.locale.index()), locale_index);
+        for key in keys.difference(&expected[locale_index].keys().copied().collect()) {
+            let index = catalog.key_index(key).expect("logical key");
+            assert!(catalog.translation(locale_index, index).is_none(), "unexpected {key} on {:?}", source.locale);
+        }
         for (key, text) in &expected[locale_index] {
             assert_entry(&catalog, locale_index, source.locale, key, text, &embedded);
             checked += 1;
         }
     }
-    assert_eq!(checked, 11_460);
+    assert_eq!(checked, total);
 }
 
 #[test]

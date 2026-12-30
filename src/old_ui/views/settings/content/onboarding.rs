@@ -32,10 +32,7 @@ pub(super) fn render_onboarding_card(colors: &ThemeColors, _i18n: &I18n) -> Div 
             crate::old_ui::onboarding::reopen(cx);
         });
 
-    #[cfg(target_os = "windows")]
-    let description = t!("Settings.onboarding.description_windows");
-    #[cfg(target_os = "linux")]
-    let description = t!("Settings.onboarding.description_linux");
+    let description = t!("Settings.onboarding.description");
 
     crate::old_ui::components::page_shell::glass_card(colors)
         .shadow(Vec::new())

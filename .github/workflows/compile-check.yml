@@ -49,6 +49,14 @@ jobs:
           rustc -Vv
           cargo -V
 
+      - name: Test target-specific locale catalogs
+        shell: pwsh
+        run: |
+          $test = Join-Path $env:RUNNER_TEMP 'bmcbl-locale-tests.exe'
+          rustc --edition 2024 --test build/locales.rs -o $test
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $test
+
       - name: Configure LLVM
         shell: pwsh
         run: |

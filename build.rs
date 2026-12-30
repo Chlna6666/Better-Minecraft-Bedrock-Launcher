@@ -1128,7 +1128,8 @@ fn main() {
     let dest_path = out_dir.join("secrets.rs");
 
     let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
-    build::locales::generate(&manifest_dir, &out_dir)
+    let target_os = env::var("CARGO_CFG_TARGET_OS").expect("Cargo target OS");
+    build::locales::generate(&manifest_dir, &out_dir, &target_os)
         .expect("failed to pack embedded language files");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
         build::linux_desktop::generate(&manifest_dir, &out_dir)

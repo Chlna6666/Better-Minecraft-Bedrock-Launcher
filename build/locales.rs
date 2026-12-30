@@ -19,7 +19,7 @@ const OFFSET_SENTINEL: u32 = 0x00FF_FFFF;
 /// entries are appended after the primary catalog, so the normal last-key-wins parser can both add
 /// new keys and intentionally override an existing translation without rewriting the large base
 /// language files.
-pub fn generate(manifest_dir: &Path, out_dir: &Path) -> io::Result<()> {
+pub fn generate(manifest_dir: &Path, out_dir: &Path, target_os: &str) -> io::Result<()> {
     let paths = locale_paths(manifest_dir);
     let extra_paths = locale_extra_paths(manifest_dir);
     for path in paths.iter().chain(extra_paths.iter()) {
@@ -44,11 +44,124 @@ pub fn generate(manifest_dir: &Path, out_dir: &Path) -> io::Result<()> {
         })
         .collect::<io::Result<Vec<_>>>()?;
     let source_refs = sources.iter().map(String::as_str).collect::<Vec<_>>();
-    let bytes = encode(&source_refs)?;
-    write_if_changed(&out_dir.join("locales.bin"), &bytes)
+    let Pack { bytes, excluded } = pack(&source_refs, target_os)?;
+    write_if_changed(&out_dir.join("locales.bin"), &bytes)?;
+    // This function is called only in a const block: omitted keys are checked
+    // during compilation, not stored as a second dictionary in the launcher.
+    let mut guard = String::from(
+        "const fn assert_target_key(key: &str) {\nmatch key.as_bytes() {\n[b'@', ..] => panic!(\"use logical translation keys without the source platform qualifier\"),\n",
+    );
+    for key in excluded {
+        guard.push_str(&format!(
+            "b{key:?} => panic!(\"translation is unavailable on this target: {key}\"),\n"
+        ));
+    }
+    guard.push_str("_ => (),\n} }\n");
+    write_if_changed(&out_dir.join("locale_target.rs"), guard.as_bytes())
 }
 
-/// Encode language sources without generating Rust code or validating catalogs.
+type Entries<'a> = BTreeMap<&'a str, &'a str>;
+
+struct Pack<'a> {
+    bytes: Vec<u8>,
+    excluded: BTreeSet<&'a str>,
+}
+
+/// A source qualifier describes the target, never the user's language, build
+/// host, or the platforms a translated sentence happens to mention.
+fn split_scope(key: &str) -> io::Result<(Option<&str>, &str)> {
+    let Some(qualified) = key.strip_prefix('@') else {
+        return Ok((None, key));
+    };
+    let (os, logical) = qualified
+        .split_once('.')
+        .ok_or_else(|| io_error(format!("invalid scoped key: {key}")))?;
+    if !matches!(os, "windows" | "linux" | "macos")
+        || logical.is_empty()
+        || !logical
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(io_error(format!("invalid platform or logical key: {key}")));
+    }
+    Ok((Some(os), logical))
+}
+
+fn parameters(mut text: &str) -> Vec<&str> {
+    let mut names = Vec::new();
+    while let Some((_, tail)) = text.split_once("{{") {
+        let Some((name, rest)) = tail.split_once("}}") else {
+            break;
+        };
+        names.push(name);
+        text = rest;
+    }
+    names.sort_unstable();
+    names
+}
+
+fn pack<'a>(sources: &[&'a str], target_os: &str) -> io::Result<Pack<'a>> {
+    let raw: Vec<_> = sources.iter().map(|s| parse(s)).collect();
+    let mut selected = vec![Entries::new(); sources.len()];
+    let mut scoped_names = BTreeSet::new();
+    let mut contracts = BTreeMap::new();
+    // Validate every qualifier before selecting a target, including typos in
+    // another OS's block. Only explicitly scoped sources require full parity.
+    for key in catalog_keys(&raw) {
+        let (scope, logical) = split_scope(key)?;
+        if scope.is_none() {
+            for (src, dest) in raw.iter().zip(&mut selected) {
+                if let Some(&value) = src.get(key) {
+                    dest.insert(key, value);
+                }
+            }
+            continue;
+        }
+        scoped_names.insert(logical);
+        for (i, src) in raw.iter().enumerate() {
+            let value = src.get(key).ok_or_else(|| {
+                io_error(format!(
+                    "missing {key} in locale {}",
+                    LOCALE_CODES.get(i).unwrap_or(&"?")
+                ))
+            })?;
+            let signature = parameters(value);
+            if contracts
+                .entry(logical)
+                .or_insert_with(|| signature.clone())
+                != &signature
+                || src
+                    .get(logical)
+                    .is_some_and(|shared| parameters(shared) != signature)
+            {
+                return Err(io_error(format!(
+                    "placeholder mismatch in {key} ({})",
+                    LOCALE_CODES.get(i).unwrap_or(&"?")
+                )));
+            }
+        }
+    }
+    // Overlay the one selected target after shared values regardless of source
+    // ordering. Within each identical raw key, extra still overrides base.
+    for (src, dest) in raw.iter().zip(&mut selected) {
+        for (&key, &value) in src.range("@"..) {
+            if !key.starts_with('@') {
+                break;
+            }
+            let (scope, logical) = split_scope(key)?;
+            if scope == Some(target_os) {
+                dest.insert(logical, value);
+            }
+        }
+    }
+    scoped_names.retain(|key| !selected.iter().any(|locale| locale.contains_key(key)));
+    Ok(Pack {
+        bytes: encode(&selected)?,
+        excluded: scoped_names,
+    })
+}
+
+/// Encode the effective target catalogs without generating Rust code.
 ///
 /// Layout (all integers little-endian):
 ///
@@ -61,19 +174,14 @@ pub fn generate(manifest_dir: &Path, out_dir: &Path) -> io::Result<()> {
 /// - parts, 6 bytes each: placeholder-name pool offset and placeholder byte
 ///   offset inside the value text;
 /// - pool: deduplicated UTF-8 strings, each terminated by a NUL byte.
-pub(crate) fn encode(sources: &[&str]) -> io::Result<Vec<u8>> {
-    let catalogs = sources
-        .iter()
-        .map(|source| parse(source))
-        .collect::<Vec<_>>();
-    let keys = catalog_keys(&catalogs);
+fn encode(catalogs: &[Entries<'_>]) -> io::Result<Vec<u8>> {
+    let keys = catalog_keys(catalogs);
     let key_count = as_u32(keys.len(), "key count")?;
     let locale_count = as_u32(catalogs.len(), "locale count")?;
     let mut pool = Vec::new();
     let mut pool_index = BTreeMap::new();
     let key_records = encode_keys(&keys, &mut pool, &mut pool_index)?;
-    let (value_records, part_records) =
-        encode_values(&catalogs, &keys, &mut pool, &mut pool_index)?;
+    let (value_records, part_records) = encode_values(catalogs, &keys, &mut pool, &mut pool_index)?;
     let key_bytes = record_section_len(keys.len(), KEY_RECORD_LEN, key_records.len(), "key")?;
     let value_count = checked_mul(keys.len(), catalogs.len(), "value count")?;
     let value_bytes =
@@ -316,6 +424,10 @@ fn io_error(message: impl Into<String>) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn encode(sources: &[&str]) -> io::Result<Vec<u8>> {
+        Ok(pack(sources, "linux")?.bytes)
+    }
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     fn read_u32(bytes: &[u8], offset: usize) -> u32 {
@@ -342,6 +454,138 @@ mod tests {
     fn parts_offset(bytes: &[u8]) -> usize {
         values_offset(bytes)
             + read_u32(bytes, 8) as usize * read_u32(bytes, 12) as usize * VALUE_RECORD_LEN
+    }
+
+    fn value<'a>(bytes: &'a [u8], key: &str, locale: usize) -> Option<&'a str> {
+        let count = read_u32(bytes, 8) as usize;
+        let pool = read_u32(bytes, 20) as usize;
+        let index = (0..count).find(|i| {
+            pool_text(
+                bytes,
+                pool,
+                read_u24(bytes, HEADER_LEN + i * KEY_RECORD_LEN),
+            ) == key
+        })?;
+        let offset = read_u24(
+            bytes,
+            values_offset(bytes) + (locale * count + index) * VALUE_RECORD_LEN,
+        );
+        (offset != OFFSET_SENTINEL).then(|| pool_text(bytes, pool, offset))
+    }
+
+    #[test]
+    fn scopes_select_by_target_not_by_host_or_sentence_contents() {
+        let source = "shared=Windows and Linux\n@windows.launch=WIN-ONLY\n@linux.launch=LINUX-ONLY\n@macos.launch=MAC-ONLY\n@linux.deps=WINE-ONLY\n@linux.dialog=override {{name}}\ndialog=shared {{name}}\n";
+        for (os, expected) in [
+            ("windows", Some("WIN-ONLY")),
+            ("linux", Some("LINUX-ONLY")),
+            ("macos", Some("MAC-ONLY")),
+            ("freebsd", None),
+        ] {
+            let result = pack(&[source; 5], os).unwrap();
+            for locale in 0..5 {
+                assert_eq!(
+                    value(&result.bytes, "shared", locale),
+                    Some("Windows and Linux")
+                );
+                assert_eq!(value(&result.bytes, "launch", locale), expected);
+                assert_eq!(
+                    value(&result.bytes, "deps", locale),
+                    (os == "linux").then_some("WINE-ONLY")
+                );
+                assert_eq!(
+                    value(&result.bytes, "dialog", locale),
+                    Some(if os == "linux" {
+                        "override {{name}}"
+                    } else {
+                        "shared {{name}}"
+                    })
+                );
+            }
+            assert_eq!(result.excluded.contains("launch"), expected.is_none());
+            assert_eq!(result.excluded.contains("deps"), os != "linux");
+            assert!(!result.bytes.windows(6).any(|s| s == b"@linux"));
+            if os != "linux" {
+                assert!(!result.bytes.windows(9).any(|s| s == b"WINE-ONLY"));
+            }
+            assert_eq!(result.bytes, pack(&[source; 5], os).unwrap().bytes);
+        }
+    }
+
+    #[test]
+    fn invalid_or_incomplete_scopes_do_not_silently_fall_back() {
+        for k in [
+            "@linuz.prompt",
+            "@linux",
+            "@windows.",
+            "@.bad",
+            "@linux.bad key",
+        ] {
+            assert!(pack(&[&format!("{k}=x")], "windows").is_err());
+        }
+        assert!(pack(&["@linux.key=hi", ""], "windows").is_err());
+        assert!(pack(&["@linux.key={{a}}", "@linux.key={{b}}"], "windows").is_err());
+        assert!(pack(&["@linux.key={{a}}\nkey={{b}}"], "linux").is_err());
+        assert!(pack(&["@linux.key={{a}}\n@windows.key={{b}}"], "linux").is_err());
+    }
+
+    #[test]
+    fn repository_catalog_preserves_languages_and_shared_keys_for_each_target() {
+        // Run from the checkout (also the working directory in CI).
+        let root = Path::new(".");
+        let sources: Vec<_> = locale_paths(root)
+            .into_iter()
+            .zip(locale_extra_paths(root))
+            .map(|(main, extra)| {
+                let mut source = fs::read_to_string(main).unwrap();
+                source.push('\n');
+                if extra.is_file() {
+                    source.push_str(&fs::read_to_string(extra).unwrap());
+                }
+                source
+            })
+            .collect();
+        let sources: Vec<_> = sources.iter().map(String::as_str).collect();
+        let raw: Vec<_> = sources.iter().map(|s| parse(s)).collect();
+        for os in ["windows", "linux", "macos", "freebsd"] {
+            let packed = pack(&sources, os).expect("valid real catalog");
+            assert_eq!(read_u32(&packed.bytes, 12), 5);
+            for (i, source) in raw.iter().enumerate() {
+                for shared in [
+                    "common.cancel",
+                    "UwpSafety.cancel_launch",
+                    "MapViewer.candidate_windows",
+                ] {
+                    assert_eq!(value(&packed.bytes, shared, i), source.get(shared).copied());
+                }
+                for key in ["LinuxRuntime.setup_title", "Settings.proton_gdk.ready"] {
+                    let expected =
+                        (os == "linux").then(|| source[format!("@linux.{key}").as_str()]);
+                    assert_eq!(value(&packed.bytes, key, i), expected);
+                }
+                let onboarding_key = format!("@{os}.Settings.onboarding.description");
+                assert_eq!(
+                    value(&packed.bytes, "Settings.onboarding.description", i),
+                    source.get(onboarding_key.as_str()).copied()
+                );
+                for key in ["UwpBackup.tool_title", "UwpSafety.checking_title"] {
+                    assert_eq!(
+                        value(&packed.bytes, key, i),
+                        if os == "windows" {
+                            Some(source[format!("@windows.{key}").as_str()])
+                        } else {
+                            None
+                        }
+                    );
+                }
+            }
+            println!(
+                "{os}: {} keys, {} excluded, {} bytes",
+                read_u32(&packed.bytes, 8),
+                packed.excluded.len(),
+                packed.bytes.len()
+            );
+        }
     }
 
     #[test]
