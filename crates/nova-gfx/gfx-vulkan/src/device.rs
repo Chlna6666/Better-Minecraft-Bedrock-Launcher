@@ -837,12 +837,16 @@ impl VulkanDevice {
             return Ok(());
         }
         let previous = self.swapchains.get(swapchain_id)?;
-        let support =
-            query_swapchain_support(self.physical_device, &self.surface_loader, previous.surface)?;
+        // This preflight only decides whether the native extent changes.
+        // Querying formats and present modes here duplicates the full fresh
+        // support query performed by build_swapchain_replacing after retirement.
+        // On Wayland each enumeration may involve compositor round trips.
+        let capabilities =
+            query_surface_capabilities(self.physical_device, &self.surface_loader, previous.surface)?;
         let desired = if previous.native_pixel_scaling {
             vk::Extent2D { width, height }
         } else {
-            choose_extent(&support.capabilities, width, height)
+            choose_extent(&capabilities, width, height)
         };
         if desired == previous.extent && !previous.rebuild_pending {
             self.swapchains.get_mut(swapchain_id)?.config.size =
@@ -8170,16 +8174,23 @@ fn create_device(
     ))
 }
 
+fn query_surface_capabilities(
+    physical_device: vk::PhysicalDevice,
+    surface_loader: &khr::surface::Instance,
+    surface: vk::SurfaceKHR,
+) -> Result<vk::SurfaceCapabilitiesKHR> {
+    // SAFETY: Physical device and surface are valid for this surface loader.
+    Ok(unsafe {
+        surface_loader.get_physical_device_surface_capabilities(physical_device, surface)
+    }.map_err(VulkanError::from)?)
+}
+
 fn query_swapchain_support(
     physical_device: vk::PhysicalDevice,
     surface_loader: &khr::surface::Instance,
     surface: vk::SurfaceKHR,
 ) -> Result<SwapchainSupport> {
-    // SAFETY: Physical device and surface are valid for this surface loader.
-    let capabilities = unsafe {
-        surface_loader.get_physical_device_surface_capabilities(physical_device, surface)
-    }
-    .map_err(VulkanError::from)?;
+    let capabilities = query_surface_capabilities(physical_device, surface_loader, surface)?;
     // SAFETY: Physical device and surface are valid for this surface loader.
     let formats =
         unsafe { surface_loader.get_physical_device_surface_formats(physical_device, surface) }
