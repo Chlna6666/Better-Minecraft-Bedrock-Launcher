@@ -162,6 +162,25 @@ fn adjacent_partial_water_keeps_only_the_exposed_upper_strip() {
     assert!(heights.contains(&64.5));
     assert!(heights.contains(&65.0));
     assert!(!heights.contains(&64.0));
+
+    let bands = builder.gpu_cube_bands(pos, None).unwrap();
+    let band = bands.iter().find(|band| band.section_y == 1).unwrap();
+    let faces = |x: i32| {
+        let instance = band
+            .instances
+            .iter()
+            .find(|instance| band.origin.x as i32 + instance.position[0] as i32 == x)
+            .unwrap();
+        &band.faces[band.model_faces + instance.faces.start as usize
+            ..band.model_faces + instance.faces.end as usize]
+    };
+    let strip = faces(7)
+        .iter()
+        .find(|quad| quad.normal == face.normal)
+        .unwrap();
+    assert_eq!(strip.corners.map(|p| p[1]), [0.5, 0.5, 1.0, 1.0]);
+    assert_eq!(strip.uv, exposed.uv);
+    assert!(faces(8).iter().all(|quad| quad.normal != reverse.normal));
 }
 
 #[test]

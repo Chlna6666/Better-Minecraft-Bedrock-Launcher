@@ -35,9 +35,9 @@ impl Hash for QueryKey {
 
 #[derive(Eq, PartialEq, Hash)]
 enum ModelKey {
-    Cube(MaterialName, [[u32; 4]; 6], bool),
-    Detail(usize, MaterialName, [u32; 4], bool, u8, Option<QueryKey>),
-    Fluid(MaterialName, [u32; 4], bool),
+    Cube(MaterialName, [[u32; 4]; 6], bool, u16),
+    Detail(usize, MaterialName, [u32; 4], bool, u16, Option<QueryKey>),
+    Fluid(MaterialName, [u32; 4], bool, u32, [Option<u32>; 6]),
 }
 
 pub(super) struct ModelRecord {
@@ -86,12 +86,20 @@ impl ModelPlan {
                         .color_from_normal(face.normal)
                         .map(f32::to_bits)
                 });
-                let key = ModelKey::Cube(block.material.clone(), colors, glass);
+                let hidden = if glass {
+                    builder.hidden_glass_sides(block.key, &block.material)
+                } else {
+                    0
+                };
+                let key = ModelKey::Cube(block.material.clone(), colors, glass, hidden);
                 let range = models
                     .entry(key)
                     .or_insert_with(|| {
                         let start = plan.faces.len() as u32;
                         for face in FACE_DEFINITIONS {
+                            if hidden & u16::from(super::neighbors::detail_side(face.normal)) != 0 {
+                                continue;
+                            }
                             plan.push(
                                 stream_cube_face(
                                     BlockKey { x: 0, y: 0, z: 0 },
@@ -110,11 +118,14 @@ impl ModelPlan {
                         start..plan.faces.len() as u32
                     })
                     .clone();
+                if range.is_empty() {
+                    continue;
+                }
                 plan.records.push(ModelRecord {
                     key: block.key,
                     faces: range,
                     height: 1.0,
-                    mask: if glass { 3 } else { 1 },
+                    mask: if glass { 0 } else { 1 },
                     opaque_cube: !glass,
                 });
             }
@@ -132,7 +143,11 @@ impl ModelPlan {
                 if !custom && skip_cell(block.key.y, true) {
                     continue;
                 }
-                let hidden = builder.hidden_snow_sides(block);
+                let hidden = if glass {
+                    builder.hidden_glass_sides(block.key, &block.material)
+                } else {
+                    u16::from(builder.hidden_snow_sides(block))
+                };
                 let key = ModelKey::Detail(
                     Arc::as_ptr(&block.shape) as usize,
                     block.material.clone(),
@@ -161,24 +176,23 @@ impl ModelPlan {
                         let unshaded = block.normalized_name.ends_with("redstone_wire")
                             || is_unshaded_detail(&block.normalized_name);
                         for mut face in detail_faces.drain(..) {
-                            if hidden & super::neighbors::snow_side(face.normal) != 0 {
+                            let neighbour = super::neighbors::detail_neighbor(
+                                &face,
+                                BlockKey { x: 0, y: 0, z: 0 },
+                            );
+                            if hidden != 0
+                                && hidden
+                                    & super::neighbors::contact_bit(
+                                        &face,
+                                        BlockKey { x: 0, y: 0, z: 0 },
+                                        neighbour,
+                                    )
+                                    != 0
+                            {
                                 continue;
                             }
                             if unshaded {
                                 face.shade = 1.0;
-                            }
-                            let mut neighbour = [0; 3];
-                            if face.normal != [0, 0, 0] {
-                                for axis in 0..3 {
-                                    let min = face
-                                        .corners
-                                        .iter()
-                                        .map(|p| p[axis])
-                                        .fold(f64::INFINITY, f64::min);
-                                    neighbour[axis] =
-                                        (min - f64::from(face.normal[axis]) * 0.5).floor() as i32
-                                            + face.normal[axis];
-                                }
                             }
                             plan.push(
                                 stream_face_from_preview(
@@ -202,7 +216,8 @@ impl ModelPlan {
                         key: block.key,
                         faces: range,
                         height: 1.0,
-                        mask: 1,
+                        // The template already removed pane contacts, excluding foliage.
+                        mask: if glass { 0 } else { 1 },
                         opaque_cube: false,
                     });
                 }
@@ -219,18 +234,31 @@ impl ModelPlan {
                     BlockClass::Lava
                 };
                 let surface = builder.fluid_surface_height(block.key, block.height, kind);
+                // A binary same-fluid mask loses steps between unequal levels.
+                // Share the exposed shape, including its surface-anchored UVs.
+                let bottoms = FACE_DEFINITIONS.map(|face| {
+                    builder
+                        .fluid_face_bottom_at(block.key, face, kind, surface)
+                        .map(f32::to_bits)
+                });
+                if bottoms == [None; 6] {
+                    continue;
+                }
                 let key = ModelKey::Fluid(
                     block.material.clone(),
                     block.color.map(f32::to_bits),
                     water,
+                    surface.to_bits(),
+                    bottoms,
                 );
                 let range = models
                     .entry(key)
                     .or_insert_with(|| {
                         let start = plan.faces.len() as u32;
-                        for face in FACE_DEFINITIONS {
+                        for (face, bottom) in FACE_DEFINITIONS.into_iter().zip(bottoms) {
+                            let Some(bottom) = bottom else { continue };
                             plan.push(
-                                stream_fluid_face(
+                                stream_fluid_face_segment(
                                     BlockKey { x: 0, y: 0, z: 0 },
                                     face,
                                     block.color,
@@ -240,7 +268,8 @@ impl ModelPlan {
                                     } else {
                                         StreamPass::Lava
                                     },
-                                    1.0,
+                                    f32::from_bits(bottom),
+                                    surface,
                                 ),
                                 face.normal,
                             );
@@ -251,8 +280,8 @@ impl ModelPlan {
                 plan.records.push(ModelRecord {
                     key: block.key,
                     faces: range,
-                    height: surface.clamp(0.05, 1.0),
-                    mask: if water { 5 } else { 9 },
+                    height: 1.0,
+                    mask: 0,
                     opaque_cube: false,
                 });
             }

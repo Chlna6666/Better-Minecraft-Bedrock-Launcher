@@ -160,8 +160,9 @@ impl SceneBuilder {
                 let blocks = blocks.1;
                 let mut merger = FaceMerger::new();
                 for block in &blocks.glass_blocks {
+                    let hidden = self.hidden_glass_sides(block.key, &block.material);
                     for face in FACE_DEFINITIONS {
-                        if self.is_glass_neighbor(block.key, face) {
+                        if hidden & u16::from(super::neighbors::detail_side(face.normal)) != 0 {
                             continue;
                         }
                         merger.push(
@@ -194,7 +195,24 @@ impl SceneBuilder {
                 for block in blocks_for_chunk(blocks.1) {
                     let inferred_shape = self.inferred_detail_shape(block);
                     let shape = inferred_shape.as_ref().unwrap_or(&block.shape);
+                    let start = faces.len();
                     push_detail_block_faces(block, block.key, shape, &mut faces);
+                    if blocks.1.transparent_materials.contains_key(&block.key) {
+                        let mask = self.hidden_glass_sides(block.key, &block.material);
+                        if mask != 0 {
+                            let mut write = start;
+                            for read in start..faces.len() {
+                                let face = &faces[read];
+                                let delta = super::neighbors::detail_neighbor(face, block.key);
+                                if mask & super::neighbors::contact_bit(face, block.key, delta) == 0
+                                {
+                                    faces.swap(write, read);
+                                    write += 1;
+                                }
+                            }
+                            faces.truncate(write);
+                        }
+                    }
                 }
                 faces
             })

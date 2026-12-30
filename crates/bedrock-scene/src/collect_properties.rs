@@ -39,6 +39,8 @@ struct BiomeColorKey {
     legacy_color: Option<[u8; 4]>,
     grass_tint: Option<[u8; 4]>,
     foliage_tint: Option<[u8; 4]>,
+    dry_foliage_tint: Option<[u8; 4]>,
+    water_tint: Option<[u8; 4]>,
 }
 
 impl BiomeColorKey {
@@ -51,6 +53,8 @@ impl BiomeColorKey {
             grass_tint: sample
                 .grass_tint
                 .map(|color| [color.red, color.green, color.blue, color.alpha]),
+            dry_foliage_tint: sample.dry_foliage_tint.map(|color| color.to_array()),
+            water_tint: sample.water_tint.map(|color| color.to_array()),
             foliage_tint: sample
                 .foliage_tint
                 .map(|color| [color.red, color.green, color.blue, color.alpha]),

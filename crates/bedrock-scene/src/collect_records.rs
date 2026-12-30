@@ -73,6 +73,12 @@ impl ChunkBlocks {
             |art| MaterialName::from(art.material_name()),
         );
 
+        if matches!(
+            block_class,
+            BlockClass::TransparentGlass | BlockClass::DetailGlass
+        ) {
+            self.transparent_materials.insert(key, material.clone());
+        }
         if let Some(kind) = properties.connection_kind {
             self.connection_kinds.insert(key, kind);
         }
@@ -156,6 +162,12 @@ pub(super) fn filter_internal_block_records(blocks: &mut ChunkBlocks) -> usize {
     let lava = &lava_cells;
     blocks.glass_blocks.retain(|block| {
         !transparent_block_is_fully_hidden(block.key, occupied, foliage, glass, water, lava)
+            || FACE_DEFINITIONS.iter().any(|&face| {
+                blocks
+                    .transparent_materials
+                    .get(&block.key.neighbor(face))
+                    .is_some_and(|other| other != &block.material)
+            })
     });
 
     let partial_heights = &blocks.partial_fluid_heights;

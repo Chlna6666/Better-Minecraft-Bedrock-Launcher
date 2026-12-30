@@ -86,6 +86,7 @@ pub struct ChunkBlocks {
     pub(super) connection_kinds: FxHashMap<BlockKey, ConnectionKind>,
     pub(super) stair_states: FxHashMap<BlockKey, StairState>,
     pub(super) snow_heights: FxHashMap<BlockKey, u8>,
+    pub(super) transparent_materials: FxHashMap<BlockKey, MaterialName>,
     pub(super) opaque_blocks: Vec<BlockRecord>,
     pub(super) glass_blocks: Vec<BlockRecord>,
     pub(super) detail_blocks: Vec<DetailBlock>,
@@ -120,6 +121,7 @@ pub struct ChunkBoundary {
     pub(super) connection_kinds: FxHashMap<BlockKey, ConnectionKind>,
     pub(super) stair_states: FxHashMap<BlockKey, StairState>,
     pub(super) snow_heights: FxHashMap<BlockKey, u8>,
+    pub(super) transparent_materials: FxHashMap<BlockKey, MaterialName>,
     pub(super) coarse_opaque: FxHashSet<BlockKey>,
     pub(super) coarse_glass: FxHashSet<BlockKey>,
     pub(super) coarse_water: FxHashSet<BlockKey>,
@@ -156,6 +158,7 @@ impl ChunkBoundary {
             + self.foliage.len();
         std::mem::size_of::<Self>()
             .saturating_add(self.classes.len().saturating_mul(2048))
+            .saturating_add(self.transparent_materials.capacity() * std::mem::size_of::<(BlockKey, MaterialName)>() * 2)
             .saturating_add(self.snow_heights.capacity() * std::mem::size_of::<(BlockKey, u8)>() * 2)
             .saturating_add(
                 self.partial_fluid_heights
@@ -199,6 +202,7 @@ impl Default for ChunkBlocks {
             connection_kinds: FxHashMap::default(),
             stair_states: FxHashMap::default(),
             snow_heights: FxHashMap::default(),
+            transparent_materials: FxHashMap::default(),
             opaque_blocks: Vec::new(),
             glass_blocks: Vec::new(),
             detail_blocks: Vec::new(),
@@ -411,6 +415,14 @@ impl ChunkBlocks {
                 .collect(),
             connection_kinds: self.connection_kinds.clone(),
             stair_states: self.stair_states.clone(),
+            transparent_materials: self
+                .transparent_materials
+                .iter()
+                .filter_map(|(&key, material)| {
+                    (matches!(key.x.rem_euclid(16), 0 | 15)
+                        || matches!(key.z.rem_euclid(16), 0 | 15))
+                    .then(|| (key, material.clone()))
+            }).collect(),
             snow_heights: self.snow_heights.iter().filter_map(|(&key, &height)| {
                 (matches!(key.x.rem_euclid(16), 0 | 15) || matches!(key.z.rem_euclid(16), 0 | 15))
                     .then_some((key, height))
@@ -511,6 +523,7 @@ impl ChunkBlocks {
                     .capacity()
                     .saturating_mul(std::mem::size_of::<BlockKey>() * 2),
             )
+            .saturating_add(self.transparent_materials.capacity() * std::mem::size_of::<(BlockKey, MaterialName)>() * 2)
             .saturating_add(self.snow_heights.capacity() * std::mem::size_of::<(BlockKey, u8)>() * 2)
             .saturating_add(
                 self.ao_exclusions

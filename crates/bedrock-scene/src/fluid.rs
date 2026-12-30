@@ -75,9 +75,8 @@ pub(super) fn fluid_face_segment(
     });
     // Vanilla/Sodium inset fluid side quads into their cell so the
     // co-occupying block's coplanar faces win the depth test (no water tint
-    // over the block geometry) while the exposed part stays visible. Vertical
-    // faces get no inset: the GPU instance path scales Y by the fluid height,
-    // so an absolute y offset cannot be baked into the shared template.
+    // over the block geometry) while the exposed part stays visible.
+    // Leave top and bottom at the exact shared surface height.
     if face.normal[1] == 0 {
         let inset = f64::from(FLUID_FACE_INSET);
         let axis = face
@@ -129,15 +128,4 @@ pub(super) fn stream_fluid_face_segment(
         fluid_face_segment(block, face, color, material, bottom, height),
         pass,
     )
-}
-
-pub(super) fn stream_fluid_face(
-    block: BlockKey,
-    face: FaceDefinition,
-    color: [f32; 4],
-    material: MaterialName,
-    pass: StreamPass,
-    height: f32,
-) -> StreamFace {
-    stream_fluid_face_segment(block, face, color, material, pass, 0.0, height)
 }

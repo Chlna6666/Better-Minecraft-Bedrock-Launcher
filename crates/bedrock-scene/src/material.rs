@@ -303,7 +303,12 @@ pub(super) fn transparent_color(
     // Ice shares glass occupancy rules, but the texture already supplies
     // its opacity. Applying the glass tint again exposes distant geometry.
     let name = state.name.strip_prefix("minecraft:").unwrap_or(&state.name);
-    color[3] = if super::block::is_translucent_ice(name) { 1.0 } else { GLASS_ALPHA };
+    color[3] = if super::block::is_translucent_ice(name) || matches!(name, "slime" | "honey_block")
+    {
+        1.0
+    } else {
+        GLASS_ALPHA
+    };
     color
 }
 
@@ -314,7 +319,9 @@ pub(super) fn water_color(
 ) -> [f32; 4] {
     let biome_id = biome.and_then(|biome| biome.biome_id);
     let mut color = color_from_rgba(
-        palette.surface_block_color(state.name.as_str(), biome_id, true),
+        biome
+            .and_then(|sample| sample.water_tint)
+            .unwrap_or_else(|| palette.surface_block_color(state.name.as_str(), biome_id, true)),
         WATER_ALPHA,
     );
     if water_color_is_washed_out(color) {

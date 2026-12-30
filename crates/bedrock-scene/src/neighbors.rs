@@ -10,6 +10,63 @@ pub(super) fn snow_side(normal: [i32; 3]) -> u8 {
     }
 }
 
+pub(super) fn detail_side(normal: [i32; 3]) -> u8 {
+    match normal {
+        [0, 1, 0] => 16,
+        [0, -1, 0] => 32,
+        _ => snow_side(normal),
+    }
+}
+
+// Only an entire face on the cell plane can touch the adjacent block.
+// Inset model faces sample light inside their own cell.
+pub(super) fn detail_neighbor(face: &Face, key: BlockKey) -> [i32; 3] {
+    let normal = face.normal;
+    let Some(axis) = normal.iter().position(|&n| n != 0) else {
+        return [0; 3];
+    };
+    let plane = f64::from([key.x, key.y, key.z][axis]) + f64::from(normal[axis] > 0);
+    if face.corners.iter().all(|p| (p[axis] - plane).abs() < 1e-6) {
+        normal
+    } else {
+        [0; 3]
+    }
+}
+
+pub(super) fn contact_bit(face: &Face, key: BlockKey, delta: [i32; 3]) -> u16 {
+    // A two-sided post cap has a second quad with reversed winding.
+    // Both touch the same cell plane, even though their normals disagree.
+    let mut side = delta;
+    if side == [0; 3] && face.normal[1] != 0 {
+        let y = f64::from(key.y);
+        if face.corners.iter().all(|p| p[1] == y || p[1] == y + 1.0)
+            && face.corners.iter().all(|p| p[1] == face.corners[0][1])
+        {
+            side[1] = if face.corners[0][1] == y { -1 } else { 1 };
+        }
+    }
+    if side[1] != 0 {
+        let shift = if side[1] > 0 { 6 } else { 10 };
+        for p in face.corners {
+            let x = p[0] - f64::from(key.x);
+            let z = p[2] - f64::from(key.z);
+            if x > 0.5625 {
+                return 1 << shift;
+            }
+            if x < 0.4375 {
+                return 2 << shift;
+            }
+            if z > 0.5625 {
+                return 4 << shift;
+            }
+            if z < 0.4375 {
+                return 8 << shift;
+            }
+        }
+    }
+    u16::from(detail_side(side))
+}
+
 impl SceneBuilder {
     // The shorter slab has no exposed side. Equal slabs suppress both
     // coincident faces, including across a retained column boundary.
@@ -36,35 +93,44 @@ impl SceneBuilder {
         mask
     }
 
+    fn transparent_material(&self, key: BlockKey) -> Option<&str> {
+        let column = ChunkKey::from_block(key);
+        let materials = if let Some(blocks) = self.block_chunks.get(&column) {
+            &blocks.transparent_materials
+        } else {
+            &self.boundary_chunks.get(&column)?.transparent_materials
+        };
+        materials.get(&key).map(AsRef::as_ref)
+    }
 
-    pub(super) fn is_glass_detail_face_hidden(&self, face: &Face) -> bool {
-        // Glass detail faces are transparent; cull when the neighbor cell is opaque OR a solid
-        // glass block. JE pane templates mark their end faces `cullface`, so a pane touching a
-        // full glass block drops the 2 px rim end instead of drawing a stub against the glass.
-        // A pane neighbour is not a full cube, but two joined panes continue the same wall —
-        // the end caps between them are internal, so they cull too (vanilla merges the run).
-        let mut min = [f64::INFINITY; 3];
-        for corner in &face.corners {
-            for (axis, value) in corner.iter().enumerate() {
-                min[axis] = min[axis].min(*value);
+    // Four horizontal ends, followed by the post and four arms on each cap.
+    // Keep different dyes and different transmissive media separate.
+    pub(super) fn hidden_glass_sides(&self, key: BlockKey, material: &str) -> u16 {
+        let mut mask = 0;
+        let pane = material.strip_suffix("_pane");
+        let solid = pane.unwrap_or(material);
+        for face in FACE_DEFINITIONS {
+            let neighbor = key.neighbor(face);
+            let other = self.transparent_material(neighbor);
+            let side = u16::from(detail_side(face.normal));
+            let shift = if face.normal[1] > 0 { 6 } else { 10 };
+            if other == Some(solid) || self.opaque_neighbor_hides_transparent(neighbor) {
+                mask |= side;
+                if face.normal[1] != 0 {
+                    mask |= 15 << shift;
+                }
+            } else if pane.is_some() && other == Some(material) {
+                mask |= side;
+                if face.normal[1] != 0 {
+                    for direction in CardinalDirection::ALL {
+                        if self.pane_neighbor_connects(neighbor, direction) {
+                            mask |= u16::from(snow_side(direction.normal())) << shift;
+                        }
+                    }
+                }
             }
         }
-        let normal = face.normal;
-        let block = BlockKey {
-            x: (min[0] - f64::from(normal[0]) * 0.5).floor() as i32,
-            y: (min[1] - f64::from(normal[1]) * 0.5).floor() as i32,
-            z: (min[2] - f64::from(normal[2]) * 0.5).floor() as i32,
-        };
-        let neighbor = BlockKey {
-            x: block.x + normal[0],
-            y: block.y + normal[1],
-            z: block.z + normal[2],
-        };
-        matches!(
-            self.block_class_at(neighbor),
-            Some(BlockClass::TransparentGlass)
-        ) || self.connection_kind_at(neighbor) == Some(ConnectionKind::Pane)
-            || self.opaque_neighbor_hides_transparent(neighbor)
+        mask
     }
 
     /// Whether a full opaque-classified neighbor really hides a transparent
@@ -78,14 +144,6 @@ impl SceneBuilder {
     pub(super) fn is_opaque_neighbor(&self, block: BlockKey, face: FaceDefinition) -> bool {
         let neighbor = block.neighbor(face);
         self.block_class_at(neighbor) == Some(BlockClass::Opaque)
-    }
-
-    pub(super) fn is_glass_neighbor(&self, block: BlockKey, face: FaceDefinition) -> bool {
-        let neighbor = block.neighbor(face);
-        matches!(
-            self.block_class_at(neighbor),
-            Some(BlockClass::TransparentGlass)
-        ) || self.opaque_neighbor_hides_transparent(neighbor)
     }
 
     /// Whether a cell holds the given liquid, either as the primary block or
@@ -159,20 +217,30 @@ impl SceneBuilder {
         face: FaceDefinition,
         fluid: BlockClass,
     ) -> Option<f32> {
-        let neighbour = block.key.neighbor(face);
+        let surface = self.fluid_surface_height(block.key, block.height, fluid);
+        self.fluid_face_bottom_at(block.key, face, fluid, surface)
+    }
+
+    pub(super) fn fluid_face_bottom_at(
+        &self,
+        key: BlockKey,
+        face: FaceDefinition,
+        fluid: BlockClass,
+        surface: f32,
+    ) -> Option<f32> {
+        let neighbour = key.neighbor(face);
         // A horizontal face at a not-yet-loaded Chunk seam has no proof of
         // adjacent air. Defer its liquid wall rather than producing a full
         // height blue curtain against unknown world data. The normal neighbor
         // reconciliation rebuilds this face after the adjacent Chunk arrives.
         let neighbour_column = ChunkKey::from_block(neighbour);
         if face.normal[1] == 0
-            && neighbour_column != ChunkKey::from_block(block.key)
+            && neighbour_column != ChunkKey::from_block(key)
             && !self.block_chunks.contains_key(&neighbour_column)
             && !self.boundary_chunks.contains_key(&neighbour_column)
         {
             return None;
         }
-        let surface = self.fluid_surface_height(block.key, block.height, fluid);
         // Same fluid wins over every occlusion class: a neighbouring cell that
         // carries the same liquid (waterlogging included) is part of this body.
         if self.fluid_cell_has(neighbour, fluid) {

@@ -163,7 +163,7 @@ impl SceneBuilder {
                     *pos,
                     hidden,
                 );
-                self.push_stream_detail_faces(blocks, &mut faces, *pos, hidden);
+                self.push_stream_detail_faces(blocks, &mut faces, *pos, hidden, None);
                 self.push_stream_fluid_faces(blocks, &mut faces, *pos, hidden);
                 (!faces.is_empty()).then_some(ChunkFaces {
                     pos: ChunkPos {
@@ -215,8 +215,9 @@ impl SceneBuilder {
             if section_is_hidden_with_face_halo(hidden, pos, block.key.y) {
                 continue;
             }
+            let hidden = self.hidden_glass_sides(block.key, &block.material);
             for face in FACE_DEFINITIONS {
-                if self.is_glass_neighbor(block.key, face) {
+                if hidden & u16::from(super::neighbors::detail_side(face.normal)) != 0 {
                     continue;
                 }
                 faces.push(stream_cube_face(
@@ -236,6 +237,7 @@ impl SceneBuilder {
         output: &mut Vec<StreamFace>,
         pos: ChunkPos,
         hidden: &BTreeSet<(ChunkPos, i32)>,
+        surface_floor: Option<i32>,
     ) {
         let mut faces = Vec::new();
         // Neighbor-derived models (fences, panes, walls, stairs, redstone)
@@ -249,6 +251,12 @@ impl SceneBuilder {
             (&blocks.glass_detail_blocks, StreamPass::DetailGlass),
         ] {
             for block in detail_blocks {
+                if surface_floor.is_some_and(|floor| {
+                    block.key.y < floor
+                        || is_small_plant(&block.normalized_name)
+                }) {
+                    continue;
+                }
                 // Do not resolve neighbor-dependent models or tessellate
                 // vertices for an unreachable/offscreen Section. Detail
                 // meshes can overhang their cell, so retain two blocks of
@@ -274,7 +282,12 @@ impl SceneBuilder {
                 } else {
                     &block.shape
                 };
-                let hidden_sides = self.hidden_snow_sides(block);
+                let glass = pass == StreamPass::DetailGlass;
+                let hidden_sides = if glass {
+                    self.hidden_glass_sides(block.key, &block.material)
+                } else {
+                    u16::from(self.hidden_snow_sides(block))
+                };
                 push_detail_block_faces(block, block.key, shape, &mut faces);
                 // Vanilla plants and redstone dust render without directional shading.
                 let unshaded = block.normalized_name.ends_with("redstone_wire")
@@ -283,47 +296,27 @@ impl SceneBuilder {
                     if unshaded {
                         face.shade = 1.0;
                     }
-                    if hidden_sides & super::neighbors::snow_side(face.normal) != 0 {
+                    let delta = super::neighbors::detail_neighbor(&face, block.key);
+                    if hidden_sides != 0
+                        && hidden_sides & super::neighbors::contact_bit(&face, block.key, delta)
+                            != 0
+                    {
                         continue;
                     }
-                    if pass == StreamPass::DetailGlass && self.is_glass_detail_face_hidden(&face) {
-                        continue;
-                    }
-                    if self.detail_face_hidden_by_opaque(&face) {
+                    if !glass
+                        && delta != [0; 3]
+                        && self.opaque_neighbor_hides_transparent(BlockKey {
+                            x: block.key.x + delta[0],
+                            y: block.key.y + delta[1],
+                            z: block.key.z + delta[2],
+                        })
+                    {
                         continue;
                     }
                     output.push(stream_face_from_preview(face, pass));
                 }
             }
         }
-    }
-
-    /// Culls detail faces that lie on a cell boundary against a full opaque neighbor.
-    ///
-    /// Walls and fences emit faces on their cell boundary; when the neighboring cell is a solid
-    /// block those faces are hidden, and keeping them z-fights with the neighbor's own face.
-    pub(super) fn detail_face_hidden_by_opaque(&self, face: &Face) -> bool {
-        let normal = face.normal;
-        if normal == [0, 0, 0] {
-            return false;
-        }
-        let mut min = [f64::INFINITY; 3];
-        for corner in &face.corners {
-            for (axis, value) in corner.iter().enumerate() {
-                min[axis] = min[axis].min(*value);
-            }
-        }
-        let block = BlockKey {
-            x: (min[0] - f64::from(normal[0]) * 0.5).floor() as i32,
-            y: (min[1] - f64::from(normal[1]) * 0.5).floor() as i32,
-            z: (min[2] - f64::from(normal[2]) * 0.5).floor() as i32,
-        };
-        let neighbor = BlockKey {
-            x: block.x + normal[0],
-            y: block.y + normal[1],
-            z: block.z + normal[2],
-        };
-        self.opaque_neighbor_hides_transparent(neighbor)
     }
 
     pub(super) fn push_stream_fluid_faces(
@@ -384,6 +377,15 @@ pub(super) fn section_is_hidden_with_face_halo(
     .all(|y| hidden.contains(&(pos, y.div_euclid(64))))
 }
 pub(super) fn is_unshaded_detail(name: &str) -> bool {
+    // Directional shading makes emissive fire textures look boxed.
+    is_small_plant(name)
+        || matches!(
+            name.strip_prefix("minecraft:").unwrap_or(name),
+            "fire" | "soul_fire"
+        )
+}
+
+fn is_small_plant(name: &str) -> bool {
     let name = name.strip_prefix("minecraft:").unwrap_or(name);
     name.contains("grass")
         || name.contains("fern")
@@ -397,9 +399,6 @@ pub(super) fn is_unshaded_detail(name: &str) -> bool {
         || name.contains("sapling")
         || name.contains("wheat")
         || name.contains("crop")
-        // Fire is emissive; directional face shading makes the flame texture look boxed.
-        || name == "fire"
-        || name == "soul_fire"
 }
 
 pub use super::gpu_cubes::GpuCubeBand;

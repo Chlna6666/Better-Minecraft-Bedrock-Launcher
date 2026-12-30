@@ -12,6 +12,7 @@ pub(super) struct BiomeSample {
     pub(super) foliage_tint: Option<RgbaColor>,
     /// Biome dry-foliage tint (leaf litter, dry grass) averaged the same way.
     pub(super) dry_foliage_tint: Option<RgbaColor>,
+    pub(super) water_tint: Option<RgbaColor>,
 }
 
 impl BiomeSample {
@@ -22,6 +23,7 @@ impl BiomeSample {
             grass_tint: None,
             foliage_tint: None,
             dry_foliage_tint: None,
+            water_tint: None,
         }
     }
 }
@@ -75,16 +77,47 @@ pub struct BiomeBlendField {
     columns: FxHashMap<(i32, i32), BiomeTints>,
 }
 
-/// The three biome tint channels Bedrock averages over a block and its eight neighbors.
+/// The biome tint channels Bedrock averages over a block and its eight neighbors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BiomeTints {
     pub grass: RgbaColor,
     pub foliage: RgbaColor,
     pub dry_foliage: RgbaColor,
+    pub water: RgbaColor,
+}
+
+/// Only the perimeter can contribute to a neighbouring chunk's 3x3 kernel.
+#[derive(Clone)]
+pub struct BiomeBorder(Arc<[(u8, Option<u32>, Option<RgbaColor>)]>);
+
+impl BiomeBorder {
+    pub fn from_chunk(chunk: &ChunkData) -> Self {
+        Self(
+            biome_columns(chunk)
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, sample)| {
+                    let sample = sample?;
+                    (i < 16 || i >= 240 || matches!(i % 16, 0 | 15)).then_some((
+                        i as u8,
+                        sample.biome_id,
+                        sample.legacy_color,
+                    ))
+                })
+                .collect(),
+        )
+    }
 }
 
 impl BiomeBlendField {
     pub fn from_chunks(chunks: &[ChunkData]) -> Self {
+        Self::with_borders(chunks, std::iter::empty())
+    }
+
+    pub fn with_borders(
+        chunks: &[ChunkData],
+        borders: impl IntoIterator<Item = (ChunkPos, BiomeBorder)>,
+    ) -> Self {
         let palette = RenderPalette::builtin_shared();
         let mut samples = FxHashMap::with_capacity_and_hasher(
             chunks.len().saturating_mul(256),
@@ -116,16 +149,19 @@ impl BiomeBlendField {
             // Legacy saves only carry one biome colour; use it for every channel. Otherwise the
             // palette resolves each channel and falls back to its built-in default when the
             // biome has no entry, so a block outside any biome still gets a sensible colour.
+            let water = palette.surface_block_color("minecraft:water", sample.biome_id, true);
             let tint = if let Some(legacy) = sample.legacy_color
                 && !color_is_washed_out(legacy)
             {
                 BiomeTints {
+                    water,
                     grass: legacy,
                     foliage: legacy,
                     dry_foliage: legacy,
                 }
             } else {
                 BiomeTints {
+                    water,
                     grass: palette.biome_grass_color(sample.biome_id),
                     foliage: palette.biome_foliage_color(sample.biome_id),
                     dry_foliage: palette
@@ -136,13 +172,27 @@ impl BiomeBlendField {
             tint_cache.insert(key, tint);
             tint
         };
-        let tints = samples
+        let mut tints = samples
             .iter()
             .map(|(&pos, sample)| (pos, tint_of(sample)))
             .collect::<FxHashMap<_, _>>();
         let mut columns = FxHashMap::with_capacity_and_hasher(tints.len(), Default::default());
-        for (&(x, z), &own) in &tints {
-            let mut sums = [[0_u32; 3]; 3];
+        for (pos, border) in borders {
+            for &(index, biome_id, legacy_color) in border.0.iter() {
+                let x = pos.x.saturating_mul(16) + i32::from(index % 16);
+                let z = pos.z.saturating_mul(16) + i32::from(index / 16);
+                tints.entry((x, z)).or_insert_with(|| {
+                    tint_of(&BiomeSample {
+                        biome_id,
+                        legacy_color,
+                        ..BiomeSample::empty()
+                    })
+                });
+            }
+        }
+        for &(x, z) in samples.keys() {
+            let own = tints[&(x, z)];
+            let mut sums = [[0_u32; 3]; 4];
             for dz in -1..=1 {
                 for dx in -1..=1 {
                     let tint = tints.get(&(x + dx, z + dz)).copied().unwrap_or(own);
@@ -150,6 +200,7 @@ impl BiomeBlendField {
                         tint.grass.to_array(),
                         tint.foliage.to_array(),
                         tint.dry_foliage.to_array(),
+                        tint.water.to_array(),
                     ]
                     .into_iter()
                     .enumerate()
@@ -174,6 +225,7 @@ impl BiomeBlendField {
                     grass: average(sums[0]),
                     foliage: average(sums[1]),
                     dry_foliage: average(sums[2]),
+                    water: average(sums[3]),
                 },
             );
         }
@@ -278,6 +330,7 @@ pub(super) fn block_biome_sample(
     sample.grass_tint = Some(tints.grass);
     sample.foliage_tint = Some(tints.foliage);
     sample.dry_foliage_tint = Some(tints.dry_foliage);
+    sample.water_tint = Some(tints.water);
     Some(sample)
 }
 

@@ -196,6 +196,23 @@ fn map_viewer_preview_3d_biome_blend_averages_the_eight_neighbors() {
             .expect("dry foliage tint")
     };
     assert_eq!(border.dry_foliage, average(dry(1), dry(21)));
+    let water = |id| palette.surface_block_color("minecraft:water", Some(id), true);
+    assert_eq!(border.water, average(water(1), water(21)));
+    for (chunk, neighbor, x) in [
+        (test_biome_chunk(0, 1), test_biome_chunk(1, 21), 15),
+        (test_biome_chunk(1, 21), test_biome_chunk(0, 1), 16),
+    ] {
+        let split = BiomeBlendField::with_borders(
+            &[chunk],
+            [(
+                neighbor.pos,
+                crate::biome::BiomeBorder::from_chunk(&neighbor),
+            )],
+        );
+        for z in 0..16 {
+            assert_eq!(split.tints(x, z), field.tints(x, z));
+        }
+    }
     assert_eq!(
         field.tints(4, 8).expect("interior column").grass,
         palette.biome_grass_color(Some(1))

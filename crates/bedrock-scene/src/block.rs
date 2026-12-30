@@ -157,6 +157,9 @@ pub(super) fn block_class(name: &str) -> BlockClass {
     if is_translucent_ice(normalized) {
         return BlockClass::TransparentGlass;
     }
+    if matches!(normalized, "slime" | "honey_block") {
+        return BlockClass::DetailGlass;
+    }
     if is_glass_block(normalized) {
         if is_detail_shape_block(normalized) {
             return BlockClass::DetailGlass;

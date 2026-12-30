@@ -51,6 +51,133 @@ fn full_cube_detail_states_emit_faces_in_cpu_and_gpu_streams() {
 }
 
 #[test]
+fn transparent_contacts_match_across_retained_boundaries() {
+    let palette = RenderPalette::default();
+    for (left, right, expected) in [
+        ("glass", "glass", 5),
+        ("glass", "red_stained_glass", 6),
+        ("red_stained_glass", "red_stained_glass", 5),
+        ("red_stained_glass", "blue_stained_glass", 6),
+        ("red_stained_glass_pane", "red_stained_glass", 0),
+        ("glass", "glass_pane", 6),
+        ("glass", "slime", 6),
+        ("slime", "slime", 11),
+        ("slime", "honey_block", 12),
+        ("glass_pane", "glass_pane", 0),
+        ("glass_pane", "glass", 0),
+    ] {
+        let mut builder = SceneBuilder::new_stream(SlimeChunkBounds {
+            dimension: bedrock_world::Dimension::Overworld,
+            min_chunk_x: 0,
+            max_chunk_x: 1,
+            min_chunk_z: 0,
+            max_chunk_z: 0,
+        });
+        let pos = ChunkPos {
+            x: 0,
+            z: 0,
+            dimension: bedrock_world::Dimension::Overworld,
+        };
+        for (x, name) in [(15, left), (16, right)] {
+            let mut blocks = ChunkBlocks::default();
+            push_structure_block(
+                BlockKey { x, y: 1, z: 1 },
+                Some(&test_block_state(&format!("minecraft:{name}"))),
+                None,
+                &palette,
+                &mut blocks,
+            )
+            .unwrap();
+            if x == 15 {
+                builder.insert_stream_chunk(pos, blocks);
+            } else {
+                builder.insert_stream_boundary(
+                    ChunkPos { x: 1, ..pos },
+                    Arc::new(blocks.boundary_snapshot()),
+                );
+            }
+        }
+        let cpu = builder.build_stream_faces(&[pos], StreamFaceOptions::default());
+        let gpu = builder.gpu_cube_bands(pos, None).unwrap();
+        let faces = cpu.iter().flat_map(|c| &c.faces).collect::<Vec<_>>();
+        assert!(!faces.is_empty(), "{left}/{right}");
+        assert_eq!(
+            faces.len(),
+            gpu.iter().map(|b| b.faces.len()).sum::<usize>(),
+            "{left}/{right}"
+        );
+        if expected != 0 {
+            assert_eq!(faces.len(), expected, "{left}/{right}");
+        } else {
+            assert!(
+                !faces.iter().any(|f| f.corners.iter().all(|v| v[0] == 16.)),
+                "{left}/{right}"
+            );
+            assert!(
+                !gpu.iter()
+                    .flat_map(|b| &b.faces)
+                    .any(|f| f.corners.iter().all(|v| v[0] == 1.))
+            );
+        }
+    }
+}
+
+#[test]
+fn stacked_panes_keep_only_the_exposed_arm_caps() {
+    let palette = RenderPalette::default();
+    let pos = ChunkPos {
+        x: 0,
+        z: 0,
+        dimension: bedrock_world::Dimension::Overworld,
+    };
+    let mut blocks = ChunkBlocks::default();
+    for (x, y, z) in [
+        (1, 1, 1),
+        (1, 2, 1),
+        (2, 1, 1),
+        (1, 2, 2),
+        // The west arm overlaps vertically. East and south do not.
+        (0, 1, 1),
+        (0, 2, 1),
+    ] {
+        push_structure_block(
+            BlockKey { x, y, z },
+            Some(&test_block_state("minecraft:glass_pane")),
+            None,
+            &palette,
+            &mut blocks,
+        )
+        .unwrap();
+    }
+    let mut builder = SceneBuilder::new_stream(SlimeChunkBounds {
+        dimension: pos.dimension,
+        min_chunk_x: 0,
+        max_chunk_x: 0,
+        min_chunk_z: 0,
+        max_chunk_z: 0,
+    });
+    builder.insert_stream_chunk(pos, blocks);
+    let cpu = builder.build_stream_faces(&[pos], StreamFaceOptions::default());
+    let caps = cpu[0]
+        .faces
+        .iter()
+        .filter(|face| {
+            face.corners
+                .iter()
+                .all(|p| p[1] == 2. && p[0] < 2.01 && p[2] < 2.01)
+        })
+        .count();
+    assert_eq!(caps, 2, "only the east and south arms remain exposed");
+    let gpu = builder.gpu_cube_bands(pos, None).unwrap();
+    let count = gpu
+        .iter()
+        .flat_map(|b| &b.instances)
+        .map(|instance| instance.faces.len())
+        .sum::<usize>();
+    assert_eq!(count, cpu[0].faces.len());
+}
+
+#[test]
 fn snow_layer_hides_internal_faces_across_stream_boundaries() {
     let make = |xs: &[u8]| {
         let mut indices = vec![0u16; 4096];
@@ -305,6 +432,17 @@ fn streamed_faces_stay_in_their_chunk_after_cross_chunk_culling() {
         assert_eq!(chunk.pos, pos);
         assert_eq!(chunk.faces.len(), 5);
     }
+    let surface = builder.build_stream_surface_faces(&positions, &BTreeSet::new());
+    assert_eq!(surface.len(), 2);
+    for chunk in surface {
+        assert_eq!(chunk.faces.len(), 5);
+        assert!(
+            !chunk
+                .faces
+                .iter()
+                .any(|f| f.corners.iter().all(|v| v[0] == 0.))
+        );
+    }
     let coarse = builder.build_stream_lod_faces(&positions, 4);
     assert_eq!(coarse.len(), 2);
     for (chunk, pos) in coarse.iter().zip(positions) {
@@ -340,6 +478,105 @@ fn streamed_faces_stay_in_their_chunk_after_cross_chunk_culling() {
         builder.build_stream_lod_faces(&[target], 4)[0].faces.len(),
         5
     );
+}
+
+#[test]
+fn surface_preserves_ground_under_water_and_open_shaft() {
+    let dimension = bedrock_world::Dimension::Overworld;
+    let pos = ChunkPos {
+        x: -1,
+        z: 0,
+        dimension,
+    };
+    let palette = RenderPalette::default();
+    let mut builder = SceneBuilder::new_stream(SlimeChunkBounds {
+        dimension,
+        min_chunk_x: -1,
+        max_chunk_x: -1,
+        min_chunk_z: 0,
+        max_chunk_z: 0,
+    });
+    for (shaft, roof) in [(false, false), (true, false), (false, true)] {
+        let mut blocks = ChunkBlocks::default();
+        for x in -16..0 {
+            for z in 0..16 {
+                if roof {
+                    push_structure_block(
+                        BlockKey { x, y: 84, z },
+                        Some(&test_block_state("minecraft:stone")),
+                        None,
+                        &palette,
+                        &mut blocks,
+                    )
+                    .unwrap();
+                }
+                for (y, name) in [(32, "stone"), (61, "sand"), (62, "water")] {
+                    if shaft && x == -5 && z == 7 && y > 32 {
+                        continue;
+                    }
+                    push_structure_block(
+                        BlockKey { x, y, z },
+                        Some(&test_block_state(&format!("minecraft:{name}"))),
+                        None,
+                        &palette,
+                        &mut blocks,
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        builder.insert_stream_chunk(pos, blocks);
+        let output = builder.build_stream_surface_faces(&[pos], &BTreeSet::new());
+        let tops: Vec<_> = output[0]
+            .faces
+            .iter()
+            .filter(|f| f.normal == [0, 1, 0])
+            .collect();
+        assert_eq!(tops.iter().any(|f| f.corners[0][1] == 33.), shaft);
+        if !shaft {
+            assert_eq!(tops.len(), if roof { 3 } else { 2 });
+            assert_eq!(tops.iter().any(|f| f.corners[0][1] == 85.), roof);
+            assert!(tops.iter().any(|f| f.corners[0][1] == 62.));
+            assert!(
+                tops.iter().any(|f| f.pass == StreamPass::Water
+                    && (f.corners[0][1] - 62. - 8. / 9.).abs() < 0.0001)
+            );
+            assert!(tops.iter().all(|f| f.uv.unwrap()[2] == [16., 16.]));
+        }
+    }
+}
+
+#[test]
+fn surface_cliff_reaches_the_cached_neighbor_below_the_cutoff() {
+    let dimension = bedrock_world::Dimension::Overworld;
+    let pos = ChunkPos { x: -1, z: 0, dimension };
+    let mut builder = SceneBuilder::new_stream(SlimeChunkBounds {
+        dimension,
+        min_chunk_x: -1,
+        max_chunk_x: 0,
+        min_chunk_z: 0,
+        max_chunk_z: 0,
+    });
+    let palette = RenderPalette::default();
+    let stone = test_block_state("minecraft:stone");
+    let mut high = ChunkBlocks::default();
+    let mut low = ChunkBlocks::default();
+    for z in 0..16 {
+        for x in -16..0 {
+            for y in 55..=64 {
+                push_structure_block(BlockKey { x, y, z }, Some(&stone), None, &palette, &mut high)
+                    .unwrap();
+            }
+        }
+        push_structure_block(BlockKey { x: 0, y: 55, z }, Some(&stone), None, &palette, &mut low)
+            .unwrap();
+    }
+    builder.insert_stream_chunk(pos, high);
+    builder.insert_stream_boundary(ChunkPos { x: 0, ..pos }, Arc::new(low.boundary_snapshot()));
+    let output = builder.build_stream_surface_faces(&[pos], &BTreeSet::new());
+    let wall = output[0].faces.iter().filter(|face| face.normal == [1, 0, 0]);
+    let bottom = wall.flat_map(|face| face.corners).map(|v| v[1]).reduce(f64::min);
+    assert_eq!(bottom, Some(56.));
 }
 
 #[test]
