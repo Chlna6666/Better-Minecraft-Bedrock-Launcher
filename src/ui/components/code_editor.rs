@@ -1,3 +1,5 @@
+use super::caret::CaretMotion;
+use super::text_selection::{composition_selection, utf8_offset_for_utf16};
 use crate::ui::theme::ThemeColors;
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, DecorationRun, Element, ElementId,
@@ -175,6 +177,7 @@ pub struct CodeEditorState {
     last_line_height: Pixels,
     last_gutter_width: Pixels,
     is_selecting: bool,
+    caret_motion: CaretMotion,
     cursor_generation: u64,
     preferred_x: Option<Pixels>,
     undo_stack: Vec<EditSnapshot>,
@@ -247,6 +250,7 @@ impl CodeEditorState {
             last_line_height: px(20.0),
             last_gutter_width: px(0.0),
             is_selecting: false,
+            caret_motion: CaretMotion::default(),
             cursor_generation: 0,
             preferred_x: None,
             undo_stack: Vec::new(),
@@ -293,6 +297,7 @@ impl CodeEditorState {
     pub fn set_value(&mut self, value: impl Into<SharedString>, cx: &mut Context<Self>) {
         let value = value.into();
         let end = value.len();
+        self.caret_motion.reset();
         self.value = value;
         self.selected_range = end..end;
         self.selection_reversed = false;
@@ -805,6 +810,19 @@ impl CodeEditorState {
 
     fn bounds_for_utf8_range(&self, range: &Range<usize>) -> Option<Bounds<Pixels>> {
         let start = self.position_for_offset(range.start)?;
+        if range.is_empty() {
+            // A newly opened/replaced document may deliberately display its
+            // first page while the logical insertion point is further down.
+            // Don't give the native IME an off-screen rectangle that would be
+            // clamped to an unrelated edge of the launcher. The first edit or
+            // composition reveals the real caret and publishes its new bounds.
+            let viewport = editor_text_bounds(
+                Bounds::new(self.last_bounds?.origin, self.viewport_size),
+                self.last_gutter_width,
+            );
+            let caret = Bounds::new(start, size(px(1.0), self.last_line_height));
+            return caret.intersects(&viewport).then(|| caret.intersect(&viewport));
+        }
         let end = self.position_for_offset(range.end)?;
         if start.y == end.y {
             return Some(Bounds::from_corners(
@@ -1755,6 +1773,12 @@ impl Element for EditorElement {
 
         let viewport = Bounds::new(bounds.origin, editor.viewport_size);
         let text_bounds = if plain { viewport } else { editor_text_bounds(viewport, prepaint.gutter_width) };
+        let translation = editor.caret_motion.apply(
+            &mut prepaint.cursor,
+            text_bounds,
+            prepaint.cursor_generation,
+            window,
+        );
         window.with_content_mask(Some(ContentMask::new(viewport)), |window| {
             for (index, number) in &prepaint.line_numbers {
                 let origin_y = content_y + prepaint.line_height * *index as f32;
@@ -1813,8 +1837,10 @@ impl Element for EditorElement {
             }
             if let Some(cursor) = prepaint.cursor.take() {
                 window.with_global_id(ElementId::View(self.editor.entity_id()), |_, window| {
-                    window.paint_blinking_quad(("editor-caret", prepaint.cursor_generation),
-                        cursor, CURSOR_BLINK_HALF_PERIOD);
+                    window.paint_blinking_quad_with_translation(
+                        ("editor-caret", prepaint.cursor_generation),
+                        cursor, CURSOR_BLINK_HALF_PERIOD, translation,
+                    );
                 });
             }
         });
@@ -2382,30 +2408,6 @@ fn thumb_span(track: Pixels, viewport: Pixels, max_scroll: Pixels, scroll: Pixel
     let length = (track * ratio).max(px(SCROLLBAR_MIN_THUMB).min(track * 0.5)).min(track);
     let origin = (track - length) * (scroll / max_scroll).clamp(0., 1.);
     (origin, length)
-}
-
-fn utf8_offset_for_utf16(text: &str, offset: usize) -> usize {
-    let mut units = 0;
-    for (i, ch) in text.char_indices() {
-        if units >= offset {
-            return i;
-        }
-        units += ch.len_utf16();
-    }
-    text.len()
-}
-
-// The IME specifies a UTF-16 selection relative to the new preedit string,
-// not relative to the start of the document.
-fn composition_selection(start: usize, preedit: &str, selection: Option<Range<usize>>) -> Range<usize> {
-    if let Some(range) = selection {
-        let first = start + utf8_offset_for_utf16(preedit, range.start);
-        let last = start + utf8_offset_for_utf16(preedit, range.end);
-        first.min(last)..first.max(last)
-    } else {
-        let end = start + preedit.len();
-        end..end
-    }
 }
 
 fn clamp_scroll_offset(
@@ -3093,6 +3095,53 @@ fn append_line_decorations(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn ime_geometry_waits_for_hidden_document_caret_to_be_revealed(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+
+        struct EditorFixture(Entity<CodeEditorState>);
+        impl gpui::Render for EditorFixture {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(
+                    CodeEditor::new(&self.0, &ThemeColors::new(0., None))
+                        .w(px(350.))
+                        .h(px(160.)),
+                )
+            }
+        }
+
+        let (fixture, visual) = cx.add_window_view(|_, cx| {
+            EditorFixture(cx.new(|cx| {
+                let mut state = CodeEditorState::new(cx);
+                state.set_value("line\n".repeat(80), cx);
+                state
+            }))
+        });
+        let editor = visual.update(|window, cx| {
+            let editor = fixture.read(cx).0.clone();
+            let state = editor.read(cx);
+            assert_eq!(state.scroll_offset.y, px(0.));
+            assert!(
+                state.bounds_for_utf8_range(&(state.cursor_offset()..state.cursor_offset())).is_none(),
+            );
+            state.focus_handle.clone().focus(window, cx);
+            editor
+        });
+        visual.update(|window, cx| {
+            editor.update(cx, |state, cx| {
+                state.replace_and_mark_text_in_range(None, "ni", Some(2..2), window, cx);
+            });
+        });
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            let state = editor.read(cx);
+            assert!(state.scroll_offset.y > px(0.));
+            assert!(
+                state.bounds_for_utf8_range(&(state.cursor_offset()..state.cursor_offset())).is_some(),
+            );
+        });
+    }
 
     #[test]
     fn line_geometry_reuse_matches_shifted_suffix_and_folded_text() {

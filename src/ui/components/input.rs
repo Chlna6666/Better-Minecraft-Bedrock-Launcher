@@ -1,3 +1,5 @@
+use super::caret::CaretMotion;
+use super::text_selection::{composition_selection, utf8_offset_for_utf16 as offset_from_utf16};
 use crate::ui::state::theme::ThemeState;
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, Element, ElementId,
@@ -167,6 +169,7 @@ pub struct InputState {
     horizontal_offset: Pixels,
     idle_projection: Option<IdleProjection>,
     is_selecting: bool,
+    caret_motion: CaretMotion,
     cursor_blink_generation: u64,
     cursor_blink_started: Instant,
     cursor_blink_fallback: Option<gpui::Task<()>>,
@@ -194,6 +197,7 @@ impl InputState {
         });
         let blur_subscription = cx.on_blur(&focus_handle, window, |this, _, cx| {
             this.is_selecting = false;
+            this.caret_motion.reset();
             this.reset_cursor_blink();
             cx.emit(InputEvent::Blur);
             cx.notify();
@@ -218,6 +222,7 @@ impl InputState {
             horizontal_offset: px(0.),
             idle_projection: None,
             is_selecting: false,
+            caret_motion: CaretMotion::default(),
             cursor_blink_generation: 0,
             cursor_blink_started: Instant::now(),
             cursor_blink_fallback: None,
@@ -798,11 +803,7 @@ impl EntityInputHandler for InputState {
         let next_value = self.build_replaced_value(&range, new_text);
         let next_marked_range =
             (!new_text.is_empty()).then_some(range.start..range.start + new_text.len());
-        let next_selected_range = new_selected_range_utf16
-            .as_ref()
-            .map(|value| self.range_from_utf16(value))
-            .map(|selected| selected.start + range.start..selected.end + range.start)
-            .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
+        let next_selected_range = composition_selection(range.start, new_text, new_selected_range_utf16);
         if self.value == next_value
             && self.selected_range == next_selected_range
             && !self.selection_reversed
@@ -932,19 +933,6 @@ fn next_word_boundary(value: &str, offset: usize) -> usize {
         }
     }
     boundary
-}
-
-fn offset_from_utf16(value: &str, offset: usize) -> usize {
-    let mut utf8_offset = 0;
-    let mut utf16_count = 0;
-    for character in value.chars() {
-        if utf16_count >= offset {
-            break;
-        }
-        utf16_count += character.len_utf16();
-        utf8_offset += character.len_utf8();
-    }
-    utf8_offset
 }
 
 fn offset_to_utf16(value: &str, offset: usize) -> usize {
@@ -1304,8 +1292,14 @@ impl Element for TextElement {
             .take()
             .expect("input line layout should exist");
         let layout_changed = prepaint.layout_changed;
+        let input = self.input.read(cx);
+        let translation = input.caret_motion.apply(
+            &mut prepaint.cursor,
+            text_bounds,
+            prepaint.cursor_generation,
+            window,
+        );
         let geometry_changed = {
-            let input = self.input.read(cx);
             input.last_bounds != Some(text_bounds)
                 || input.horizontal_offset != prepaint.horizontal_offset
                 || input.idle_projection.as_ref().map(|projection| (projection.width, projection.prefix_len))
@@ -1329,8 +1323,10 @@ impl Element for TextElement {
                         self.input.update(cx, |state, _| state.cursor_blink_fallback = None);
                     }
                     window.with_global_id(ElementId::View(self.input.entity_id()), |_, window| {
-                        window.paint_blinking_quad(("input-caret", prepaint.cursor_generation),
-                            cursor, CURSOR_BLINK_HALF_PERIOD);
+                        window.paint_blinking_quad_with_translation(
+                            ("input-caret", prepaint.cursor_generation),
+                            cursor, CURSOR_BLINK_HALF_PERIOD, translation,
+                        );
                     });
                 } else {
                     // Captured paints cannot carry a scene track. Wake only the
@@ -1715,6 +1711,30 @@ mod tests {
                 Input::new(&self.input).cleanable(true).value_tooltip(true).w_full(),
             )
         }
+    }
+
+    #[gpui::test]
+    fn ime_caret_is_relative_to_composition_while_typing(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+        cx.update(|cx| cx.set_global(ThemeState::default()));
+        let (view, visual) = cx.add_window_view(|window, cx| InputViewportFixture {
+            input: cx.new(|cx| InputState::new(window, cx)),
+        });
+        visual.update(|window, cx| {
+            let input = view.read(cx).input.clone();
+            input.update(cx, |state, cx| {
+                state.replace_text_in_range(None, "A", window, cx);
+                state.replace_and_mark_text_in_range(None, "ni", Some(2..2), window, cx);
+                assert_eq!(state.selected_range, 3..3);
+                state.replace_and_mark_text_in_range(None, "𠀀你", Some(2..2), window, cx);
+                assert_eq!(state.marked_range, Some(1..8));
+                assert_eq!(state.selected_range, 5..5);
+                state.replace_text_in_range(None, "你", window, cx);
+                assert_eq!(state.value().as_ref(), "A你");
+                assert_eq!(state.selected_range, 4..4);
+                assert_eq!(state.marked_range, None);
+            });
+        });
     }
 
     #[gpui::test]

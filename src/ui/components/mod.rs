@@ -1,5 +1,7 @@
 pub mod adaptive;
 pub mod button;
+mod caret;
+mod text_selection;
 pub(crate) mod cdn_node;
 pub mod choice;
 pub mod code_editor;

@@ -307,6 +307,57 @@ struct DirtyScopeRootView {
     child: Entity<EmptyTestView>,
 }
 
+#[gpui::test]
+fn blinking_quad_shares_translation_and_blink_until_scroll(cx: &mut TestAppContext) {
+    struct Caret(bool);
+
+    impl Render for Caret {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let moving = self.0;
+            crate::canvas(
+                |_, _, _| (),
+                move |bounds, (), window, _| {
+                    window.paint_blinking_quad_with_translation(
+                        "sliding-caret",
+                        crate::fill(bounds, crate::white()),
+                        Duration::from_millis(500),
+                        moving.then(|| (
+                            point(px(-10.), px(20.)),
+                            AnimationSpec::new(Duration::from_millis(100)),
+                        )),
+                    );
+                },
+            )
+            .w(px(2.))
+            .h(px(20.))
+        }
+    }
+
+    let (view, visual) = cx.add_window_view(|_, _| Caret(true));
+    let id = visual.update(|window, _| {
+        let id = window.rendered_frame.scene().quads[0].animation_id.unwrap();
+        let now = window.animation_time() + Duration::from_millis(50);
+        let values = window.animation_engine.borrow().scene_values(now);
+        assert_eq!(values.len(), 2);
+        assert!(values.iter().all(|value| value.animation_id == id));
+        let offset = values.iter().find(|v| v.property == TransitionProperty::Translation).unwrap();
+        assert_eq!(offset.from[0], -10. * window.scale_factor());
+        assert_eq!(offset.from[1], 20. * window.scale_factor());
+        assert!((offset.progress - 0.5).abs() < 0.001);
+        id
+    });
+    view.update(visual, |view, cx| {
+        view.0 = false;
+        cx.notify();
+    });
+    visual.update(|window, _| {
+        let values = window.animation_engine.borrow().scene_values(window.animation_time());
+        assert_eq!(values.len(), 1);
+        assert_eq!(values[0].animation_id, id);
+        assert_eq!(values[0].property, TransitionProperty::Opacity);
+    });
+}
+
 struct HorizontalSpringDecorationView {
     left: Pixels,
 }

@@ -444,6 +444,20 @@ impl Window {
     pub fn paint_blinking_quad(
         &mut self, id: impl Into<ElementId>, quad: PaintQuad, half_period: std::time::Duration,
     ) {
+        self.paint_blinking_quad_with_translation(id, quad, half_period, None);
+    }
+
+    /// Optionally slide a blinking quad from a logical offset to its final bounds.
+    /// A new id starts both tracks. Repainting the same id preserves their phase,
+    /// and omitting the translation cancels motion without restarting the blink.
+    /// Captured layers should supply already sampled geometry instead.
+    pub fn paint_blinking_quad_with_translation(
+        &mut self,
+        id: impl Into<ElementId>,
+        quad: PaintQuad,
+        half_period: std::time::Duration,
+        translation: Option<(Point<Pixels>, crate::AnimationSpec)>,
+    ) {
         self.invalidator.debug_assert_paint();
         if half_period.is_zero() || !self.supports_blinking_quad() {
             self.paint_quad(quad);
@@ -468,6 +482,28 @@ impl Window {
                 window.start_scene_animation(key, property, spec, quad.bounds,
                     [1.0, 0.0, 0.0, 0.0], [0.0; 4])
             });
+            let movement = TransitionProperty::Translation;
+            if let Some((offset, spec)) = translation {
+                if existing.is_none() {
+                    let bounds = window.visual_bounds(quad.bounds);
+                    let delta = offset * window.visual_scale();
+                    let start = Bounds::new(bounds.origin + delta, bounds.size);
+                    let device = delta * window.scale_factor();
+                    window.start_grouped_scene_animation(
+                        key,
+                        movement,
+                        spec.driver(AnimationDriver::Paint),
+                        bounds.union(&start),
+                        [device.x.0, device.y.0, 0., 0.],
+                        [0.; 4],
+                        Some(animation),
+                    );
+                }
+            } else if existing.is_some()
+                && window.animation_engine.borrow().active_scene_track(key, movement).is_some()
+            {
+                window.cancel_scene_animation_track(key, movement, animation);
+            }
             window.with_scene_animation(animation, property, 1.0, |window| {
                 window.paint_quad(quad);
             });
