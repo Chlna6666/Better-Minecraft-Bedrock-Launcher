@@ -189,7 +189,7 @@ impl VoxelMeshSource {
             for (i, offset) in offsets.into_iter().enumerate() {
                 // Both sides occlude the diagonal. Only the face's own front
                 // cell can illuminate this corner.
-                if i != 0 && ao[corner] <= 0.4 {
+                if i != 0 && (normal == [0; 3] || ao[corner] <= 0.4) {
                     break;
                 }
                 let p = [

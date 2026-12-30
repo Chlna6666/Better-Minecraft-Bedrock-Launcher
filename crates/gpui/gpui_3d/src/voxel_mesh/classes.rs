@@ -27,14 +27,18 @@ impl Classes {
             Self::Words(v) => v[index],
         }
     }
-    pub(crate) fn encode(&self, output: &mut Vec<u32>) {
+    pub(crate) fn encode(&self, output: &mut Vec<[u8; 4]>) {
         match self {
-            Self::Words(values) => output.extend(values),
-            Self::Bytes(values) => output.extend(values.chunks(4).map(|chunk| {
-                chunk.iter().enumerate().fold(0u32, |word, (lane, &value)| {
-                    word | (u32::from(value) << (lane * 8))
-                })
-            })),
+            Self::Words(values) => output.extend(values.iter().copied().map(u32::to_le_bytes)),
+            Self::Bytes(values) => {
+                let (words, tail) = values.as_chunks::<4>();
+                output.extend_from_slice(words);
+                if !tail.is_empty() {
+                    let mut last = [0; 4];
+                    last[..tail.len()].copy_from_slice(tail);
+                    output.push(last);
+                }
+            }
         }
     }
 }
@@ -47,14 +51,14 @@ mod tests {
         let packed = Classes::new(vec![1, 2, 4, 8, 255]);
         let mut words = Vec::new();
         packed.encode(&mut words);
-        assert_eq!(words, [0x08040201, 255]);
+        assert_eq!(words, [[1, 2, 4, 8], [255, 0, 0, 0]]);
         assert_eq!(packed.storage_bytes(), 5);
         assert_eq!(packed.cell(4), 255);
         let wide = Classes::new(vec![0, 0x10000]);
         let mut words = Vec::new();
         wide.encode(&mut words);
         assert!(!wide.is_packed());
-        assert_eq!(words, [0, 0x10000]);
+        assert_eq!(words, [[0; 4], [0, 0, 1, 0]]);
         assert_eq!(wide.cell(1), 0x10000);
     }
 }

@@ -1086,7 +1086,7 @@ impl EffectScene {
                 bytes.extend(value.to_le_bytes());
             }
             for values in [
-                [0.12f32, 0.045, 0.018, 0.],
+                [0.12f32, 0.045, 0.018, f32::from(settings.layered_surfaces())],
                 [4., 0.0002, 16., 1.],
                 settings
                     .background_color
@@ -1126,7 +1126,8 @@ impl EffectScene {
             for value in shadow_split_uniform() {
                 bytes.extend(value.to_le_bytes());
             }
-            for value in [self.depth_sample_position[0], self.depth_sample_position[1], 0., 0.] {
+            let params = settings.shader.map_or([0.; 2], |program| program.parameters);
+            for value in [self.depth_sample_position[0], self.depth_sample_position[1], params[0], params[1]] {
                 bytes.extend(value.to_le_bytes());
             }
             debug_assert_eq!(bytes.len(), super::FRAME_BYTES as usize);

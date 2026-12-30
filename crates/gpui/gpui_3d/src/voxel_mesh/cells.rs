@@ -42,6 +42,7 @@ impl Cells {
     pub(crate) fn iter(&self) -> impl ExactSizeIterator<Item = u32> + '_ {
         (0..self.len()).map(|index| self.cell(index))
     }
+    #[cfg(test)]
     pub(crate) fn to_vec(&self) -> Vec<u32> {
         self.iter().collect()
     }

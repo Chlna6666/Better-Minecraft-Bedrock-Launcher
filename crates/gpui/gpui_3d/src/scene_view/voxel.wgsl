@@ -489,7 +489,7 @@ fn voxel_color(input:VoxelOutput,draw:DrawParams)->vec4<f32> {
         } else {
             texel = textureSample(albedo_texture, material_sampler, vec2<f32>(0.5, 0.5));
         }
-        if((draw.texture_flags&64u)!=0u && frame.shadow_settings.w>2.5){texel=vec4<f32>(1.0,1.0,1.0,texel.a);}
+        if((draw.texture_flags&64u)!=0u && frame.shadow_settings.w==3.0){texel=vec4<f32>(1.0,1.0,1.0,texel.a);}
         color*=texel;
     }
     return color;
@@ -597,7 +597,7 @@ fn voxel_attributes(input:VoxelOutput,draw:DrawParams,color:vec4<f32>)->VoxelAtt
     return voxel_attributes(input,draw,voxel_color(input,draw));
 }
 // Opaque depth and ordered color share the same rasterization. The blend
-// pipeline masks both attribute targets and keeps opaque depth read-only.
+// pipeline retains opaque depth and may publish the front transmissive sample.
 struct VoxelDeferred {
     @location(0) hdr:vec4<f32>,
     @location(1) surface:vec4<f32>,
@@ -606,7 +606,13 @@ struct VoxelDeferred {
 fn voxel_deferred(input:VoxelOutput,draw:DrawParams,color:vec4<f32>)->VoxelDeferred {
     let hdr=shade_voxel_fragment(input,draw,color);
     if(draw.alpha_mode==ALPHA_MODE_BLEND){
-        return VoxelDeferred(hdr,vec4<f32>(0.0),vec4<f32>(0.0));
+        var layer=vec4<f32>(0.0);
+        if(frame.shadow_settings.w==4.0 && (draw.texture_flags&192u)!=0u && hdr.a>0.001){
+            let oct=encode_normal(normalize(input.surface_normal));
+            let tag=select(0.0,4.0,(draw.texture_flags&128u)!=0u);
+            layer=vec4<f32>(-length(input.world_position-frame.camera_position),oct.x+tag,oct.y,1.0);
+        }
+        return VoxelDeferred(hdr,vec4<f32>(0.0),layer);
     }
     let attributes=voxel_attributes(input,draw,color);
     return VoxelDeferred(hdr,attributes.surface,attributes.albedo);

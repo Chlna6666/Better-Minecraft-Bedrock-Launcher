@@ -13,6 +13,7 @@ pub(super) struct FrameProjection {
     voxel_shading: super::VoxelShading,
     hdr: bool,
     water_animation: bool,
+    pub(super) layered_surfaces: bool,
 }
 
 impl FrameProjection {
@@ -52,6 +53,7 @@ impl FrameProjection {
             fog: scene_view.fog,
             voxel_shading: scene_view.voxel_shading,
             hdr: scene_view.screen_effects.is_some(),
+            layered_surfaces: scene_view.screen_effects.is_some_and(|s| s.layered_surfaces()),
             water_animation: scene_view
                 .screen_effects
                 .is_some_and(|s| s.has_water_animation()),
@@ -130,6 +132,7 @@ mod tests {
         let base = super::FrameProjection {
             hdr: false,
             water_animation: false,
+            layered_surfaces: false,
             bounds: bounds(point(px(0.), px(0.)), size(px(100.), px(100.))).scale(1.),
             target_extent: gfx_core::Extent2d::new(100, 100).unwrap(),
             aspect: 1.,

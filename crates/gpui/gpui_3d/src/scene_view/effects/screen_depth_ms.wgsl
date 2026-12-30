@@ -20,7 +20,9 @@ fn load_material_albedo(at:vec2<i32>)->vec4<f32>{
     let count=4u;
     var color=vec4<f32>(0.0);
     for(var sample=0u;sample<count;sample++){
-        color+=textureLoad(albedos,at,i32(sample));
+        let value=textureLoad(albedos,at,i32(sample));
+        // A transmissive sample on an MSAA silhouette is not an RGB albedo.
+        if(value.r>=0.0){color+=value;}
     }
     return color/f32(max(count,1u));
 }

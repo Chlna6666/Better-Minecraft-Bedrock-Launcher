@@ -255,7 +255,8 @@ fn encode(source: &VoxelMeshSource) -> (Vec<u8>, Vec<u32>, bool, bool) {
     // addressed by one GPU template-record index, without per-Mesh BindGroups.
     // Header 0 stores the original float origin as raw u32 words; header 1
     // stores the grid dimensions and the absolute lighting-word offset.
-    let mut bytes = Vec::with_capacity(224 + source.templates.len() * 112);
+    let light_bytes = source.lighting.as_ref().map_or(0, |l| l.levels.len().next_multiple_of(4));
+    let mut bytes = Vec::with_capacity(224 + source.templates.len() * 112 + light_bytes);
     for value in [
         source.origin.x,
         source.origin.y,
@@ -576,24 +577,31 @@ fn prepare_generated(
         .ok_or_else(|| anyhow!("missing voxel source"))?;
     let (mut templates, static_counts, has_greedy_faces, row_safe) = encode(source);
     let greedy = source.greedy_visible_faces && has_greedy_faces;
-    let mut words = if source.model_faces == 0 {
-        Vec::new()
-    } else {
-        source.cells.to_vec()
-    };
+    // Pack straight into the final staging allocation. All shader offsets
+    // are word indices, even for byte-packed classes and lighting.
+    let jobs = source
+        .instances
+        .as_ref()
+        .map_or(&[][..], |instances| instances.jobs.as_ref());
+    let local_light = source.lighting.as_ref().filter(|l| greedy && !l.uniform);
+    let class_words = source.instances.as_ref().map_or(0, |i| i.classes.storage_bytes().div_ceil(4));
+    let grid_words = if source.model_faces == 0 { 0 } else { source.cells.len() };
+    let mut words = Vec::with_capacity(
+        grid_words + class_words + 2 * source.parts.len() + 8 * jobs.len()
+            + local_light.map_or(0, |l| l.levels.len().div_ceil(4)),
+    );
+    if grid_words != 0 {
+        words.extend(source.cells.iter().map(u32::to_le_bytes));
+    }
     let class_offset = words.len() as u32;
     if let Some(instances) = &source.instances {
         instances.classes.encode(&mut words);
     }
     let ranges_offset = words.len() as u32;
-    let jobs = source
-        .instances
-        .as_ref()
-        .map_or(&[][..], |instances| instances.jobs.as_ref());
     for part in &source.parts {
         let first = jobs.partition_point(|job| job.material < part.material_slot());
         let end = jobs.partition_point(|job| job.material <= part.material_slot());
-        words.extend([first as u32, (end - first) as u32]);
+        words.extend([first as u32, (end - first) as u32].map(u32::to_le_bytes));
     }
     let jobs_offset = words.len() as u32;
     for job in jobs {
@@ -606,16 +614,12 @@ fn prepare_generated(
             job.face_count,
             job.material,
             job.occlusion_mask,
-        ]);
+        ].map(u32::to_le_bytes));
     }
-    let mut cells = words
-        .into_iter()
-        .flat_map(u32::to_le_bytes)
-        .collect::<Vec<_>>();
+    let mut cells = words.into_flattened();
     // The compute binding views templates as 112-byte Face records, while
     // graphics reads packed light bytes from an absolute page offset. Keep
     // the transient, section-local light lookup in the cell scratch upload.
-    let local_light = source.lighting.as_ref().filter(|l| greedy && !l.uniform);
     if let Some(light) = local_light {
         let offset = u32::try_from(cells.len() / 4)?;
         templates[16..20].copy_from_slice(&offset.to_le_bytes());

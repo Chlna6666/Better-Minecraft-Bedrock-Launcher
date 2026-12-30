@@ -952,7 +952,10 @@ fn create_pipeline(
                     attribute.write_mask = gfx_core::ColorWrites::empty();
                 }
                 let mode = if blend { BlendMode::PremultipliedAlpha } else { BlendMode::Replace };
-                vec![gfx_core::ColorTargetState::new(context.color_format(), mode), attribute.clone(), attribute]
+                // Zero contribution preserves opaque albedo. An opted-in
+                // transparent fragment can replace it with surface data.
+                let albedo = gfx_core::ColorTargetState::new(context.color_format(), mode);
+                vec![gfx_core::ColorTargetState::new(context.color_format(), mode), attribute, albedo]
             } else if resources.pass == PassKind::AttributesMrt {
                 vec![
                     gfx_core::ColorTargetState::new(context.color_format(), BlendMode::Replace),

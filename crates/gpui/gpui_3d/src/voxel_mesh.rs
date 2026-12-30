@@ -395,7 +395,9 @@ impl VoxelMeshSource {
         let mut instances = Vec::new();
         let mut statics = Vec::with_capacity(template_count);
         let mut levels = base.lighting.as_ref().map(|_| vec![0u8; count]);
-        let mut class_offset = 0u32;
+        // Canonicalize only after the source slots are mapped. The compute
+        // mesher uses class equality for both rectangles and wire edges.
+        let mut cube_classes = BTreeMap::<[u32; 6], Vec<u32>>::new();
         let mut instance_face_offset = 0u32;
         for (input_index, input) in inputs.iter().enumerate() {
             let source = input.source;
@@ -403,10 +405,29 @@ impl VoxelMeshSource {
                 input.material_slots.get(slot as usize).copied().ok_or(MeshError::InvalidParts)
             };
             let models = &source.templates[..source.model_faces];
-            for face in models {
-                let mut face = face.clone();
-                face.material_slot = remap(face.material_slot)?;
-                templates.push(face);
+            let mut remapped = Vec::with_capacity(models.len() / 6);
+            for cube in models.chunks_exact(6) {
+                let start = templates.len();
+                let mut slots = [0; 6];
+                for (slot, face) in slots.iter_mut().zip(cube) {
+                    let mut face = face.clone();
+                    *slot = remap(face.material_slot)?;
+                    face.material_slot = *slot;
+                    templates.push(face);
+                }
+                let candidates = cube_classes.entry(slots).or_default();
+                let class = if let Some(&class) = candidates.iter().find(|&&class| {
+                    let i = (class as usize - 1) * 6;
+                    templates[i..i + 6] == templates[start..]
+                }) {
+                    templates.truncate(start);
+                    class
+                } else {
+                    let class = (start / 6 + 1) as u32;
+                    candidates.push(class);
+                    class
+                };
+                remapped.push(class);
             }
             let src_instances = &source.templates[source.model_faces..source.static_start];
             for face in src_instances {
@@ -478,7 +499,7 @@ impl VoxelMeshSource {
                 let kind = if source_kind == 0 || source_kind == VOXEL_OCCLUDER {
                     source_kind
                 } else {
-                    class_offset.checked_add(source_kind).ok_or(MeshError::TooLarge)?
+                    remapped[source_kind as usize - 1]
                 };
                 if interior || cells[destination] == 0 { cells[destination] = kind; }
                 if let Some(classes) = &mut classes {
@@ -501,8 +522,6 @@ impl VoxelMeshSource {
                     }
                 }
             }
-            class_offset = class_offset.checked_add((source.model_faces / 6) as u32)
-                .ok_or(MeshError::TooLarge)?;
             instance_face_offset = instance_face_offset.checked_add(src_instances.len() as u32)
                 .ok_or(MeshError::TooLarge)?;
         }
@@ -1097,6 +1116,10 @@ mod fusion_tests {
             faces.sort_unstable();
             faces
         };
+        assert_eq!(
+            merged.model_faces, 6,
+            "identical cubes share their six templates"
+        );
         let mut separate = quads(&left, 0.0);
         separate.extend(quads(&right, 5.0));
         separate.sort_unstable();

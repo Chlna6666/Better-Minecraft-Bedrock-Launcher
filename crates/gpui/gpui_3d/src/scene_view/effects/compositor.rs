@@ -126,6 +126,8 @@ impl Compositor {
                 device.create_sampler(&SamplerDescriptor {
                     address_mode_u: AddressMode::Repeat,
                     address_mode_v: AddressMode::Repeat,
+                    min_filter: gfx_core::FilterMode::Linear,
+                    mag_filter: gfx_core::FilterMode::Linear,
                     ..SamplerDescriptor::default()
                 })?,
                 |d, id| {

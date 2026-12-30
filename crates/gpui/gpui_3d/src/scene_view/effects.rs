@@ -26,6 +26,11 @@ pub enum ScreenTransparency {
 /// Application-owned shader stages using the screen pass bindings and frame layout.
 /// Each provider type must return immutable artifacts for its lifetime.
 pub trait ScreenShader: 'static {
+    /// In layered MRT, opt into the front transparent sample in the albedo
+    /// attachment. Negative R stores eye distance, GB the octahedral normal
+    /// (G + 4 for glass). Ordered HDR blending and opaque depth are unchanged.
+    const LAYERED_SURFACES: bool = false;
+
     /// Resolve fs_effects (including _ms, _froxel and _froxel_ms) and cs_froxel_inject.
     fn lookup(backend: gfx_core::BackendKind, entry: &str) -> Option<gfx_core::EmbeddedShader>;
 }
@@ -35,6 +40,8 @@ pub trait ScreenShader: 'static {
 pub struct ScreenProgram {
     pub(super) id: std::any::TypeId,
     pub(super) layered_id: std::any::TypeId,
+    pub(super) layered_surfaces: bool,
+    pub(super) parameters: [f32; 2],
     lookup: fn(gfx_core::BackendKind, &str) -> Option<gfx_core::EmbeddedShader>,
 }
 
@@ -44,8 +51,16 @@ impl ScreenProgram {
         Self {
             id: std::any::TypeId::of::<(EffectsRenderer, S)>(),
             layered_id: std::any::TypeId::of::<(EffectsRenderer, S, ScreenTransparency)>(),
+            layered_surfaces: S::LAYERED_SURFACES,
+            parameters: [0.; 2],
             lookup: S::lookup,
         }
+    }
+
+    /// Application constants in the last two lanes of depth_sample_position.
+    pub fn with_parameters(mut self, values: [f32; 2]) -> Self {
+        self.parameters = values;
+        self
     }
 
     fn binary(
@@ -63,7 +78,7 @@ impl ScreenProgram {
 
 impl PartialEq for ScreenProgram {
     fn eq(&self, other: &Self) -> bool {
-        self.id == other.id
+        self.id == other.id && self.parameters == other.parameters
     }
 }
 
@@ -126,12 +141,17 @@ impl Default for ScreenEffects {
     }
 }
 impl ScreenEffects {
+    pub(super) fn layered_surfaces(self) -> bool {
+        self.transparency == ScreenTransparency::AlphaBlend
+            && self.shader.is_some_and(|s| s.layered_surfaces)
+    }
+
     pub(super) fn uses_water_effects(self) -> bool {
-        self.water && self.transparency == ScreenTransparency::Transmission
+        self.water && (self.transparency == ScreenTransparency::Transmission || self.layered_surfaces())
     }
 
     pub(super) fn water_flipbooks(self) -> [Option<FlipbookTexture>; 2] {
-        if self.transparency == ScreenTransparency::AlphaBlend {
+        if self.transparency == ScreenTransparency::AlphaBlend && !self.layered_surfaces() {
             return [None; 2];
         }
         [

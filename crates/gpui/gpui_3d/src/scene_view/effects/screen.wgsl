@@ -97,7 +97,7 @@ fn refraction_uv(uv:vec2<f32>,p:vec3<f32>,ray:vec3<f32>,n:vec3<f32>,depth:f32,wa
 // upper outlines remain cuboidal at oblique viewing angles.
 // Cloud texture dimensions and drift are invariant for the entire fragment.
 // Pass them into the inner ray traversal rather than querying GPU texture
-// metadata again for each of up to 96 sample cells (and 6 sun-ray samples).
+// metadata again for each of up to 96 sample cells (and sun-ray samples).
 fn cloud_cell_cached(cell:vec2<i32>,dimensions:vec2<i32>)->vec4<f32>{
     // WGSL % uses signed remainder. One remainder plus sign correction is
     // equivalent to ((cell % dimensions) + dimensions) % dimensions for
@@ -110,28 +110,23 @@ fn cloud_cell_cached(cell:vec2<i32>,dimensions:vec2<i32>)->vec4<f32>{
 fn cloud_drift_cached(dimensions:vec2<f32>)->vec2<f32>{
     return frame.work.w*frame.cloud.y*vec2<f32>(dimensions.x,dimensions.y*0.3)*frame.cloud.z;
 }
-fn cloud_material_cached(p:vec3<f32>,dimensions:vec2<i32>,drift:vec2<f32>)->vec4<f32>{
-    let absolute=p+frame.origin.xyz;
-    if(absolute.y<=frame.options.z || absolute.y>=frame.options.z+frame.cloud.x){
-        return vec4<f32>(0.0);
-    }
-    let cell=vec2<i32>(floor((absolute.xz+drift)/frame.cloud.z));
-    let material=cloud_cell_cached(cell,dimensions);
-    return vec4<f32>(material.rgb,material.a*frame.cloud.w);
-}
+// Project through the same moving slab as the visible clouds. Filter
+// coverage in texture space instead of taking binary point samples.
 fn cloud_visibility(p:vec3<f32>)->f32{
-    if(frame.flags.w<0.5 || frame.sun.y<0.02 || frame.display_target.z<=0.0){return 1.0;}
-    let start=max((frame.options.z-frame.origin.y-p.y)/frame.sun.y,0.0);let end=(frame.options.z+frame.cloud.x-frame.origin.y-p.y)/frame.sun.y;if(end<=start){return 1.0;}
-    let dimensions=vec2<i32>(textureDimensions(cloud_texture));
-    let drift=cloud_drift_cached(vec2<f32>(dimensions));
-    var optical=0.0;
-    let step=(end-start)/6.0;
-    for(var i=0u;i<6u;i++){
-        optical+=cloud_material_cached(
-            p+frame.sun.xyz*(start+(f32(i)+0.5)*step),dimensions,drift
-        ).a*step;
-    }
-    return exp(-optical*0.09);
+    let strength=frame.display_target.z*smoothstep(0.02,0.18,frame.sun.y);
+    if(frame.flags.w<0.5 || strength<=0.0){return 1.0;}
+    let base=frame.options.z-frame.origin.y-p.y;
+    let start=max(base/frame.sun.y,0.0);
+    let end=(base+frame.cloud.x)/frame.sun.y;
+    if(end<=start){return 1.0;}
+    let dims=vec2<f32>(textureDimensions(cloud_texture));
+    let scale=1.0/(dims*frame.cloud.z);
+    let drift=cloud_drift_cached(dims);
+    let center=(p.xz+frame.origin.xz+drift+frame.sun.xz*(0.5*(start+end)))*scale;
+    let span=frame.sun.xz*((end-start)*0.25)*scale;
+    let coverage=0.5*(textureSampleLevel(cloud_texture,cloud_sampler,center-span,0.0).a
+        +textureSampleLevel(cloud_texture,cloud_sampler,center+span,0.0).a);
+    return mix(1.0,exp(-coverage*frame.cloud.w*(end-start)*0.09),strength);
 }
 fn shadow_sample_depth(cascade:u32,at:vec2<i32>)->f32 {
     if(cascade==0u){return textureLoad(shadow_depth,at,0).r;}
@@ -389,16 +384,21 @@ struct SurfaceRadiance {
     color:vec3<f32>,
     ray:vec3<f32>,
     distance_limit:f32,
+    layer:vec3<f32>,
 }
 fn surface_radiance(input:ScreenOutput)->SurfaceRadiance{
     let uv=input.uv;let at=pixel(uv);let depth=textureLoad(surface_depth,at,0).r;let p=world(select(uv,sampled_uv(at),depth<1.0),select(depth,0.99999,depth>=1.0));let plane=cross(dpdx(p),dpdy(p));let plane_length=length(plane);let covered=select(0.0,1.0,depth<1.0);let continuous_coverage=abs(dpdx(covered))+abs(dpdy(covered))==0.0;let receiver_normal=plane/max(plane_length,0.000001);let footprint=max(length(dpdx(p).xz),length(dpdy(p).xz));let ray=normalize(p-frame.eye.xyz);var color=vec3<f32>(0.0);var distance_limit=4096.0;
     let layers=textureSampleLevel(scene,linear_sampler,uv,0.0);
-    if(depth>=1.0){
+    var layer=vec3<f32>(0.0);
+    if(frame.origin.w>1.5 && frame.water_absorption.w>0.5){
+        layer=textureLoad(albedos,at,0).rgb;
+    }
+    if(depth>=1.0 || layer.r<0.0){
         // Resolved alpha includes opaque MSAA coverage and any blended
         // layers. Sample zero can be clear at a partly covered edge.
         color=layers.rgb+atmosphere(ray)*(1.0-clamp(layers.a,0.0,1.0));
     }
-    if(depth<1.0){distance_limit=length(p-frame.eye.xyz);var material=textureLoad(surfaces,at,0);
+    if(depth<1.0 && layer.r>=0.0){distance_limit=length(p-frame.eye.xyz);var material=textureLoad(surfaces,at,0);
         // The combined MRT pass clears all attributes to zero. Recover
         // material values before testing roughness or metalness. Sample
         // zero is covered here, so at least one sample contributes.
@@ -417,7 +417,7 @@ fn surface_radiance(input:ScreenOutput)->SurfaceRadiance{
         // texture lookups per active cascade before multiplying by zero.
         var direct=vec3<f32>(0.0);
         var visibility=1.0;
-        if(frame.sun_color.w>0.0 && dot(n,frame.sun.xyz)>0.0){
+        if(frame.sun_color.w>0.0 && (frame.display_target.z>0.0 || water || glass) && dot(n,frame.sun.xyz)>0.0){
             direct=cook_torrance_lighting(
                 albedo.rgb,metallic,roughness,n,v,frame.sun.xyz,
                 frame.sun_color.rgb*frame.sun_color.w*3.0
@@ -429,7 +429,8 @@ fn surface_radiance(input:ScreenOutput)->SurfaceRadiance{
             // A derivative across a depth step is not a receiver-plane slope.
             let same_plane=continuous_coverage && abs(dot(receiver_normal,geometric))>0.9;
             let receiver=select(geometric,receiver_normal,same_plane);
-            visibility=shadow_visibility(p,receiver)*cloud_visibility(p);
+            visibility=shadow_visibility(p,receiver);
+            if(visibility>0.0){visibility*=cloud_visibility(p);}
         }
         color=layers.rgb;
         if(water||glass){
@@ -457,10 +458,10 @@ fn surface_radiance(input:ScreenOutput)->SurfaceRadiance{
             let f0=select(mix(vec3<f32>(0.04),albedo.rgb,metallic),vec3<f32>(0.02),water);let fresnel=environment_reflectance(max(dot(n,v),0.0),roughness,metallic,f0);color=mix(color,reflection,clamp(fresnel,vec3<f32>(0.0),vec3<f32>(1.0))*coverage*frame.flags.x);}
     }
     }
-    if(depth<1.0 && frame.origin.w>0.5 && layers.a<1.0){
+    if(depth<1.0 && layer.r>=0.0 && frame.origin.w>0.5 && layers.a<1.0){
         color+=atmosphere(ray)*(1.0-layers.a);
     }
-    return SurfaceRadiance(color,ray,distance_limit);
+    return SurfaceRadiance(color,ray,select(distance_limit,-layer.r,layer.r<0.0),layer);
 }
 fn composite_resolve(input:ScreenOutput)->Resolved {var out:Resolved;out.color=textureSampleLevel(scene,linear_sampler,input.uv,0.0);let at=vec2<i32>(clamp(input.uv,vec2<f32>(0.0),vec2<f32>(0.99999))*vec2<f32>(textureDimensions(opaque_depth)));out.depth=textureLoad(opaque_depth,at,0).r;return out;}
 @fragment fn fs_composite(input:ScreenOutput)->Resolved{return composite_resolve(input);}

@@ -1947,7 +1947,9 @@ impl SceneResources {
             }
         }
         if projection.is_hdr() {
-            let flags = if projection.has_water_animation() {
+            let flags = if projection.layered_surfaces {
+                4f32
+            } else if projection.has_water_animation() {
                 3f32
             } else {
                 1f32

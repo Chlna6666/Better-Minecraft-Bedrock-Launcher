@@ -256,7 +256,7 @@ impl EffectsRenderer {
         let settings = view
             .screen_effects
             .ok_or_else(|| anyhow::anyhow!("screen settings missing"))?;
-        anyhow::ensure!(settings.shader == self.shader, "screen program changed under renderer");
+        anyhow::ensure!(settings.shader.map(|s| s.id) == self.shader.map(|s| s.id), "screen program changed under renderer");
         anyhow::ensure!(!self.hdr.deferred() || settings.transparency == crate::ScreenTransparency::AlphaBlend,
             "transmission requires separate surface depth");
         self.retire_inactive_scenes(
