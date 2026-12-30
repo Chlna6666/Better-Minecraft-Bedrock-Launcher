@@ -3,7 +3,7 @@ use super::state::PresentationState;
 use super::*;
 use crate::{
     Animation, AnimationDriver, AnimationExt, AnimationProperty, AnimationSequence, AnimationSpec,
-    Easing, ElementId, GlobalElementId, InspectorElementId, PaintOperation, Primitive, RepeatMode,
+    Easing, ElementId, GlobalElementId, InspectorElementId, Primitive, RepeatMode,
     TestAppContext, TransitionProperty, WindowOptions, snapshot, point, px,
     size,
 };
@@ -269,7 +269,7 @@ fn live_resize_commits_new_geometry_after_draw_budget_expires(cx: &mut TestAppCo
             view.expire_budget = true;
         });
         window.refresh();
-        window.draw(cx);
+        window.draw(cx).clear();
         assert!(!window.draw_was_degraded());
         assert!(
             window
@@ -749,18 +749,6 @@ impl Window {
 
     pub(crate) fn test_dirty_frame_first_notify_entity(&self) -> Option<EntityId> {
         self.dirty_frame_diagnostics.borrow().first_notify_entity
-    }
-
-    pub(crate) fn test_recovering_degraded_draw(&self) -> bool {
-        self.recovering_degraded_draw
-    }
-
-    pub(crate) fn test_force_full_redraw(&self) -> bool {
-        self.force_full_redraw.get()
-    }
-
-    pub(crate) fn test_render_dirty_region_is_full(&self) -> bool {
-        self.render_dirty_region.is_full()
     }
 
     pub(crate) fn test_complete_frame(
@@ -1317,7 +1305,7 @@ fn move_before_resize_reconciles_new_extent_once(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn test_window_reports_missing_raw_handles_without_panicking(cx: &mut TestAppContext) {
-    use raw_window_handle::{HandleError, HasDisplayHandle as _, HasWindowHandle as _};
+    use raw_window_handle::HandleError;
 
     let window = cx.add_empty_window();
     window.update(|window, _cx| {

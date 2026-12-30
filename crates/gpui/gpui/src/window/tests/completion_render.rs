@@ -65,7 +65,7 @@ fn visual_completion_renders_owner_once_and_preserves_ancestor(cx: &mut TestAppC
         target: 1.,
         child,
     });
-    let (root, visual) = cx.add_window_view(|window, _| {
+    let (_root, visual) = cx.add_window_view(|window, _| {
         window
             .platform_window
             .as_test()
@@ -137,7 +137,7 @@ fn retargeted_visual_completion_cannot_render_for_old_generation(cx: &mut TestAp
         target: 1.,
         child,
     });
-    let (root, visual) = cx.add_window_view(|window, _| {
+    let (_root, visual) = cx.add_window_view(|window, _| {
         window
             .platform_window
             .as_test()
