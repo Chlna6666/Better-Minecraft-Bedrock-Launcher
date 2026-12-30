@@ -1274,6 +1274,20 @@ pub trait PresentationDevice {
         Ok(true)
     }
 
+    /// Releases a stalled native presentation-readiness wait for one retry.
+    ///
+    /// Flip-model DXGI swapchains can stop signaling frame readiness while the window is
+    /// occluded without reporting occlusion. A bounded owner-side fallback uses this to let
+    /// the next readiness query attempt presentation again. Normal pacing keeps using the
+    /// native signal; backends without such a wait return `Ok(false)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error`] if the swapchain is stale or the native state update fails.
+    fn reset_present_readiness(&mut self, _swapchain: SwapchainId) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Stretches the swapchain's composited content over a surface larger than its buffers.
     ///
     /// `scale` holds the new surface size divided by the current buffer size; `None` resets to

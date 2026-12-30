@@ -129,6 +129,15 @@ impl FrameLatencyWait {
             .ready = false;
     }
 
+    /// Releases a stalled native wait so one presentation attempt can proceed.
+    pub(crate) fn force_ready(&mut self) {
+        self.cancel();
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .ready = true;
+    }
+
     #[cfg(test)]
     pub(crate) fn reset(&mut self) {
         self.consume_ready();
@@ -300,6 +309,21 @@ mod tests {
             // SAFETY: tests drop their waiter before this event.
             unsafe { CloseHandle(self.0) }.unwrap();
         }
+    }
+
+    #[test]
+    fn forced_readiness_releases_one_stalled_credit_until_present_consumes_it() {
+        let event = Event::new();
+        let mut pacing = FrameLatencyWait::default();
+        let (sender, receiver) = mpsc::channel();
+        pacing
+            .arm(event.0, Box::new(move || sender.send(()).unwrap()))
+            .unwrap();
+        pacing.force_ready();
+        assert!(receiver.try_recv().is_err());
+        assert!(pacing.ready(event.0).unwrap());
+        pacing.consume_ready();
+        assert!(!pacing.ready(event.0).unwrap());
     }
 
     #[test]

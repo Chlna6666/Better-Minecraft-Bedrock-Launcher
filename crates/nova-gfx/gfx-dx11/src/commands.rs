@@ -878,6 +878,12 @@ impl PresentationDevice for Dx11Device {
         self.swapchain_frame_ready(chain)
     }
 
+    fn reset_present_readiness(&mut self, chain: SwapchainId) -> Result<bool> {
+        let chain = self.swapchains.get_mut(chain)?;
+        chain.pacing.force_ready();
+        Ok(true)
+    }
+
     fn set_content_stretch(&mut self, chain: SwapchainId, scale: Option<[f32; 2]>) -> Result<()> {
         self.stretch(chain, scale)
     }

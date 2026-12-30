@@ -6773,6 +6773,15 @@ mod platform {
             self.swapchain_frame_ready(swapchain)
         }
 
+        fn reset_present_readiness(&mut self, swapchain: SwapchainId) -> Result<bool> {
+            let record = self.swapchains.get_mut(swapchain)?;
+            if record.frame_latency_waitable.is_none() {
+                return Ok(false);
+            }
+            record.frame_pacing.force_ready();
+            Ok(true)
+        }
+
         fn set_content_stretch(
             &mut self,
             swapchain: SwapchainId,
