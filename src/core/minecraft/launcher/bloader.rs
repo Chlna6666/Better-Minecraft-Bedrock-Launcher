@@ -101,7 +101,10 @@ pub(super) fn crash_logger_version_string() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{bytes, crash_logger_bytes, embedded_version_string, version_string};
+    use super::{
+        bytes, crash_logger_bytes, crash_logger_version_string, deployed_version_differs,
+        embedded_version_string, version_string,
+    };
 
     #[test]
     fn embedded_bloader_decompresses_to_pe_image() -> Result<(), String> {
