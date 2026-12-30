@@ -187,13 +187,7 @@ impl ImageSource {
     /// Remove this image source from the asset system
     pub fn remove_asset(&self, cx: &mut App) {
         match self {
-            ImageSource::Asset(resource) => {
-                if let Some(preload) = cx.take_asset::<ResourceImageLoader>(resource)
-                    && let Some(Ok(image)) = preload.get()
-                {
-                    cx.drop_image(image, None);
-                }
-            }
+            ImageSource::Asset(resource) => cx.invalidate_image_resource(resource),
             ImageSource::Loader(_) | ImageSource::RenderImage(_) => {}
             ImageSource::Clipboard(clipboard_image) => {
                 if let Some(preload) =

@@ -26,6 +26,7 @@ pub(super) fn render_sized_image(
         ImageSource::Encoded(bytes) => crate::AssetLocation::Encoded(bytes),
         _ => return None,
     };
+    let generation = cx.image_resource_generation(&resource);
     let decode_visible = cx.image_pipeline_config().bounds_policy != ImageBoundsPolicy::Visible
         || !bounds
             .intersect(&window.visual_content_mask().bounds)
@@ -63,6 +64,7 @@ pub(super) fn render_sized_image(
                     target,
                     window.scale_factor(),
                     object_fit,
+                    generation,
                 );
 
                 // Native resize changes geometry, not image content. Starting a
@@ -184,7 +186,13 @@ pub(super) fn render_sized_image(
         return None;
     }
     let target = image_size_for_window(bounds, window)?;
-    let requested = ImageRenderRequest::new(resource, target, window.scale_factor(), object_fit);
+    let requested = ImageRenderRequest::new(
+        resource,
+        target,
+        window.scale_factor(),
+        object_fit,
+        generation,
+    );
     let render_image = window.use_asset::<SizedImageLoader>(&requested, cx)?.ok()?;
     let frame = render_image.frame(0)?;
     Some((render_image, frame))
@@ -268,6 +276,7 @@ mod tests {
             crate::ImageRenderSize::new(size, size).unwrap(),
             1.0,
             ObjectFit::Cover,
+            0,
         )
     }
 

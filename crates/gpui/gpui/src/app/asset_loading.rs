@@ -201,6 +201,35 @@ impl App {
         drop(self.take_asset::<A>(source));
     }
 
+    pub(crate) fn image_resource_generation(&self, resource: &AssetLocation) -> u64 {
+        self.image_resource_generations
+            .get(resource)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Invalidates cached decoded images and compressed bytes for a resource.
+    ///
+    /// Active elements observe the new generation and reload the resource, and
+    /// stale sized-image requests are not reused after their elements release them.
+    pub fn invalidate_image_resource(&mut self, resource: &AssetLocation) {
+        let previous = self.image_resource_generation(resource);
+        self.image_resource_generations
+            .insert(resource.clone(), previous.wrapping_add(1));
+
+        if let Some(preload) = self.take_asset::<crate::ResourceImageLoader>(resource)
+            && let Some(Ok(image)) = preload.get()
+        {
+            self.drop_image(image, None);
+        }
+        drop(
+            self.take_asset::<crate::CompressedImageLoader>(&CompressedImageSource::new(
+                resource.clone(),
+                previous,
+            )),
+        );
+    }
+
     /// Removes an asset cache entry and transfers its load ownership to the caller.
     ///
     /// Element-owned assets remain registered while at least one live element lease references
@@ -265,8 +294,9 @@ impl App {
         sources
             .into_iter()
             .map(|resource| {
+                let generation = self.image_resource_generation(&resource);
                 self.fetch_asset::<crate::CompressedImageLoader>(&CompressedImageSource::new(
-                    resource,
+                    resource, generation,
                 ))
             })
             .collect()
@@ -277,7 +307,11 @@ impl App {
         &mut self,
         source: &AssetLocation,
     ) -> Option<CompressedImagePreload> {
-        self.take_asset::<crate::CompressedImageLoader>(&CompressedImageSource::new(source.clone()))
+        let generation = self.image_resource_generation(source);
+        self.take_asset::<crate::CompressedImageLoader>(&CompressedImageSource::new(
+            source.clone(),
+            generation,
+        ))
     }
 
     /// Builds the opaque target-size image source GPUI uses for bounds-aware resource decoding.
@@ -288,8 +322,10 @@ impl App {
         scale_factor: f32,
         object_fit: ObjectFit,
     ) -> Option<ImageRenderRequest> {
-        crate::image_size_for_bounds(logical_size, scale_factor)
-            .map(|target| ImageRenderRequest::new(source, target, scale_factor, object_fit))
+        let generation = self.image_resource_generation(&source);
+        crate::image_size_for_bounds(logical_size, scale_factor).map(|target| {
+            ImageRenderRequest::new(source, target, scale_factor, object_fit, generation)
+        })
     }
 
     /// Starts decoding a resource image for a previously computed GPUI target-size source.

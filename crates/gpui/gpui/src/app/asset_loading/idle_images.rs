@@ -73,6 +73,8 @@ impl App {
         mut current_window: Option<&mut Window>,
     ) {
         let asset_id = (TypeId::of::<crate::SizedImageLoader>(), hash(request));
+        let stale_generation =
+            request.generation() != self.image_resource_generation(request.resource());
         let should_retire = self
             .asset_entries
             .get(&asset_id)
@@ -95,7 +97,8 @@ impl App {
                 entry.get()
             }
         });
-        if let Some(Ok(image)) = ready_image
+        if !stale_generation
+            && let Some(Ok(image)) = ready_image
             && !image.is_animated()
             && IdleImageCache::accepts(image.cache_cost_byte_len())
         {

@@ -61,6 +61,7 @@ fn request(label: &'static str, size: u32) -> ImageRenderRequest {
         ImageRenderSize::new(size, size).expect("test image size should be valid"),
         1.0,
         ObjectFit::Cover,
+        0,
     )
 }
 

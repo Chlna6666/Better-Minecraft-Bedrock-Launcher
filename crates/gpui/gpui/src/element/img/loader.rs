@@ -135,6 +135,7 @@ pub struct ImageRenderRequest {
     scale_factor_bits: u32,
     object_fit: ObjectFit,
     diagnostic_label: SharedString,
+    generation: u64,
 }
 
 impl ImageRenderRequest {
@@ -143,6 +144,7 @@ impl ImageRenderRequest {
         size: ImageRenderSize,
         scale_factor: f32,
         object_fit: ObjectFit,
+        generation: u64,
     ) -> Self {
         let scale_factor = normalize_scale_factor(scale_factor);
         Self {
@@ -151,6 +153,7 @@ impl ImageRenderRequest {
             size,
             scale_factor_bits: scale_factor.to_bits(),
             object_fit,
+            generation,
         }
     }
 
@@ -159,10 +162,15 @@ impl ImageRenderRequest {
         &self.resource
     }
 
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
     pub(super) fn has_same_content(&self, other: &Self) -> bool {
         self.resource == other.resource
             && self.scale_factor_bits == other.scale_factor_bits
             && self.object_fit == other.object_fit
+            && self.generation == other.generation
     }
 }
 
@@ -170,11 +178,15 @@ impl ImageRenderRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct CompressedImageSource {
     resource: AssetLocation,
+    generation: u64,
 }
 
 impl CompressedImageSource {
-    pub(crate) fn new(resource: AssetLocation) -> Self {
-        Self { resource }
+    pub(crate) fn new(resource: AssetLocation, generation: u64) -> Self {
+        Self {
+            resource,
+            generation,
+        }
     }
 }
 
@@ -279,8 +291,10 @@ impl Asset for ImageAssetLoader {
         source: Self::Source,
         cx: &mut App,
     ) -> impl Future<Output = Self::Output> + Send + 'static {
-        let compressed_preload =
-            cx.fetch_asset::<CompressedImageLoader>(&CompressedImageSource::new(source.clone()));
+        let generation = cx.image_resource_generation(&source);
+        let compressed_preload = cx.fetch_asset::<CompressedImageLoader>(
+            &CompressedImageSource::new(source.clone(), generation),
+        );
         let svg_renderer = cx.svg_renderer();
         let pipeline_config = cx.image_pipeline_config();
         let image_config = pipeline_config.animated;
@@ -312,8 +326,10 @@ impl Asset for ImageAssetLoader {
             data = data.with_processing_metrics(compressed_len, processing_duration);
             // Reuse the same ImageId across re-decodes of this resource so a pending atlas
             // retirement can be canceled when the same pixels become visible again.
-            data.id =
-                crate::interned_render_image_id(TypeId::of::<ImageAssetLoader>(), hash(&source));
+            data.id = crate::interned_render_image_id(
+                TypeId::of::<ImageAssetLoader>(),
+                hash(&(&source, generation)),
+            );
             record_image_metrics(
                 compressed_len,
                 data.resident_byte_len(),
@@ -363,9 +379,7 @@ impl Asset for SizedImageAssetLoader {
         let image_config = pipeline_config.animated;
         let slow_image_threshold = pipeline_config.slow_image_threshold;
         let image_input = SizedImageInput::PreloadedBytes(cx.fetch_asset::<CompressedImageLoader>(
-            &CompressedImageSource {
-                resource: source.resource.clone(),
-            },
+            &CompressedImageSource::new(source.resource.clone(), source.generation()),
         ));
         async move {
             let processing_started = Instant::now();
@@ -383,9 +397,9 @@ impl Asset for SizedImageAssetLoader {
             data = data
                 .with_scale_factor(scale_factor)
                 .with_processing_metrics(compressed_len, processing_duration);
-            // The source hash covers the resource, decode target, scale factor, and object
-            // fit, so a matching key always yields pixel-identical frames and can safely
-            // reuse the previous ImageId (and therefore a still-pending GPU allocation).
+            // The source hash covers the resource, generation, decode target, scale factor,
+            // and object fit, so a matching key always yields pixel-identical frames and can
+            // safely reuse the previous ImageId (and therefore a still-pending GPU allocation).
             data.id = crate::interned_render_image_id(
                 TypeId::of::<SizedImageAssetLoader>(),
                 hash(&source),

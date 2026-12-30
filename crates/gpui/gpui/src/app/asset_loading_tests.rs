@@ -23,15 +23,84 @@ impl crate::AssetSource for CountingImageAssets {
     }
 }
 
-fn image_assets(loads: Arc<AtomicUsize>) -> CountingImageAssets {
+fn encoded_png(color: image::Rgba<u8>) -> Vec<u8> {
     let mut bytes = std::io::Cursor::new(Vec::new());
-    image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255]))
+    image::RgbaImage::from_pixel(4, 4, color)
         .write_to(&mut bytes, image::ImageFormat::Png)
         .expect("test PNG should encode");
+    bytes.into_inner()
+}
+
+fn image_assets(loads: Arc<AtomicUsize>) -> CountingImageAssets {
     CountingImageAssets {
-        bytes: bytes.into_inner(),
+        bytes: encoded_png(image::Rgba([255, 0, 0, 255])),
         loads,
     }
+}
+
+#[test]
+fn invalidating_image_resource_reloads_active_sized_request() {
+    let mut test = TestAppContext::single();
+    let source = AssetLocation::Embedded(SharedString::from("replaced-icon.png"));
+    let loads = Arc::new(AtomicUsize::new(0));
+    let (old_request, old_pin) = test.update(|cx| {
+        cx.asset_source = Arc::new(image_assets(loads.clone()));
+        let request = cx
+            .image_render_request(
+                source.clone(),
+                size(px(32.0), px(32.0)),
+                1.0,
+                ObjectFit::Cover,
+            )
+            .expect("test target should be valid");
+        let pin = cx.pin_sized_image_request(&request);
+        (request, pin)
+    });
+    test.run_until_parked();
+    let old_image = test.update(|cx| {
+        cx.cached_asset_lease::<crate::SizedImageLoader>(&old_request)
+            .expect("old request should be cached")
+            .get()
+            .expect("old image should be ready")
+            .expect("old image should decode")
+    });
+
+    let (new_request, new_pin) = test.update(|cx| {
+        cx.asset_source = Arc::new(CountingImageAssets {
+            bytes: encoded_png(image::Rgba([0, 0, 255, 255])),
+            loads: loads.clone(),
+        });
+        cx.invalidate_image_resource(&source);
+        let request = cx
+            .image_render_request(
+                source.clone(),
+                size(px(32.0), px(32.0)),
+                1.0,
+                ObjectFit::Cover,
+            )
+            .expect("test target should be valid");
+        assert_ne!(request, old_request);
+        let pin = cx.pin_sized_image_request(&request);
+        (request, pin)
+    });
+    test.run_until_parked();
+    test.update(|cx| {
+        let new_image = cx
+            .cached_asset_lease::<crate::SizedImageLoader>(&new_request)
+            .expect("new request should be cached")
+            .get()
+            .expect("new image should be ready")
+            .expect("new image should decode");
+        assert_ne!(new_image.as_bytes(0), old_image.as_bytes(0));
+
+        cx.release_sized_image_element_pin(&old_request, old_pin, None, None);
+        assert!(
+            cx.cached_asset_lease::<crate::SizedImageLoader>(&old_request)
+                .is_none(),
+            "stale generation must retire instead of entering the idle cache"
+        );
+        cx.release_sized_image_element_pin(&new_request, new_pin, None, None);
+    });
 }
 
 #[test]
