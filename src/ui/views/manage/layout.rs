@@ -118,14 +118,13 @@ pub(super) fn version_header(
                         c,
                         "manage-instance-directory",
                         lucide_gpui::icon!(folder_open),
-                        t!("Library.open"),
+                        t!("Library.file_locations"),
                     )
                     .size(px(36.))
                     .rounded_full()
                     .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(entry) = cx.global::<ManagePageState>().selected() {
-                            this.instance_menu = Some(InstanceMenu::Locations(entry.path.clone()));
-                            cx.notify();
+                        if let Some(path) = cx.global::<ManagePageState>().selected().map(|v| v.path.clone()) {
+                            this.show_locations(&path, cx);
                         }
                     })),
                 )

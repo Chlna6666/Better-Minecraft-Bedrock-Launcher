@@ -44,6 +44,7 @@ mod imports;
 pub(crate) use imports::pick_version_package;
 mod layout;
 mod library;
+mod locations;
 mod level_dat_bridge;
 pub(crate) mod level_dat_editor;
 mod level_dat_schema;

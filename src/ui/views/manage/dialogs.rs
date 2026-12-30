@@ -974,12 +974,12 @@ pub(super) fn render_mod_type_dialog(
 #[derive(Clone)]
 pub(super) enum InstanceMenu {
     Actions(SharedString),
-    Locations(SharedString),
+    Locations(locations::Sheet),
     Add,
 }
 
 fn instance_locations(
-    path: &SharedString,
+    sheet: &locations::Sheet,
     c: &ThemeColors,
     view: &Entity<ManagePageView>,
     cx: &App,
@@ -992,6 +992,7 @@ fn instance_locations(
     let handle = modal::DismissHandle::new();
     let close = handle.clone();
     let weak = view.downgrade();
+    let path = &sheet.path;
     let title = cx
         .global::<ManagePageState>()
         .versions
@@ -1063,7 +1064,7 @@ fn instance_locations(
                                 .iter()
                                 .find(|entry| entry.path == reveal_path)
                             {
-                                view.open_path_background(entry.path.clone(), cx);
+                                view.open_location(std::path::Path::new(entry.path.as_ref()).to_owned(), cx);
                             }
                             view.instance_menu = None;
                             cx.notify();
@@ -1078,127 +1079,40 @@ fn instance_locations(
         .border_1()
         .border_color(c.border)
         .overflow_hidden();
-    for (index, (name, label, glyph, tab, resource_kind)) in [
-        (
-            "minecraftWorlds",
-            t!("ManagePage.tabs.maps"),
-            lucide_gpui::icon!(map),
-            ManageTab::Map,
-            None,
-        ),
-        (
-            "resource_packs",
-            t!("ManagePage.tabs.resource"),
-            lucide_gpui::icon!(layers),
-            ManageTab::ResourcePack,
-            Some(ManagePackSubtype::Resource),
-        ),
-        (
-            "behavior_packs",
-            t!("Import.behaviorPacks"),
-            lucide_gpui::icon!(package),
-            ManageTab::ResourcePack,
-            Some(ManagePackSubtype::Behavior),
-        ),
-        (
-            "skin_packs",
-            t!("Import.skinPacks"),
-            lucide_gpui::icon!(shirt),
-            ManageTab::SkinPack,
-            None,
-        ),
-        (
-            "screenshots",
-            t!("ManagePage.tabs.screenshots"),
-            lucide_gpui::icon!(image),
-            ManageTab::Screenshot,
-            None,
-        ),
-        (
-            "mods",
-            t!("ManagePage.tabs.mods"),
-            lucide_gpui::icon!(puzzle),
-            ManageTab::Mod,
-            None,
-        ),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let owner = weak.clone();
-        let target = path.clone();
-        list = list.child(
-            selectable(c, SharedString::from(format!("instance-location-{name}")))
-                .w_full()
-                .h(px(43.))
-                .flex_none()
-                .px(px(12.))
-                .when(index != 0, |row| row.border_t_1().border_color(c.border))
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .child(
-                    div()
-                        .flex_none()
-                        .child(themed_icon(glyph, 16., c.text_secondary)),
-                )
-                .child(
-                    v_stack()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .child(
-                            div()
-                                .truncate()
-                                .text_size(px(13.))
-                                .line_height(px(17.))
-                                .child(label),
-                        )
-                        .child(
-                            div()
-                                .truncate()
-                                .text_size(px(11.))
-                                .line_height(px(14.))
-                                .text_color(c.text_secondary)
-                                .child(name),
-                        ),
-                )
-                .child(div().flex_none().child(themed_icon(
-                    lucide_gpui::icon!(chevron_right),
-                    14.,
-                    c.text_muted,
-                )))
-                .on_click(move |event, _, cx| {
-                    if !event.standard_click() {
-                        return;
-                    }
-                    cx.stop_propagation();
-                    let _ = owner.update(cx, |this, cx| {
-                        let chosen = cx.update_global(|state: &mut ManagePageState, _| {
-                            let Some(folder) = state
-                                .versions
-                                .iter()
-                                .find(|entry| entry.path == target)
-                                .map(|entry| entry.folder.clone())
-                            else {
-                                return false;
-                            };
-                            if !state.select(&folder, &target) {
-                                return false;
-                            }
-                            if let Some(kind) = resource_kind {
-                                state.pack_subtype = kind;
-                            }
-                            true
-                        });
-                        this.instance_menu = None;
-                        if chosen {
-                            this.set_tab(tab, cx);
-                            this.sync_data_requests(cx);
+    for row in sheet.rows() {
+        let enabled = row.path.is_some();
+        let id = SharedString::from(format!("instance-location-{}-{}", row.key, row.index));
+        let base = if enabled { selectable(c, id.clone()) } else { div().id(id.clone()) };
+        let row_view = base
+            .debug_selector(|| id.to_string())
+            .w_full()
+            .h(px(43.))
+            .flex_none()
+            .px(px(12.))
+            .when(!row.first, |row| row.border_t_1().border_color(c.border))
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .child(themed_icon(row.glyph, 16., c.text_secondary).flex_none())
+            .child(
+                v_stack().flex_1().min_w(px(0.))
+                    .child(div().truncate().text_size(px(13.)).line_height(px(17.)).child(row.label))
+                    .child(div().truncate().text_size(px(11.)).line_height(px(14.))
+                        .text_color(c.text_secondary).child(row.detail)),
+            )
+            .tab_stop(enabled)
+            .when(!enabled, |row| row.opacity(0.60))
+            .when_some(row.path, |row, path| {
+                let owner = weak.clone();
+                row.child(themed_icon(lucide_gpui::icon!(external_link), 14., c.text_muted).flex_none())
+                    .on_click(move |event, _, cx| {
+                        if event.standard_click() {
+                            cx.stop_propagation();
+                            let _ = owner.update(cx, |this, cx| this.open_location(path.clone(), cx));
                         }
-                        cx.notify();
-                    });
-                }),
-        );
+                    })
+            });
+        list = list.child(crate::ui::components::tooltip::Tooltip::new(row.tooltip).attach(row_view));
     }
     let copy_path = path.to_string();
     let panel = dialog::container(c, px(488.))
@@ -1221,7 +1135,7 @@ fn instance_locations(
                                 div()
                                     .text_size(px(12.))
                                     .text_color(c.text_secondary)
-                                    .child(t!("Library.location_in_launcher")),
+                                    .child(t!("Library.open_in_file_manager")),
                             )
                             .child(list),
                     ),
@@ -1279,7 +1193,8 @@ fn instance_menu(
     let dismiss = handle.clone();
     let weak = view.downgrade();
     let path = match &menu {
-        InstanceMenu::Actions(path) | InstanceMenu::Locations(path) => Some(path.clone()),
+        InstanceMenu::Actions(path) => Some(path.clone()),
+        InstanceMenu::Locations(sheet) => Some(sheet.path.clone()),
         InstanceMenu::Add => None,
     };
     let item = |id: &'static str,
@@ -1330,7 +1245,7 @@ fn instance_menu(
     };
     let mut rows = v_stack().gap(px(1.)).px(px(24.)).pb(px(20.));
     let title = match menu {
-        InstanceMenu::Locations(path) => return instance_locations(&path, c, view, cx),
+        InstanceMenu::Locations(sheet) => return instance_locations(&sheet, c, view, cx),
         InstanceMenu::Add => {
             rows = rows
                 .child(item(
@@ -1400,12 +1315,12 @@ fn instance_menu(
                 ))
                 .child(item(
                     "instance-menu-folder",
-                    t!("Library.open"),
+                    t!("Library.file_locations"),
                     lucide_gpui::icon!(folder_open),
                     false,
-                    |v, target, _, _cx| {
+                    |v, target, _, cx| {
                         if let Some(entry) = target {
-                            v.instance_menu = Some(InstanceMenu::Locations(entry.path));
+                            v.show_locations(&entry.path, cx);
                         }
                     },
                 ))

@@ -134,8 +134,7 @@ pub(super) fn render_page(
             link_action(colors, "instance-settings-files", t!("Html.open")).on_click(
                 move |_, _, cx| {
                     let _ = files.update(cx, |this, cx| {
-                        this.instance_menu = Some(super::InstanceMenu::Locations(path.clone()));
-                        cx.notify();
+                        this.show_locations(&path, cx);
                     });
                 },
             ),

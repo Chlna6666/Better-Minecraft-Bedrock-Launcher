@@ -155,13 +155,14 @@ fn is_bloader_mod_type(kind: &str) -> bool {
     )
 }
 
+pub(crate) fn mod_roots(game_dir: &Path) -> [(&'static str, PathBuf); 2] {
+    [("bloader", game_dir.join("BLoader").join("mods")), ("shared", game_dir.join("mods"))]
+}
+
 fn scan_mods(game_dir: &Path) -> Result<Vec<ManagedModInfo>, String> {
     let registrations = crate::core::levilamina::mod_registration_index(game_dir)?;
     let mut mods = Vec::new();
-    for (owner, root) in [
-        ("bloader", game_dir.join("BLoader").join("mods")),
-        ("shared", game_dir.join("mods")),
-    ] {
+    for (owner, root) in mod_roots(game_dir) {
         if !root.is_dir() {
             continue;
         }
