@@ -313,7 +313,7 @@ fn start_system_registration_check(request_id: u64, trigger: UwpSafetyGuideTrigg
                 Ok(registration) => {
                     let tour_visible = cx
                         .try_global::<super::state::OnboardingTourState>()
-                        .is_some_and(|tour| tour.visible);
+                        .is_some_and(|tour| tour.blocks_startup());
                     cx.update_global(|state: &mut UwpSafetyGuideState, _cx| {
                         state.apply_check(request_id, registration, tour_visible)
                     })

@@ -61,6 +61,7 @@ enum EasterEggPhase {
 }
 
 pub(super) struct EasterEggState {
+    interceptor: Option<Subscription>,
     matcher: SecretMatcher,
     phase: EasterEggPhase,
     timeline_task: Option<Task<()>>,
@@ -69,6 +70,7 @@ pub(super) struct EasterEggState {
 impl Default for EasterEggState {
     fn default() -> Self {
         Self {
+            interceptor: None,
             matcher: SecretMatcher::default(),
             phase: EasterEggPhase::Idle,
             timeline_task: None,
@@ -81,30 +83,60 @@ impl EasterEggState {
         !matches!(self.phase, EasterEggPhase::Idle)
     }
 
+    fn detach(&mut self) -> Option<Point<Pixels>> {
+        self.interceptor.take();
+        self.timeline_task.take();
+        self.matcher.reset();
+        self.finish()
+    }
+
+    fn finish(&mut self) -> Option<Point<Pixels>> {
+        match std::mem::replace(&mut self.phase, EasterEggPhase::Idle) {
+            EasterEggPhase::Exploding {
+                original_origin,
+                window_was_moved: true,
+                ..
+            } => original_origin,
+            _ => None,
+        }
+    }
+
     fn is_counting_down(&self) -> bool {
         matches!(self.phase, EasterEggPhase::Countdown { .. })
     }
 }
 
 impl MainWindowView {
-    pub(super) fn install_easter_egg_interceptor(
+    /// Detached presentations stay alive, but must not own keyboard input or move the shared window.
+    pub(crate) fn set_presented(
         &mut self,
+        presented: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !presented {
+            let was_active = self.easter_egg.is_active();
+            restore_window(self.easter_egg.detach(), window);
+            if was_active {
+                cx.notify();
+            }
+            return;
+        }
+        if self.easter_egg.interceptor.is_some() {
+            return;
+        }
         let view = cx.entity().downgrade();
         let window_id = window.window_handle().window_id();
-        self._window_subscriptions
-            .push(cx.intercept_keystrokes(move |event, window, cx| {
-                if window.window_handle().window_id() != window_id {
-                    return;
-                }
-                if let Err(error) = view.update(cx, |this, cx| {
-                    this.handle_easter_egg_keystroke(event, window, cx);
-                }) {
-                    tracing::debug!(?error, "easter egg keystroke target was released");
-                }
-            }));
+        self.easter_egg.interceptor = Some(cx.intercept_keystrokes(move |event, window, cx| {
+            if window.window_handle().window_id() != window_id {
+                return;
+            }
+            if let Err(error) = view.update(cx, |this, cx| {
+                this.handle_easter_egg_keystroke(event, window, cx);
+            }) {
+                tracing::debug!(?error, "easter egg keystroke target was released");
+            }
+        }));
     }
 
     fn handle_easter_egg_keystroke(
@@ -194,17 +226,7 @@ impl MainWindowView {
     }
 
     fn finish_easter_egg(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let EasterEggPhase::Exploding {
-            original_origin: Some(origin),
-            window_was_moved: true,
-            ..
-        } = self.easter_egg.phase
-        {
-            if !window.set_window_origin(origin) {
-                tracing::warn!("easter egg: failed to restore native window origin");
-            }
-        }
-        self.easter_egg.phase = EasterEggPhase::Idle;
+        restore_window(self.easter_egg.finish(), window);
         cx.notify();
     }
 
@@ -268,6 +290,14 @@ impl MainWindowView {
             root = root.left(content_offset.x).top(content_offset.y);
         }
         root.child(overlay)
+    }
+}
+
+fn restore_window(origin: Option<Point<Pixels>>, window: &mut Window) {
+    if let Some(origin) = origin
+        && !window.set_window_origin(origin)
+    {
+        tracing::warn!("easter egg: failed to restore native window origin");
     }
 }
 
@@ -444,6 +474,29 @@ pub(super) fn verify_easter_egg_logic() {
         }),
         None
     );
+
+    let mut state = EasterEggState::default();
+    let origin = point(px(12.), px(34.));
+    assert!(!state.matcher.push(SECRET[0], start));
+    state.phase = EasterEggPhase::Countdown { started_at: start };
+    assert_eq!(state.detach(), None);
+    assert!(!state.is_active());
+    for &digit in &SECRET[1..] {
+        assert!(
+            !state.matcher.push(digit, start),
+            "a partial code cannot cross presentations"
+        );
+    }
+    for moved in [false, true] {
+        state.phase = EasterEggPhase::Exploding {
+            started_at: start,
+            original_origin: Some(origin),
+            native_positioning: moved,
+            window_was_moved: moved,
+        };
+        assert_eq!(state.detach(), moved.then_some(origin));
+        assert_eq!(state.detach(), None, "restore a moved window just once");
+    }
 
     let peak = shake_offset(Duration::from_millis(10));
     assert!(peak.x != px(0.) || peak.y != px(0.));

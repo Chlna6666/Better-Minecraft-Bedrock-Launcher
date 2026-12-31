@@ -915,7 +915,7 @@ impl Render for Manager {
             .child(self.entries(&c, cx))
             .child(self.footer(&c, cx));
         let menu = cx.global::<DropdownOverlayState>();
-        if dropdown::has_interactive_overlay(window, menu) {
+        let root = if dropdown::has_interactive_overlay(window, menu) {
             root.child(
                 div()
                     .absolute()
@@ -924,7 +924,8 @@ impl Render for Manager {
             )
         } else {
             root
-        }
+        };
+        root.child(crate::ui::components::toast::window_layer(window, cx))
     }
 }
 

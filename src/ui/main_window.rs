@@ -25,7 +25,6 @@ mod chrome;
 mod chrome_view;
 mod controls;
 mod dropdown_overlay;
-mod easter_egg;
 mod page_loading;
 mod page_overlay;
 mod page_registry;
@@ -33,6 +32,7 @@ mod route_effects;
 pub(crate) mod startup_entrance;
 mod support;
 mod update_flow;
+mod startup_dialogs;
 
 use background_support::*;
 use support::*;
@@ -264,9 +264,9 @@ pub struct MainWindowView {
     diagnostics_visible: bool,
     agreement_render_state: Arc<AgreementRenderState>,
     last_auth_blocked: Option<bool>,
+    startup_dialogs: startup_dialogs::Lane,
     last_handled_game_launch: Option<String>,
     game_diagnostics_listener_installed: bool,
-    easter_egg: easter_egg::EasterEggState,
 }
 
 impl MainWindowView {
@@ -591,49 +591,6 @@ impl MainWindowView {
         } else {
             root.child(page)
         };
-        // Like the HTML top layer, modal surfaces and their hit targets sit above
-        // page notifications. A stale actionable toast must not intercept the
-        // primary button in a newly opened dialog or right-side sheet.
-        if model.toast_visible {
-            use crate::ui::components::toast::{
-                ToastPlacement, ToastSlideDirection, ToastStackDirection,
-            };
-            let toast_state = cx.global::<crate::ui::components::toast::ToastState>();
-            let mut options = toast_state.overlay_options();
-            if matches!(&model.route, RouteTarget::Builtin(AppRoute::Home)) {
-                if model.window_width <= px(860.) {
-                    options.placement = ToastPlacement::TopCenter;
-                    options.stack_direction = ToastStackDirection::Down;
-                    options.slide_direction = ToastSlideDirection::FromTop;
-                    options.insets.top = px(70.) + page_top;
-                } else {
-                    options.placement = ToastPlacement::BottomRight;
-                    // Long notifications must not grow over the launch button
-                    // or the centered instance strip.
-                    options.insets.left = model.window_width * 0.5 + px(145.);
-                }
-            }
-            root = root.child(crate::ui::components::toast::render_overlay(
-                window,
-                cx,
-                &model.theme_colors,
-                model.now,
-                toast_state,
-                options,
-            ));
-        }
-
-        if model.toast_breadcrumb_visible {
-            let toast_state = cx.global::<crate::ui::components::toast::ToastState>();
-            root = root.child(crate::ui::components::toast::render_breadcrumb_overlay(
-                window,
-                cx,
-                &model.theme_colors,
-                model.now,
-                toast_state,
-            ));
-        }
-
         if let Some(chrome_view) = &self.chrome_view {
             // Keep the chrome root as a normal reactive view so its brand/nav/auth/control
             // cache boundaries can reconcile independently. Caching or marking the whole surface
@@ -752,11 +709,12 @@ impl MainWindowView {
             cx,
         ));
 
-        if !model.agreement_render_state.visible && model.diagnostics_visible {
+        let startup_gate_closed = Self::startup_gate_closed(cx);
+        if !startup_gate_closed && !model.agreement_render_state.visible && model.diagnostics_visible {
             crate::ui::overlays::diagnostics::trigger_auto_sentry_submit(cx);
         }
 
-        let diagnostics_overlay = (!model.agreement_render_state.visible && model.diagnostics_visible)
+        let diagnostics_overlay = (!startup_gate_closed && !model.agreement_render_state.visible && model.diagnostics_visible)
             .then(|| crate::ui::overlays::diagnostics::render_diagnostics_overlay(
                 &model.theme_colors,
                 model.window_width,
@@ -773,9 +731,36 @@ impl MainWindowView {
             crate::ui::overlays::diagnostics::close_operation_report, window, cx,
         ));
 
-        let should_render_update_modal = !model.agreement_render_state.visible
-            && !model.diagnostics_visible
-            && model.show_update_modal;
+        use startup_dialogs::{Dialog, Requests};
+        let pending_update = Self::pending_update_ready(cx);
+        let requests = Requests {
+            #[cfg(target_os = "linux")]
+            dependencies: cx.global::<crate::ui::state::linux_runtime::LinuxRuntimeState>().visible,
+            update: model.show_update_modal || pending_update,
+            #[cfg(windows)]
+            launch_prerequisite: model.launch_prereq_visible,
+            launcher: model.launcher_snapshot.show_modal,
+            ..Requests::default()
+        };
+        let manual_overlay = auth_blocked
+            || cx.global::<crate::ui::state::import::ImportOverlayState>()
+                .entity_in(self.window_id).is_some()
+            || crate::plugins::runtime::active_modal(cx).is_some()
+            || cx.global::<crate::ui::state::game_diagnostics::GameDiagnosticsState>()
+                .pending.is_some();
+        let dialog = self.startup_dialogs.choose(
+            startup_gate_closed || model.agreement_render_state.visible,
+            manual_overlay,
+            requests,
+        );
+        if dialog == Some(Dialog::Update) && pending_update
+            && Self::present_pending_update(model.now, cx)
+        {
+            cx.notify();
+        }
+        let should_render_update_modal = dialog == Some(Dialog::Update) && model.show_update_modal;
+        auth_blocked |= dialog.is_some();
+        let mut update_layer_mounted = false;
         if should_render_update_modal {
             let (
                 release,
@@ -840,6 +825,7 @@ impl MainWindowView {
                     model.theme_accent,
                     cx.global::<I18n>(),
                 );
+                update_layer_mounted = true;
                 root = root.child(crate::ui::components::modal::retained_dialog_keyboard(
                     update_layer,
                     "update-dialog-keyboard",
@@ -855,40 +841,54 @@ impl MainWindowView {
             self.pause_update_markdown_view(cx);
         }
 
-        if !model.agreement_render_state.visible {
-            #[cfg(target_os = "linux")]
-            {
-                let state = cx.global::<crate::ui::state::linux_runtime::LinuxRuntimeState>();
-                let visible = state.visible;
-                auth_blocked |= visible;
-                let layer = crate::ui::overlays::linux_runtime::render(state, &model.theme_colors);
-                root = root.child(crate::ui::components::modal::retained_dialog_keyboard(
-                    layer,
-                    "linux-runtime-keyboard",
-                    visible,
-                    crate::ui::hooks::use_linux_runtime::dismiss,
-                    window,
-                    cx,
-                ));
-            }
-
-            if model.launcher_snapshot.show_modal {
-                auth_blocked = true;
-                root = root.child(crate::ui::overlays::launcher::render_launcher_overlay(
-                    &model.launcher_snapshot,
-                    window,
-                    cx,
-                ));
-            }
-
-            #[cfg(target_os = "windows")]
-            {
-                auth_blocked |= model.launch_prereq_visible;
-                root = root.child(crate::ui::overlays::launch_prereq::render(window, cx));
-            }
+        if !update_layer_mounted {
+            root = root.child(crate::ui::components::modal::retained_dialog_keyboard(
+                Empty.into_any_element(),
+                "update-dialog-keyboard",
+                false,
+                crate::ui::overlays::update::dismiss_if_idle,
+                window,
+                cx,
+            ));
         }
 
-        if !model.agreement_render_state.visible
+        #[cfg(target_os = "linux")]
+        {
+            let visible = dialog == Some(Dialog::Dependencies);
+            auth_blocked |= visible;
+            let layer = if visible {
+                let state = cx.global::<crate::ui::state::linux_runtime::LinuxRuntimeState>();
+                crate::ui::overlays::linux_runtime::render(state, &model.theme_colors)
+            } else {
+                Empty.into_any_element()
+            };
+            root = root.child(crate::ui::components::modal::retained_dialog_keyboard(
+                layer,
+                "linux-runtime-keyboard",
+                visible,
+                crate::ui::hooks::use_linux_runtime::dismiss,
+                window,
+                cx,
+            ));
+        }
+
+        if dialog == Some(Dialog::Launcher) {
+            auth_blocked = true;
+            root = root.child(crate::ui::overlays::launcher::render_launcher_overlay(
+                &model.launcher_snapshot,
+                window,
+                cx,
+            ));
+        }
+
+        #[cfg(windows)]
+        {
+            let visible = dialog == Some(Dialog::LaunchPrerequisite);
+            auth_blocked |= visible;
+            root = root.child(crate::ui::overlays::launch_prereq::render_if(visible, window, cx));
+        }
+
+        if !startup_gate_closed && !model.agreement_render_state.visible
             && let Some(modal) = crate::plugins::runtime::active_modal(cx)
         {
             auth_blocked = true;
@@ -921,7 +921,7 @@ impl MainWindowView {
             }
         }
 
-        if !model.agreement_render_state.visible
+        if !startup_gate_closed && !model.agreement_render_state.visible
             && !model.diagnostics_visible
             && let Some(game_diagnostics) = crate::ui::overlays::game_diagnostics::render(
                 &model.theme_colors,
@@ -935,6 +935,25 @@ impl MainWindowView {
         }
 
         (root, auth_blocked)
+    }
+
+    /// Gates shared by the primary window and its outer onboarding host.
+    fn startup_gate_closed(cx: &App) -> bool {
+        if !cx.global::<AgreementState>().accepted {
+            return true;
+        }
+        #[cfg(any(windows, target_os = "linux"))]
+        if cx.global::<crate::ui::onboarding::state::OnboardingTourState>().blocks_startup() {
+            return true;
+        }
+        #[cfg(windows)]
+        if crate::ui::overlays::storage_migration::visible(cx)
+            || cx.try_global::<crate::ui::onboarding::uwp_safety::UwpSafetyGuideState>()
+                .is_some_and(|s| s.visible)
+        {
+            return true;
+        }
+        false
     }
 
     fn render_plugin_modal(
@@ -1734,21 +1753,18 @@ impl Render for MainWindowView {
         {
             auth_blocked |= crate::ui::overlays::storage_migration::visible(cx);
         }
-        let root = self
-            .compose_easter_egg(root, &model, window, cx)
-            .on_drop(cx.listener(|_, paths: &ExternalPaths, window, cx| {
-                if cx.global::<AgreementState>().is_visible() {
-                    return;
-                }
-                #[cfg(windows)]
-                if crate::ui::overlays::storage_migration::visible(cx) {
-                    return;
-                }
-                crate::ui::window::import::open_dropped_import_any(paths.paths(), window, cx);
-            }));
-        auth_blocked |= self.easter_egg.is_active();
+        let root = root.on_drop(cx.listener(|_, paths: &ExternalPaths, window, cx| {
+            if cx.global::<AgreementState>().is_visible() {
+                return;
+            }
+            #[cfg(windows)]
+            if crate::ui::overlays::storage_migration::visible(cx) {
+                return;
+            }
+            crate::ui::window::import::open_dropped_import_any(paths.paths(), window, cx);
+        }));
 
-        let import_overlay = if model.agreement_render_state.visible {
+        let import_overlay = if Self::startup_gate_closed(cx) || model.agreement_render_state.visible {
             None
         } else {
             crate::ui::window::import::render_import_overlay(&model.theme_colors, window, cx)
@@ -1788,6 +1804,50 @@ impl Render for MainWindowView {
                 .inset_0()
                 .child(self.dropdown_overlay_view.clone())
         }));
+
+        // Notifications belong to the final window layer, not a page or modal.
+        // Their shared renderer also defers above child-owned popup surfaces.
+        let mut root = root;
+        let page_top = crate::ui::components::page_shell::compact_chrome_extra(model.window_width);
+        if model.toast_visible {
+            use crate::ui::components::toast::{
+                ToastPlacement, ToastSlideDirection, ToastStackDirection,
+            };
+            let toast_state = cx.global::<crate::ui::components::toast::ToastState>();
+            let mut options = toast_state.overlay_options();
+            if matches!(&model.route, RouteTarget::Builtin(AppRoute::Home)) {
+                if model.window_width <= px(860.) {
+                    options.placement = ToastPlacement::TopCenter;
+                    options.stack_direction = ToastStackDirection::Down;
+                    options.slide_direction = ToastSlideDirection::FromTop;
+                    options.insets.top = px(70.) + page_top;
+                } else {
+                    options.placement = ToastPlacement::BottomRight;
+                    // Long notifications must not grow over the launch button
+                    // or the centered instance strip.
+                    options.insets.left = model.window_width * 0.5 + px(145.);
+                }
+            }
+            root = root.child(crate::ui::components::toast::render_overlay(
+                window,
+                cx,
+                &model.theme_colors,
+                model.now,
+                toast_state,
+                options,
+            ));
+        }
+
+        if model.toast_breadcrumb_visible {
+            let toast_state = cx.global::<crate::ui::components::toast::ToastState>();
+            root = root.child(crate::ui::components::toast::render_breadcrumb_overlay(
+                window,
+                cx,
+                &model.theme_colors,
+                model.now,
+                toast_state,
+            ));
+        }
 
         if let Some(chrome) = &self.chrome_view
             && self.last_auth_blocked != Some(auth_blocked)
@@ -1851,11 +1911,6 @@ impl Render for MainWindowView {
 #[cfg(test)]
 mod tests {
     use super::route_transition_direction;
-
-    #[test]
-    fn c4_easter_egg_logic() {
-        super::easter_egg::verify_easter_egg_logic();
-    }
 
     #[test]
     fn route_transition_follows_navigation_order() {

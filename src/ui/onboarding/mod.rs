@@ -37,6 +37,7 @@ fn finish(cx: &mut App) {
             return None;
         }
         state.visible = false;
+        state.finishing = true;
         state.coach = None;
         state.error = None;
         Some(state.generation)
@@ -55,24 +56,27 @@ fn finish(cx: &mut App) {
                 Ok(Err(error)) => Some(error.to_string()),
                 Err(error) => Some(error),
             };
-            if let Some(error) = error {
-                cx.update_global(|state: &mut OnboardingTourState, _| {
-                    if state.generation == generation && !state.visible {
-                        state.visible = true;
-                        state.error = Some(crate::localized_text!(
-                            "Onboarding.error.persist",
-                            error = error
-                        ));
-                    }
-                });
+            let completed = cx.update_global(|state: &mut OnboardingTourState, _| {
+                if state.generation != generation || !state.finishing {
+                    return false;
+                }
+                state.finishing = false;
+                if let Some(error) = error {
+                    state.visible = true;
+                    state.error = Some(crate::localized_text!(
+                        "Onboarding.error.persist",
+                        error = error
+                    ));
+                    false
+                } else {
+                    true
+                }
+            });
+            if !completed {
                 return;
             }
             #[cfg(target_os = "linux")]
-            if cx.global::<OnboardingTourState>().generation == generation
-                && !cx.global::<OnboardingTourState>().visible
-            {
-                crate::ui::hooks::use_linux_runtime::onboarding_finished(cx);
-            }
+            crate::ui::hooks::use_linux_runtime::onboarding_finished(cx);
             #[cfg(target_os = "windows")]
             {
                 cx.update_global(

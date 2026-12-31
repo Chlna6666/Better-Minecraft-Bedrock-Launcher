@@ -10,7 +10,7 @@ use std::{sync::Arc, time::Duration};
 pub fn start_startup_check(cx: &mut App) {
     let onboarding = cx
         .global::<crate::ui::onboarding::state::OnboardingTourState>()
-        .visible;
+        .blocks_startup();
     let request_id = cx.update_global(|state: &mut LinuxRuntimeState, _| {
         if state.check_started {
             None

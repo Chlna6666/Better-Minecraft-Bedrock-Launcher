@@ -5,9 +5,13 @@ use crate::ui::state::launch_prereq::LaunchPrereqState;
 mod legacy;
 
 pub fn render(window: &mut Window, cx: &mut App) -> AnyElement {
-    let state = cx.global::<LaunchPrereqState>();
     // Onboarding is a separate guided tour, not a launch modal.
-    let visible = state.needs_attention();
+    let visible = cx.global::<LaunchPrereqState>().needs_attention();
+    render_if(visible, window, cx)
+}
+
+pub(crate) fn render_if(visible: bool, window: &mut Window, cx: &mut App) -> AnyElement {
+    let state = cx.global::<LaunchPrereqState>();
     let layer = if visible {
         legacy::render(state, window, cx)
     } else {

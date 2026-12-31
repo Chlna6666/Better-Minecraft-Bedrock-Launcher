@@ -190,37 +190,33 @@ impl MainWindowView {
             }
         }
 
-        let can_open_pending_modal = modal_pending_open && !cache_inflight && !needs_markdown_cache;
-        if !can_open_pending_modal && !should_hide_modal {
-            return changed;
+        if should_hide_modal {
+            changed |= cx.update_global(|update_state: &mut UpdateState, _| {
+                update_state.finish_close_if_elapsed(now)
+            });
         }
-
-        changed |= cx.update_global(|update_state: &mut UpdateState, _cx| {
-            let mut changed = false;
-            if modal_pending_open
-                && update_state.modal_pending_open
-                && !update_state.markdown_cache_refresh_inflight
-                && !update_state.md_cache_refresh_required()
-            {
-                update_state.modal_pending_open = false;
-                update_state.set_show_modal(true, now);
-                tracing::debug!(
-                    modal_visible = update_state.modal_visible,
-                    modal_animating = update_state.is_modal_render_animating(now),
-                    "update modal opened from cached markdown"
-                );
-                changed = true;
-            }
-
-            if should_hide_modal && update_state.finish_close_if_elapsed(now) {
-                tracing::debug!("update modal close animation finished");
-                changed = true;
-            }
-
-            changed
-        });
-
         changed
+    }
+
+    pub(super) fn pending_update_ready(cx: &App) -> bool {
+        let state = cx.global::<UpdateState>();
+        state.modal_pending_open
+            && state.available.is_some()
+            && !state.markdown_cache_refresh_inflight
+            && !state.md_cache_refresh_required()
+    }
+
+    // Only the main window's dialog lane consumes a prepared update request.
+    // Observers can cache the release notes while higher-priority UI is open.
+    pub(super) fn present_pending_update(now: Instant, cx: &mut Context<Self>) -> bool {
+        if !Self::pending_update_ready(cx) {
+            return false;
+        }
+        cx.update_global(|state: &mut UpdateState, _| {
+            state.set_show_modal(true, now);
+        });
+        tracing::debug!("update modal admitted by startup dialog lane");
+        true
     }
 
     pub(super) fn ensure_update_download_listener(&mut self, cx: &mut Context<Self>) -> bool {

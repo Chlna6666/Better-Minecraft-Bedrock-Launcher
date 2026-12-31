@@ -5,6 +5,7 @@ use gpui::Global;
 #[derive(Default)]
 pub struct OnboardingTourState {
     pub visible: bool,
+    pub(super) finishing: bool,
     pub(crate) system_locale: crate::i18n::Locale,
     pub(super) generation: usize,
     pub(super) coach: Option<super::lesson_copy::Topic>,
@@ -20,7 +21,13 @@ impl OnboardingTourState {
         self.system_locale = system_locale;
     }
 
+    /// The tour is not complete until its asynchronous persistence succeeds.
+    pub(crate) fn blocks_startup(&self) -> bool {
+        self.visible || self.finishing
+    }
+
     pub(super) fn reopen(&mut self) {
+        self.finishing = false;
         self.generation = self.generation.wrapping_add(1);
         self.error = None;
         self.coach = None;

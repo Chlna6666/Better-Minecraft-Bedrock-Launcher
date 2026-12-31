@@ -6,6 +6,16 @@ use gpui::*;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+// Deferred popup menus use GPUI's default priority. Window notifications are
+// the final foreground surface, even above a deferred popup inside a modal.
+const TOAST_LAYER_PRIORITY: usize = 100;
+
+pub(crate) fn top_layer(content: impl IntoElement) -> AnyElement {
+    deferred(content)
+        .with_priority(TOAST_LAYER_PRIORITY)
+        .into_any_element()
+}
+
 const MAX_TOASTS: usize = 3;
 const DEFAULT_DURATION: Duration = Duration::from_secs(3);
 const ERROR_DURATION: Duration = Duration::from_secs(30);
@@ -926,7 +936,10 @@ fn render_lane(
         // A single coalesced wake at the actual deadline; no idle frame loop.
         window.request_invalidation_at(deadline, cx);
     }
-    lane.into_any_element()
+    // Defer both paint and hitboxes: a later normal modal or a deferred
+    // dropdown must not blur, clip or cover the notification. The transparent
+    // lane itself is not occluding; only each actual card takes pointer input.
+    top_layer(lane)
 }
 
 impl ToastState {
@@ -987,6 +1000,61 @@ pub(crate) fn window_content_revision(window_id: WindowId, state: &ToastState) -
     hasher.finish()
 }
 
+/// Independent windows use the same root notification lane. Keep the
+/// per-window subscription in a keyed state, but compose the lane directly
+/// at the root (not inside a retained child whose deferred draw can outlive it).
+struct WindowToastSubscription {
+    window_id: WindowId,
+    revision: u64,
+    _subscription: Subscription,
+}
+
+pub(crate) fn window_layer<T: 'static>(window: &mut Window, cx: &mut Context<T>) -> AnyElement {
+    cx.default_global::<ToastState>();
+    let owner = cx.entity().downgrade();
+    let window_id = window.window_handle().window_id();
+    let _subscription = window.use_keyed_state("window-toast-host", cx, |_, cx| {
+        let revision = window_content_revision(window_id, cx.global::<ToastState>());
+        let subscription =
+            cx.observe_global::<ToastState>(move |this: &mut WindowToastSubscription, cx| {
+                let next = window_content_revision(this.window_id, cx.global::<ToastState>());
+                if this.revision != next {
+                    this.revision = next;
+                    let _ = owner.update(cx, |_, cx| cx.notify());
+                }
+            });
+        WindowToastSubscription {
+            window_id,
+            revision,
+            _subscription: subscription,
+        }
+    });
+    let now = window.animation_time();
+    let state = cx.global::<ToastState>();
+    let visible = has_visible_toasts(window_id, now, state);
+    let breadcrumb = has_visible_breadcrumb(window_id, now, state);
+    let mut layer = div().absolute().inset_0();
+    if visible || breadcrumb {
+        let colors = cx
+            .global::<crate::ui::state::theme::ThemeState>()
+            .colors(now);
+        if visible {
+            layer = layer.child(render_overlay(
+                window,
+                cx,
+                &colors,
+                now,
+                state,
+                state.overlay_options(),
+            ));
+        }
+        if breadcrumb {
+            layer = layer.child(render_breadcrumb_overlay(window, cx, &colors, now, state));
+        }
+    }
+    layer.into_any_element()
+}
+
 fn shell(colors: &ThemeColors, item: &ToastItem) -> impl IntoElement {
     // Use the same inverse surface in both themes; distinguish outcomes by
     // shape, not just hue. No green independent of the selected accent.
@@ -1026,6 +1094,7 @@ fn shell(colors: &ThemeColors, item: &ToastItem) -> impl IntoElement {
     }
     let close_button = div()
         .id(("toast-close", id.0))
+        .debug_selector(|| "window-toast-close".to_string())
         .tab_index(0)
         .flex_none()
         .size(px(CLOSE))
@@ -1075,7 +1144,12 @@ fn shell(colors: &ThemeColors, item: &ToastItem) -> impl IntoElement {
 
     h_stack()
         .id(("toast", id.0))
+        .debug_selector(|| "window-toast-card".to_string())
         .occlude()
+        // Mouse actions on a notification must not pull keyboard focus out of
+        // an open dialog. Tab navigation and keyboard activation still work.
+        // Capture is hit-tested on this card, never on its transparent lane.
+        .capture_any_mouse_down(|_, window, _| window.prevent_default())
         .size_full()
         .items_center()
         .gap(px(GAP))
@@ -1091,11 +1165,22 @@ fn shell(colors: &ThemeColors, item: &ToastItem) -> impl IntoElement {
         }])
         .on_hover(move |over, _, cx| {
             let now = Instant::now();
-            cx.update_global(|state: &mut ToastState, _| {
-                if let Some(item) = state.get_mut(id) {
-                    item.hover(*over, now);
-                }
-            });
+            let state = cx.global::<ToastState>();
+            // Deferred hitboxes can be replayed when a modal animates. Do not
+            // emit another global notification for the same hover state or
+            // for an already dismissed card being retired from the scene.
+            let changed = state
+                .items
+                .iter()
+                .chain(state.breadcrumb.iter())
+                .any(|item| item.id == id && item.active(now) && item.paused_at.is_some() != *over);
+            if changed {
+                cx.update_global(|state: &mut ToastState, _| {
+                    if let Some(item) = state.get_mut(id) {
+                        item.hover(*over, now);
+                    }
+                });
+            }
         })
         .child(content)
         .child(close_button)
@@ -1108,6 +1193,87 @@ mod tests {
     };
     use gpui::{SharedString, WindowId};
     use std::time::{Duration, Instant};
+
+    /// A settled virtual frame only: notification state/timers have their own
+    /// tests below. This isolates the deferred paint and hitbox ordering.
+    struct LayerProbe {
+        focus: gpui::FocusHandle,
+        modal_clicks: std::rc::Rc<std::cell::Cell<usize>>,
+        popup_clicks: std::rc::Rc<std::cell::Cell<usize>>,
+        toast_clicks: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    impl gpui::Render for LayerProbe {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            use gpui::*;
+            let modal_clicks = self.modal_clicks.clone();
+            let popup_clicks = self.popup_clicks.clone();
+            let toast_clicks = self.toast_clicks.clone();
+            let modal = div().absolute().inset_0().occlude().bg(rgb(0xaaaaaa)).child(
+                div().id("probe-modal").debug_selector(|| "probe-modal".into())
+                    .absolute().top(px(28.)).left(px(45.)).w(px(150.)).h(px(36.))
+                    .track_focus(&self.focus).tab_stop(true).bg(rgb(0xeeeeee))
+                    .on_click(move |_, _, _| modal_clicks.set(modal_clicks.get() + 1)),
+            );
+            let popup = deferred(
+                div().id("probe-popup").absolute().left_0().right_0().bottom_0()
+                    .h(px(120.)).bg(rgb(0x999999)).occlude()
+                    .on_click(move |_, _, _| popup_clicks.set(popup_clicks.get() + 1)),
+            ).with_priority(10);
+            let toast = super::top_layer(
+                div().absolute().inset_0().child(
+                    div().id("probe-toast").debug_selector(|| "probe-toast".into())
+                        .absolute().bottom(px(25.)).left(px(200.)).w(px(176.)).h(px(44.))
+                        .bg(rgb(0x222222)).occlude()
+                        .capture_any_mouse_down(|_, window, _| window.prevent_default())
+                        .on_click(move |_, _, _| toast_clicks.set(toast_clicks.get() + 1)),
+                ),
+            );
+            // Higher priority must win even when a lower-priority popup was
+            // created later. The lane itself is deliberately not occluding.
+            div().size_full().relative().child(toast).child(modal).child(popup)
+        }
+    }
+
+    #[gpui::test]
+    fn window_toast_over_modal_and_deferred_popup_keeps_hitboxes_and_focus(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::*;
+        let (view, visual) = cx.add_window_view(|_, cx| LayerProbe {
+            focus: cx.focus_handle(),
+            modal_clicks: Default::default(),
+            popup_clicks: Default::default(),
+            toast_clicks: Default::default(),
+        });
+        let mut visual = visual.clone();
+        visual.simulate_resize(size(px(800.), px(500.)));
+        visual.run_until_parked();
+        let focus = visual.update(|window, cx| {
+            let focus = view.read(cx).focus.clone();
+            window.focus(&focus, cx);
+            focus
+        });
+        visual.run_until_parked();
+        let modal = visual.debug_bounds("probe-modal").expect("modal control");
+        let toast = visual.debug_bounds("probe-toast").expect("foreground toast");
+        visual.simulate_click(modal.center(), Modifiers::default());
+        visual.simulate_click(point(px(25.), px(465.)), Modifiers::default());
+        visual.update(|window, cx| window.focus(&focus, cx));
+        visual.run_until_parked();
+        visual.simulate_click(toast.center(), Modifiers::default());
+        visual.update(|window, cx| {
+            let probe = view.read(cx);
+            assert_eq!(probe.modal_clicks.get(), 1);
+            assert_eq!(probe.popup_clicks.get(), 1, "toast intercepted the covered popup only");
+            assert_eq!(probe.toast_clicks.get(), 1);
+            assert!(focus.is_focused(window));
+        });
+    }
 
     #[test]
     fn static_toast_wake_deadline_is_fade_start() {

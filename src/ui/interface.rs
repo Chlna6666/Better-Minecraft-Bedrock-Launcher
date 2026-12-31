@@ -211,7 +211,7 @@ fn gates_open(cx: &App) -> bool {
     #[cfg(any(windows, target_os = "linux"))]
     if cx
         .global::<super::onboarding::state::OnboardingTourState>()
-        .visible
+        .blocks_startup()
     {
         return false;
     }
@@ -262,32 +262,53 @@ fn prepare_old(cx: &mut App) {
     views::manage::snapshots::start_asset_change_bridge(cx);
 }
 
+struct Presentation {
+    root: AnyView,
+    legacy: Option<Entity<old_ui::main_window::MainWindowView>>,
+}
+
+impl Presentation {
+    fn set_presented(&self, presented: bool, window: &mut Window, cx: &mut App) {
+        if let Some(legacy) = &self.legacy {
+            legacy.update(cx, |view, cx| view.set_presented(presented, window, cx));
+        }
+    }
+}
+
 fn mount(
     old: bool,
     check_updates: bool,
     switching: bool,
     window: &mut Window,
     cx: &mut App,
-) -> AnyView {
+) -> Presentation {
     if old {
         prepare_old(cx);
         let view = cx.new(|cx| {
             old_ui::main_window::MainWindowView::new(check_updates, switching, window, cx)
         });
-        cx.new(|cx| old_ui::runtime::root_view::RootView::new(view, window, cx))
-            .into()
+        Presentation {
+            root: cx
+                .new(|cx| old_ui::runtime::root_view::RootView::new(view.clone(), window, cx))
+                .into(),
+            legacy: Some(view),
+        }
     } else {
         let view = cx.new(|cx| {
             super::main_window::MainWindowView::new(check_updates, switching, window, cx)
         });
-        cx.new(|cx| super::runtime::root_view::RootView::new(view, window, cx))
-            .into()
+        Presentation {
+            root: cx
+                .new(|cx| super::runtime::root_view::RootView::new(view, window, cx))
+                .into(),
+            legacy: None,
+        }
     }
 }
 
 pub(crate) struct Host {
-    current: AnyView,
-    other: Option<AnyView>,
+    current: Presentation,
+    other: Option<Presentation>,
     old: bool,
     waiting_for_gates: bool,
     departing_invitation: bool,
@@ -306,6 +327,7 @@ impl Host {
             prepare_artwork(window, false, cx);
         }
         let current = mount(old, check_updates, false, window, cx);
+        current.set_presented(true, window, cx);
         let mut subscriptions = vec![
             cx.observe_global::<Session>(|_, cx| cx.notify()),
             cx.observe_global::<AgreementState>(|_, cx| cx.notify()),
@@ -351,6 +373,7 @@ impl Host {
             .unwrap_or_else(|| mount(old, false, true, window, cx));
         // Keep only one instance per frontend. Detached roots do not paint;
         // input entities and unsaved drafts survive the return trip.
+        self.current.set_presented(false, window, cx);
         self.other = Some(std::mem::replace(&mut self.current, next));
         self.old = old;
         self.departing_invitation = self.invitation_visible;
@@ -376,19 +399,25 @@ impl Host {
         });
         window.blur(cx);
         if self.revealing {
+            let handle = window.window_handle();
             self.sequence = self.sequence.wrapping_add(1);
             let sequence = self.sequence;
             cx.spawn(async move |owner, cx| {
                 Timer::after(Duration::from_millis(REVEAL_MS + 20)).await;
-                let _ = owner.update(cx, |this, cx| {
-                    if this.sequence == sequence {
-                        this.revealing = false;
-                        cx.update_global(|s: &mut Session, _| s.changing = false);
-                        cx.notify();
-                    }
+                let _ = cx.update_window(handle, |_, window, cx| {
+                    owner.update(cx, |this, cx| {
+                        if this.sequence == sequence {
+                            this.revealing = false;
+                            this.current.set_presented(true, window, cx);
+                            cx.update_global(|s: &mut Session, _| s.changing = false);
+                            cx.notify();
+                        }
+                    })
                 });
             })
             .detach();
+        } else {
+            self.current.set_presented(true, window, cx);
         }
     }
 }
@@ -451,7 +480,7 @@ impl Render for Host {
         let colors = cx.global::<ThemeState>().colors(window.animation_time());
         let base = div().relative().size_full().overflow_hidden().bg(colors.bg);
         let page = if self.revealing
-            && let Some(previous) = self.other.clone()
+            && let Some(previous) = &self.other
         {
             let offset = window.viewport_size().height * if self.old { -1. } else { 1. };
             // Retain the invitation on the departing page; clearing it a frame
@@ -459,7 +488,7 @@ impl Render for Host {
             let outgoing =
                 div()
                     .size_full()
-                    .child(previous)
+                    .child(previous.root.clone())
                     .when(self.departing_invitation, |page| {
                         page.child(modal::backdrop_surface(colors.backdrop)).child(
                             div()
@@ -475,7 +504,7 @@ impl Render for Host {
             base.bg(colors.surface)
                 .child(stage(outgoing, self.sequence, false, offset, colors.bg))
                 .child(stage(
-                    self.current.clone(),
+                    self.current.root.clone(),
                     self.sequence,
                     true,
                     offset,
@@ -483,7 +512,7 @@ impl Render for Host {
                 ))
                 .child(div().absolute().inset_0().occlude())
         } else {
-            base.child(self.current.clone())
+            base.child(self.current.root.clone())
         };
         let invitation = if ask {
             upgrade_dialog(&colors.system_actions(), session.saving, session.failed)

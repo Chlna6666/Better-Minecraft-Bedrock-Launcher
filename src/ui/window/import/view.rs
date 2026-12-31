@@ -1388,6 +1388,14 @@ impl Render for ImportWindowView {
             }
         }
 
+        let dropdown_state = cx.global::<dropdown::DropdownOverlayState>();
+        if self.presentation == ImportPresentation::Window
+            && dropdown::has_interactive_overlay(window, dropdown_state)
+        {
+            root = root.child(dropdown::render_overlay(window, dropdown_state));
+        }
+
+        // The embedded Import sheet uses the main window notification host.
         let toast_state = cx.global::<toast::ToastState>();
         let window_id = window.window_handle().window_id();
         if self.presentation == ImportPresentation::Window
@@ -1414,12 +1422,6 @@ impl Render for ImportWindowView {
             ));
         }
 
-        let dropdown_state = cx.global::<dropdown::DropdownOverlayState>();
-        if self.presentation == ImportPresentation::Window
-            && dropdown::has_interactive_overlay(window, dropdown_state)
-        {
-            root = root.child(dropdown::render_overlay(window, dropdown_state));
-        }
 
         root
     }

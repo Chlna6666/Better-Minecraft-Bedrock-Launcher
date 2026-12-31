@@ -158,6 +158,16 @@ impl MainWindowView {
     }
 
     pub(super) fn install_reactors(&mut self, cx: &mut Context<Self>) {
+        #[cfg(any(windows, target_os = "linux"))]
+        self._reactor_subscriptions.push(
+            cx.observe_global::<crate::ui::onboarding::state::OnboardingTourState>(|_, cx| cx.notify()),
+        );
+        #[cfg(windows)]
+        {
+            self._reactor_subscriptions.push(
+                cx.observe_global::<crate::ui::onboarding::uwp_safety::UwpSafetyGuideState>(|_, cx| cx.notify()),
+            );
+        }
         let mut import_view = cx
             .global::<crate::ui::state::import::ImportOverlayState>()
             .entity_in(self.window_id);
@@ -712,9 +722,9 @@ impl MainWindowView {
             diagnostics_visible,
             agreement_render_state,
             last_auth_blocked: None,
+            startup_dialogs: startup_dialogs::Lane::default(),
             last_handled_game_launch: None,
             game_diagnostics_listener_installed: false,
-            easter_egg: easter_egg::EasterEggState::default(),
         };
 
         if switching {
@@ -727,7 +737,6 @@ impl MainWindowView {
             }
         }));
         this.install_window_observers(window, cx);
-        this.install_easter_egg_interceptor(window, cx);
         let _ = this.ensure_download_prefs_loaded(cx);
         if let Err(error) = crate::tasks::runtime::spawn_io(async {
             if let Err(error) = crate::tasks::runtime::blocking::run_io(

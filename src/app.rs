@@ -692,7 +692,7 @@ fn direct_launch(bootstrap: &AppBootstrap, cx: &mut App) {
                         .is_some_and(|state| state.accepted);
                     let onboarding_completed = cx
                         .try_global::<crate::ui::onboarding::state::OnboardingTourState>()
-                        .is_some_and(|state| !state.visible);
+                        .is_some_and(|state| !state.blocks_startup());
                     agreement_accepted && onboarding_completed
                 })
                 .unwrap_or(false);

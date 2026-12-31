@@ -4,9 +4,6 @@ use gpui::{
     Subscription, Window, div,
 };
 
-#[cfg(target_os = "linux")]
-use gpui::BorrowAppContext as _;
-
 pub struct RootView {
     window_id: u64,
     view: AnyView,
@@ -146,59 +143,6 @@ impl RootView {
                 }));
             }
 
-            #[cfg(target_os = "linux")]
-            {
-                let tour_visible = cx
-                    .global::<crate::ui::onboarding::state::OnboardingTourState>()
-                    .visible;
-                let should_dismiss_runtime = tour_visible && {
-                    let runtime = cx.global::<crate::ui::state::linux_runtime::LinuxRuntimeState>();
-                    runtime.visible
-                        && runtime.status
-                            != crate::ui::state::linux_runtime::LinuxRuntimeStatus::Installing
-                };
-                if should_dismiss_runtime {
-                    cx.update_global(
-                        |runtime: &mut crate::ui::state::linux_runtime::LinuxRuntimeState, _cx| {
-                            runtime.dismiss();
-                        },
-                    );
-                }
-
-                subscriptions.push(
-                    cx.observe_global::<crate::ui::state::linux_runtime::LinuxRuntimeState>(
-                        |this, cx| {
-                            if cx
-                                .global::<crate::ui::window::debug::DebugState>()
-                                .main_window_id
-                                != Some(this.window_id)
-                            {
-                                return;
-                            }
-                            let tour_visible = cx
-                                .global::<crate::ui::onboarding::state::OnboardingTourState>()
-                                .visible;
-                            let should_dismiss = tour_visible && {
-                                let runtime = cx
-                                    .global::<crate::ui::state::linux_runtime::LinuxRuntimeState>();
-                                runtime.visible
-                                    && runtime.status
-                                        != crate::ui::state::linux_runtime::LinuxRuntimeStatus::Installing
-                            };
-                            if should_dismiss {
-                                cx.update_global(
-                                    |runtime: &mut crate::ui::state::linux_runtime::LinuxRuntimeState,
-                                     _cx| {
-                                        runtime.dismiss();
-                                    },
-                                );
-                            }
-                            cx.notify();
-                        },
-                    ),
-                );
-            }
-
             subscriptions
         };
         #[cfg(not(any(target_os = "windows", target_os = "linux")))]
@@ -235,21 +179,7 @@ impl Render for RootView {
             }
             let tour_visible = cx.global::<crate::ui::onboarding::state::OnboardingTourState>().visible;
 
-            #[cfg(target_os = "windows")]
-            let platform_blocker_visible = {
-                let prereq = cx.global::<crate::ui::state::launch_prereq::LaunchPrereqState>();
-                prereq.visible && !prereq.is_onboarding()
-            };
-            #[cfg(target_os = "linux")]
-            let platform_blocker_visible = {
-                let runtime = cx.global::<crate::ui::state::linux_runtime::LinuxRuntimeState>();
-                runtime.visible
-                    && runtime.status
-                        == crate::ui::state::linux_runtime::LinuxRuntimeStatus::Installing
-            };
-
             if !cx.global::<crate::ui::state::agreement::AgreementState>().shows_standalone()
-                && !platform_blocker_visible
                 && tour_visible
                 && main_window_id == Some(current_window_id)
             {
@@ -261,8 +191,7 @@ impl Render for RootView {
 
             #[cfg(target_os = "windows")]
             if !agreement_visible
-                && !platform_blocker_visible
-                && !tour_visible
+                && !cx.global::<crate::ui::onboarding::state::OnboardingTourState>().blocks_startup()
                 && main_window_id == Some(current_window_id)
                 && cx
                     .global::<crate::ui::onboarding::uwp_safety::UwpSafetyGuideState>()

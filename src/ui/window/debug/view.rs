@@ -2477,15 +2477,17 @@ impl Render for DebugView {
             ),
         };
 
-        super::layout::page(
-            &colors,
-            px(debug_window_width),
-            copy.devtools.into(),
-            crate::utils::app_info::version().into(),
-            navigation,
-            content,
-            self.tab != DebugTab::Elements,
-        )
+        div().relative().size_full()
+            .child(super::layout::page(
+                &colors,
+                px(debug_window_width),
+                copy.devtools.into(),
+                crate::utils::app_info::version().into(),
+                navigation,
+                content,
+                self.tab != DebugTab::Elements,
+            ))
+            .child(toast::window_layer(window, cx))
     }
 }
 

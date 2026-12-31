@@ -823,6 +823,8 @@ pub fn render_overlay(
             .id(SharedString::from(format!("toast-wrap-{}", toast_id.0)))
             .absolute()
             .w(toast_width)
+            .occlude()
+            .capture_any_mouse_down(|_, window, _| window.prevent_default())
             .cursor_pointer()
             .on_mouse_down(MouseButton::Left, move |_ev, _window, cx| {
                 if let Some(report_id) = diagnostic_report_id.as_deref() {
@@ -876,7 +878,7 @@ pub fn render_overlay(
     if !any_animating && let Some(deadline) = state.next_static_deadline(window_id, now) {
         window.request_invalidation_at(deadline + TOAST_WAKE_EPSILON, cx);
     }
-    outer.child(lane).into_any_element()
+    crate::ui::components::toast::top_layer(outer.child(lane))
 }
 
 impl ToastState {
@@ -940,6 +942,8 @@ pub fn render_breadcrumb_overlay(
     let toast = div()
         .absolute()
         .w(width_for_message(item.message.as_ref()))
+        .occlude()
+        .capture_any_mouse_down(|_, window, _| window.prevent_default())
         .top(px(10.0))
         .child(
             div()
@@ -962,15 +966,15 @@ pub fn render_breadcrumb_overlay(
     {
         window.request_invalidation_at(deadline + TOAST_WAKE_EPSILON, cx);
     }
-    toast
+    let toast = toast
         .composite_layer()
         .with_stable_sampled_animation(
             SharedString::from(format!("toast-breadcrumb-motion-{}", item.id.0)),
             AnimationProperty::translation_opacity(Point::default(), translation, 1.0, opacity),
             1.0,
             animating,
-        )
-        .into_any_element()
+        );
+    crate::ui::components::toast::top_layer(toast)
 }
 
 pub fn has_visible_breadcrumb(window_id: WindowId, now: Instant, state: &ToastState) -> bool {

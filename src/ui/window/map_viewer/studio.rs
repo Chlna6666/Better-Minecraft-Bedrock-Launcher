@@ -792,7 +792,7 @@ impl Render for Studio {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Winit can deliver Alt+F4 as a key event instead of CloseRequested,
         // including when a canvas or an input owns the keyboard focus.
-        let root = div().size_full().when(cfg!(windows), |d| {
+        let root = div().relative().size_full().when(cfg!(windows), |d| {
             d.capture_key_down(cx.listener(|s, event: &gpui::KeyDownEvent, window, cx| {
                 let key = &event.keystroke;
                 if key.key == "f4" && key.modifiers.alt && !key.modifiers.control
@@ -804,7 +804,8 @@ impl Render for Studio {
             }))
         });
         if let Some(i) = self.current {
-            return root.child(self.worlds[i].view.clone()).into_any_element();
+            return root.child(self.worlds[i].view.clone())
+                .child(toast::window_layer(window, cx)).into_any_element();
         }
         let c = cx.global::<ThemeState>().colors(window.animation_time());
         let weak = cx.entity().downgrade();
@@ -877,6 +878,7 @@ impl Render for Studio {
                             }),
                     ),
             )
+            .child(toast::window_layer(window, cx))
             .into_any_element()
     }
 }

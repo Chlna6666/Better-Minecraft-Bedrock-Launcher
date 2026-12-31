@@ -746,7 +746,6 @@ impl MainWindowView {
 
         this.install_reactors(cx);
         this.install_window_observers(window, cx);
-        this.install_easter_egg_interceptor(window, cx);
         let _ = this.ensure_download_prefs_loaded(cx);
         if let Err(error) = crate::tasks::runtime::spawn_io(async {
             if let Err(error) = crate::tasks::runtime::blocking::run_io(
