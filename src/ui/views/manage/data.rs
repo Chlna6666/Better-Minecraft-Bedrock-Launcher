@@ -1,3 +1,5 @@
+use super::snapshots::Kind;
+use super::snapshots::{AssetRevision, mod_scope_paths, revision, server_scope_paths};
 use anyhow::Context as _;
 use gpui::SharedString;
 use std::fs::File;
@@ -140,7 +142,8 @@ pub(super) async fn load_gdk_users(root: &GameDataRoot) -> Result<Vec<ManageGdkU
         .into_iter()
         .map(|user| ManageGdkUser {
             directory_evidence: crate::core::minecraft::player_directory::Evidence::new(
-                &user.folder_name, user.recorded_xuid,
+                &user.folder_name,
+                user.recorded_xuid,
             ),
             folder_name: SharedString::from(user.folder_name),
             has_worlds: user.has_worlds,
@@ -158,23 +161,27 @@ pub(super) async fn scan_assets(
     locale: &str,
     user: Option<SharedString>,
 ) -> Result<Vec<ManageAssetEntry>, String> {
-    match tab {
+    let snapshot: Result<Vec<ManageAssetEntry>, String> = match tab {
         ManageTab::ResourcePack => {
             let kind = match subtype {
                 ManagePackSubtype::Resource => PackKind::Resource,
                 ManagePackSubtype::Behavior => PackKind::Behavior,
             };
-            Ok(manage_service::load_packs(kind, locale.to_owned(), root, user)
+            Ok(
+                manage_service::load_packs(kind, locale.to_owned(), root, user)
+                    .await?
+                    .into_iter()
+                    .map(|pack| asset_from_pack(pack, subtype))
+                    .collect(),
+            )
+        }
+        ManageTab::SkinPack => Ok(
+            manage_service::load_skin_packs(locale.to_owned(), root, user)
                 .await?
                 .into_iter()
-                .map(|pack| asset_from_pack(pack, subtype))
-                .collect())
-        }
-        ManageTab::SkinPack => Ok(manage_service::load_skin_packs(locale.to_owned(), root, user)
-            .await?
-            .into_iter()
-            .map(asset_from_skin_pack)
-            .collect()),
+                .map(asset_from_skin_pack)
+                .collect(),
+        ),
         ManageTab::Cape => Ok(manage_service::load_capes(root, locale.to_owned(), user)
             .await?
             .into_iter()
@@ -182,7 +189,19 @@ pub(super) async fn scan_assets(
             .collect()),
 
         _ => unreachable!("expected a game resource tab"),
-    }
+    };
+    let mut entries = snapshot?;
+    let kind = Kind::for_tab(tab, subtype).expect("resource tab");
+    crate::tasks::runtime::blocking::run_io(move || {
+        for entry in &mut entries {
+            entry.icon_digest = entry.primary_image_path().and_then(|path| {
+                crate::core::minecraft::assets::image_content_revision(Path::new(path.as_ref()))
+            });
+            entry.asset_revision = revision::read(entry, kind).ok().map(Arc::new);
+        }
+        entries
+    })
+    .await
 }
 
 pub(super) fn start_delete_assets_task(
@@ -211,10 +230,16 @@ pub(super) fn start_delete_assets_task(
                     ManagePackSubtype::Behavior => "behaviorPacks",
                 },
                 ManageTab::Mod => unreachable!(),
-                ManageTab::Overview | ManageTab::Statistics | ManageTab::Screenshot | ManageTab::Server | ManageTab::VersionSettings => unreachable!(),
+                ManageTab::Overview
+                | ManageTab::Statistics
+                | ManageTab::Screenshot
+                | ManageTab::Server
+                | ManageTab::VersionSettings => unreachable!(),
             };
 
-            if folder_names.len() != exact_paths.len() { return Err("Resource selection changed".into()); }
+            if folder_names.len() != exact_paths.len() {
+                return Err("Resource selection changed".into());
+            }
             let payloads = folder_names
                 .into_iter()
                 .zip(exact_paths)
@@ -231,9 +256,11 @@ pub(super) fn start_delete_assets_task(
                 .collect::<Vec<_>>();
             delete(payloads).map(|(id, paths)| (id, Some(paths)))
         }
-        ManageTab::Overview | ManageTab::Statistics | ManageTab::Screenshot | ManageTab::Server | ManageTab::VersionSettings => {
-            Err(t!("AssetManager.delete_unsupported").to_string())
-        }
+        ManageTab::Overview
+        | ManageTab::Statistics
+        | ManageTab::Screenshot
+        | ManageTab::Server
+        | ManageTab::VersionSettings => Err(t!("AssetManager.delete_unsupported").to_string()),
     }
 }
 
@@ -242,7 +269,17 @@ pub(super) async fn scan_screenshots(
     user: Option<SharedString>,
 ) -> Result<Vec<ManageScreenshotEntry>, String> {
     let entries = manage_service::load_screenshots(root, user).await?;
-    Ok(entries.into_iter().map(screenshot_from_core).collect())
+    crate::tasks::runtime::blocking::run_io(move || {
+        entries
+            .into_iter()
+            .map(|item| {
+                let mut entry = screenshot_from_core(item);
+                entry.asset_revision = revision::read_screenshot(&entry).ok().map(Arc::new);
+                entry
+            })
+            .collect()
+    })
+    .await
 }
 
 pub fn start_delete_screenshot_task(entry: &ManageScreenshotEntry) -> Result<String, String> {
@@ -284,6 +321,26 @@ pub(super) async fn scan_external_servers(
 ) -> Result<Vec<ManageServerEntry>, String> {
     let entries = manage_service::load_external_servers(root, user).await?;
     Ok(entries.into_iter().map(server_from_core).collect())
+}
+
+pub(super) async fn scan_servers_snapshot(
+    root: GameDataRoot,
+    user: Option<SharedString>,
+) -> Result<(Vec<ManageServerEntry>, Arc<AssetRevision>), String> {
+    let paths = server_scope_paths(&root, user.as_deref());
+    let before_paths = paths.clone();
+    let before =
+        crate::tasks::runtime::blocking::run_io(move || revision::read_scope(&before_paths))
+            .await?
+            .map_err(|error| error.to_string())?;
+    let entries = scan_external_servers(root, user).await?;
+    let after = crate::tasks::runtime::blocking::run_io(move || revision::read_scope(&paths))
+        .await?
+        .map_err(|error| error.to_string())?;
+    if before != after {
+        return Err("Server list changed while reading".into());
+    }
+    Ok((entries, Arc::new(after)))
 }
 
 pub fn start_add_server(
@@ -443,7 +500,9 @@ fn validate_skin_pack_redirect_target(asset: &ManageAssetEntry) -> Result<(), St
         )
         .to_string());
     }
-    if !crate::core::minecraft::skin_packs::read_manifest(&target_path).is_ok_and(|manifest| manifest.is_some()) {
+    if !crate::core::minecraft::skin_packs::read_manifest(&target_path)
+        .is_ok_and(|manifest| manifest.is_some())
+    {
         return Err(t!("AssetManager.skin_pack_invalid").to_string());
     }
 
@@ -540,11 +599,37 @@ fn version_config_from_core(config: VersionConfig) -> ManageVersionConfig {
 }
 
 pub(super) async fn load_mod_assets(instance: &Path) -> Result<Vec<ManageAssetEntry>, String> {
-    Ok(manage_service::load_mods(Arc::from(instance))
+    let entries = manage_service::load_mods(Arc::from(instance)).await?;
+    crate::tasks::runtime::blocking::run_io(move || {
+        entries
+            .into_iter()
+            .map(|item| {
+                let mut entry = asset_from_mod(item);
+                entry.asset_revision = revision::read(&entry, Kind::Mod).ok().map(Arc::new);
+                entry
+            })
+            .collect()
+    })
+    .await
+}
+
+pub(super) async fn scan_mod_assets(
+    instance: &Path,
+) -> Result<(Vec<ManageAssetEntry>, Arc<AssetRevision>), String> {
+    let paths = mod_scope_paths(instance);
+    let before_paths = paths.clone();
+    let before =
+        crate::tasks::runtime::blocking::run_io(move || revision::read_scope(&before_paths))
+            .await?
+            .map_err(|error| error.to_string())?;
+    let entries = load_mod_assets(instance).await?;
+    let after = crate::tasks::runtime::blocking::run_io(move || revision::read_scope(&paths))
         .await?
-        .into_iter()
-        .map(asset_from_mod)
-        .collect())
+        .map_err(|error| error.to_string())?;
+    if before != after {
+        return Err("Mod registration changed while reading".into());
+    }
+    Ok((entries, Arc::new(after)))
 }
 
 pub(super) fn read_asset(
@@ -553,11 +638,11 @@ pub(super) fn read_asset(
     locale: &str,
     path: &Path,
 ) -> anyhow::Result<Option<ManageAssetEntry>> {
-    use super::snapshots::Kind;
     let Some(parent) = path.parent() else {
         return Ok(None);
     };
-    Ok(match kind {
+    let before = revision::candidate_revision(path, kind);
+    let mut asset = match kind {
         Kind::ResourcePack | Kind::BehaviorPack => {
             let subtype = if kind == Kind::ResourcePack {
                 ManagePackSubtype::Resource
@@ -579,7 +664,19 @@ pub(super) fn read_asset(
                 .map(asset_from_world)
         }
         _ => None,
-    })
+    };
+    if let Some(entry) = &mut asset
+        && !matches!(kind, Kind::World | Kind::WorldSizes)
+    {
+        entry.icon_digest = entry.primary_image_path().and_then(|path| {
+            crate::core::minecraft::assets::image_content_revision(Path::new(path.as_ref()))
+        });
+        entry.asset_revision = Some(Arc::new(revision::read(entry, kind)?));
+        if revision::candidate_revision(path, kind) != before {
+            return Err(std::io::Error::other("Asset changed while reading").into());
+        }
+    }
+    Ok(asset)
 }
 
 fn asset_from_cape(pack: crate::core::minecraft::capes::CapePackInfo) -> ManageAssetEntry {
@@ -627,6 +724,9 @@ fn asset_from_cape(pack: crate::core::minecraft::capes::CapePackInfo) -> ManageA
                 .into_owned(),
         ),
         icon_path,
+        icon_digest: None,
+        world_revision: None,
+        asset_revision: None,
         modified_iso: None,
         modified_label: None,
         size_bytes: None,
@@ -650,7 +750,8 @@ fn asset_from_cape(pack: crate::core::minecraft::capes::CapePackInfo) -> ManageA
 
 pub(super) fn asset_from_mod(managed_mod: ManagedModInfo) -> ManageAssetEntry {
     let mut detail = managed_mod
-        .version.as_ref()
+        .version
+        .as_ref()
         .filter(|version| !version.trim().is_empty())
         .map(|version| format!("v{version}"))
         .into_iter()
@@ -668,7 +769,13 @@ pub(super) fn asset_from_mod(managed_mod: ManagedModInfo) -> ManageAssetEntry {
         };
         detail.push(status);
         if managed_mod.version.as_deref() != Some(registration.version.as_str()) {
-            detail.push(t!("LeviLaminaMods.registered_version", version = &registration.version).to_string());
+            detail.push(
+                t!(
+                    "LeviLaminaMods.registered_version",
+                    version = &registration.version
+                )
+                .to_string(),
+            );
         }
     }
     let detail = (!detail.is_empty()).then(|| SharedString::from(detail.join(" · ")));
@@ -687,6 +794,9 @@ pub(super) fn asset_from_mod(managed_mod: ManagedModInfo) -> ManageAssetEntry {
         file_path: SharedString::from(managed_mod.file_path.to_string_lossy().into_owned()),
         open_path: SharedString::from(managed_mod.folder_path.to_string_lossy().into_owned()),
         icon_path: None,
+        icon_digest: None,
+        world_revision: None,
+        asset_revision: None,
         modified_iso: None,
         modified_label: None,
         size_bytes: None,
@@ -740,6 +850,9 @@ fn asset_from_pack(pack: McPackInfo, pack_subtype: ManagePackSubtype) -> ManageA
         file_path: SharedString::from(pack.folder_path.clone()),
         open_path: SharedString::from(pack.folder_path.clone()),
         icon_path: pack.icon_path.map(SharedString::from),
+        icon_digest: None,
+        world_revision: None,
+        asset_revision: None,
         modified_iso: None,
         modified_label: None,
         size_bytes: None,
@@ -797,6 +910,9 @@ fn asset_from_skin_pack(pack: McSkinPackInfo) -> ManageAssetEntry {
         file_path: SharedString::from(pack.folder_path.clone()),
         open_path: SharedString::from(pack.folder_path.clone()),
         icon_path: pack.preview_path.or(pack.icon_path).map(SharedString::from),
+        icon_digest: None,
+        world_revision: None,
+        asset_revision: None,
         modified_iso: None,
         modified_label: None,
         size_bytes: None,
@@ -861,8 +977,9 @@ pub(super) fn asset_from_world(world: WorldSummary) -> ManageAssetEntry {
     if let Some(size) = world.size_readable.clone() {
         detail_parts.push(size);
     }
-    if let Some(modified) = world.modified.clone() {
-        detail_parts.push(format_date_label(&modified));
+    let activity = world.last_played.as_ref().or(world.modified.as_ref());
+    if let Some(played) = activity {
+        detail_parts.push(format_date_label(played));
     }
     let detail = (!detail_parts.is_empty()).then(|| SharedString::from(detail_parts.join(" · ")));
 
@@ -875,10 +992,12 @@ pub(super) fn asset_from_world(world: WorldSummary) -> ManageAssetEntry {
         file_path: SharedString::from(world.folder_path.clone()),
         open_path: SharedString::from(world.folder_path.clone()),
         icon_path: world.icon_path.map(SharedString::from),
-        modified_iso: world.modified.clone().map(SharedString::from),
-        modified_label: world
-            .modified
-            .as_deref()
+        icon_digest: world.icon_digest,
+        world_revision: Some(world.revision),
+        asset_revision: None,
+        modified_iso: activity.cloned().map(SharedString::from),
+        modified_label: activity
+            .map(String::as_str)
             .map(format_date_label)
             .map(SharedString::from),
         size_bytes: world.size_bytes,
@@ -906,6 +1025,7 @@ fn screenshot_from_core(
     ManageScreenshotEntry {
         key: SharedString::from(screenshot.key),
         image_path: SharedString::from(screenshot.image_path),
+        asset_revision: None,
         folder_path: SharedString::from(screenshot.folder_path),
         file_name: SharedString::from(screenshot.file_name),
         capture_time_iso: screenshot.capture_time.clone().map(SharedString::from),
@@ -978,6 +1098,12 @@ fn manifest_version_label(header: Option<&Header>) -> Option<SharedString> {
 
 fn format_date_label(iso_text: &str) -> String {
     let trimmed = iso_text.trim();
+    if let Ok(time) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        return time
+            .with_timezone(&chrono::Local)
+            .format("%Y/%m/%d")
+            .to_string();
+    }
     if trimmed.len() >= 10 {
         trimmed[..10].replace('-', "/")
     } else {

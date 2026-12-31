@@ -2,7 +2,7 @@ use super::*;
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct AssetListSignature {
-    pub(super) assets_ptr: usize,
+    pub(super) assets_layout_revision: u64,
     pub(super) assets_len: usize,
     pub(super) tab: ManageTab,
     pub(super) pack_subtype: ManagePackSubtype,
@@ -24,110 +24,175 @@ pub(super) struct AssetSortEntry {
     pub(super) folder_name_lower: String,
 }
 
-impl ManagePageView {
-    pub(super) fn open_skin_preview_asset(&mut self, asset: ManageAssetEntry, cx: &mut Context<Self>) {
-        let skins = asset
-            .skin_previews
-            .as_ref()
-            .map(|skins| {
-                skins
-                    .iter()
-                    .map(|skin| crate::ui::window::skin_pack::SkinPreviewWindowSkin {
-                        display_name: skin.display_name.clone(),
-                        texture_path: skin.full_texture_path.clone(),
-                        model_label: Some(skin.model_label.clone()),
-                        preview_path: skin.preview_path.clone(),
-                        geometry_path: skin.geometry_path.clone(),
-                        geometry_identifier: skin.geometry_identifier.clone(),
-                        base_pose_animation: skin.base_pose_animation.clone(),
-                        cape_texture_path: None,
-                        cape_elytra_texture_path: None,
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .filter(|skins| !skins.is_empty())
-            .or_else(|| {
-                asset
-                    .first_skin_full_texture_path
-                    .clone()
-                    .map(|texture_path| {
-                        vec![crate::ui::window::skin_pack::SkinPreviewWindowSkin {
-                            display_name: asset.display_name.clone(),
-                            texture_path,
-                            model_label: asset.first_skin_model_label.clone(),
-                            preview_path: asset.icon_path.clone(),
-                            geometry_path: None,
-                            geometry_identifier: None,
-                            base_pose_animation: None,
+fn appearance_init(
+    asset: &ManageAssetEntry,
+    instance_path: Option<SharedString>,
+) -> Option<crate::ui::window::skin_pack::SkinPreviewWindowInit> {
+    let skins = match asset.kind {
+        state::ManageAssetKind::SkinPack => {
+            let skins = asset
+                .skin_previews
+                .as_ref()
+                .map(|skins| {
+                    skins
+                        .iter()
+                        .map(|skin| crate::ui::window::skin_pack::SkinPreviewWindowSkin {
+                            display_name: skin.display_name.clone(),
+                            texture_path: skin.full_texture_path.clone(),
+                            model_label: Some(skin.model_label.clone()),
+                            preview_path: skin.preview_path.clone(),
+                            geometry_path: skin.geometry_path.clone(),
+                            geometry_identifier: skin.geometry_identifier.clone(),
+                            base_pose_animation: skin.base_pose_animation.clone(),
                             cape_texture_path: None,
                             cape_elytra_texture_path: None,
-                        }]
-                    })
-            });
-        let Some(skins) = skins else {
-            toast::error(cx, t!("AssetManager.skin_preview_unavailable"));
-            return;
-        };
-
-        self.open_appearance_preview(
-            crate::ui::window::skin_pack::SkinPreviewWindowInit {
-                instance_path: cx.global::<ManagePageState>().selected().map(|v| v.path.clone()),
-                title: asset.display_name,
-                skins: Arc::from(skins.into_boxed_slice()),
-                selected_index: 0,
-            },
-            cx,
-        );
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .filter(|skins| !skins.is_empty())
+                .or_else(|| {
+                    asset
+                        .first_skin_full_texture_path
+                        .clone()
+                        .map(|texture_path| {
+                            vec![crate::ui::window::skin_pack::SkinPreviewWindowSkin {
+                                display_name: asset.display_name.clone(),
+                                texture_path,
+                                model_label: asset.first_skin_model_label.clone(),
+                                preview_path: asset.icon_path.clone(),
+                                geometry_path: None,
+                                geometry_identifier: None,
+                                base_pose_animation: None,
+                                cape_texture_path: None,
+                                cape_elytra_texture_path: None,
+                            }]
+                        })
+                });
+            skins?
+        }
+        state::ManageAssetKind::Cape => {
+            let capes = asset.cape_previews.as_ref()?;
+            let dummy_path = instance_path
+                .as_ref()
+                .map(|version| {
+                    let path = std::path::Path::new(version.as_ref())
+                        .join(crate::core::minecraft::capes::DUMMY_TEXTURE);
+                    SharedString::from(path.to_string_lossy().into_owned())
+                })
+                .unwrap_or_default();
+            let skins = capes
+                .iter()
+                .map(|cape| crate::ui::window::skin_pack::SkinPreviewWindowSkin {
+                    display_name: cape.display_name.clone(),
+                    texture_path: dummy_path.clone(),
+                    model_label: None,
+                    preview_path: Some(cape.preview_path.clone()),
+                    geometry_path: None,
+                    geometry_identifier: None,
+                    base_pose_animation: None,
+                    cape_texture_path: Some(cape.texture_path.clone()),
+                    cape_elytra_texture_path: cape.elytra_texture_path.clone(),
+                })
+                .collect::<Vec<_>>();
+            skins
+        }
+        _ => return None,
+    };
+    if skins.is_empty() {
+        return None;
     }
+    Some(crate::ui::window::skin_pack::SkinPreviewWindowInit {
+        instance_path,
+        title: asset.display_name.clone(),
+        skins: skins.into(),
+        selected_index: 0,
+    })
+}
 
-    pub(super) fn open_cape_preview_asset(&mut self, asset: ManageAssetEntry, cx: &mut Context<Self>) {
-        let Some(capes) = asset.cape_previews.as_ref() else {
-            toast::error(cx, t!("AssetManager.cape_preview_unavailable"));
-            return;
-        };
-        let dummy_path = cx.global::<ManagePageState>().selected()
-            .map(|version| {
-                let path = std::path::Path::new(version.path.as_ref())
-                    .join(crate::core::minecraft::capes::DUMMY_TEXTURE);
-                SharedString::from(path.to_string_lossy().into_owned())
-            })
-            .unwrap_or_default();
-        let skins = capes
-            .iter()
-            .map(|cape| crate::ui::window::skin_pack::SkinPreviewWindowSkin {
-                display_name: cape.display_name.clone(),
-                texture_path: dummy_path.clone(),
-                model_label: None,
-                preview_path: Some(cape.preview_path.clone()),
-                geometry_path: None,
-                geometry_identifier: None,
-                base_pose_animation: None,
-                cape_texture_path: Some(cape.texture_path.clone()),
-                cape_elytra_texture_path: cape.elytra_texture_path.clone(),
-            })
-            .collect::<Vec<_>>();
-        self.open_appearance_preview(
-            crate::ui::window::skin_pack::SkinPreviewWindowInit {
-                instance_path: cx.global::<ManagePageState>().selected().map(|v| v.path.clone()),
-                title: asset.display_name,
-                skins: Arc::from(skins),
-                selected_index: 0,
-            },
-            cx,
-        );
-    }
-
-    fn open_appearance_preview(
+impl ManagePageView {
+    pub(super) fn open_skin_preview_asset(
         &mut self,
-        init: crate::ui::window::skin_pack::SkinPreviewWindowInit,
+        asset: ManageAssetEntry,
         cx: &mut Context<Self>,
     ) {
+        self.open_appearance_preview(asset, cx);
+    }
+
+    pub(super) fn open_cape_preview_asset(
+        &mut self,
+        asset: ManageAssetEntry,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_appearance_preview(asset, cx);
+    }
+
+    fn open_appearance_preview(&mut self, asset: ManageAssetEntry, cx: &mut Context<Self>) {
+        let asset = self
+            .thumbnails
+            .latest_asset(&asset.key, Some(&asset.file_path))
+            .cloned()
+            .unwrap_or(asset);
+        let instance = cx
+            .global::<ManagePageState>()
+            .selected()
+            .map(|v| v.path.clone());
+        let Some(init) = appearance_init(&asset, instance) else {
+            let message = if matches!(asset.kind, state::ManageAssetKind::Cape) {
+                t!("AssetManager.cape_preview_unavailable")
+            } else {
+                t!("AssetManager.skin_preview_unavailable")
+            };
+            toast::error(cx, message);
+            return;
+        };
         let title = init.title.clone();
-        let preview = cx.new(|cx| crate::ui::window::skin_pack::SkinPreviewWindowView::embedded(init, cx));
+        let preview =
+            cx.new(|cx| crate::ui::window::skin_pack::SkinPreviewWindowView::embedded(init, cx));
+        self.appearance_source = Some(asset);
         self.appearance_preview = Some((title, preview, modal::DismissHandle::new()));
         cx.notify();
     }
 
+    pub(super) fn update_appearance_preview(
+        &mut self,
+        assets: &[ManageAssetEntry],
+        cx: &mut Context<Self>,
+    ) {
+        let Some(previous) = self.appearance_source.as_ref() else {
+            return;
+        };
+        let Some(asset) = assets
+            .iter()
+            .find(|asset| asset.key == previous.key && asset.file_path == previous.file_path)
+        else {
+            self.appearance_source = None;
+            self.appearance_preview = None;
+            cx.notify();
+            return;
+        };
+        if previous == asset {
+            return;
+        }
+        let instance = cx
+            .global::<ManagePageState>()
+            .selected()
+            .map(|v| v.path.clone());
+        if let Some(init) = appearance_init(asset, instance)
+            && let Some((title, preview, _)) = self.appearance_preview.as_mut()
+        {
+            let title_changed = *title != init.title;
+            *title = init.title.clone();
+            preview.update(cx, |preview, cx| preview.refresh_sources(init, cx));
+            self.appearance_source = Some(asset.clone());
+            if title_changed {
+                cx.notify();
+            }
+        } else {
+            self.appearance_source = None;
+            self.appearance_preview = None;
+            cx.notify();
+        }
+    }
     pub(super) fn set_pack_subtype(
         &mut self,
         pack_subtype: ManagePackSubtype,
@@ -180,8 +245,12 @@ impl ManagePageView {
             return;
         };
         let folder_names = selected_asset_folder_names(state);
-        let exact_paths: Vec<_> = state.assets.iter().filter(|asset| state.selected_asset_keys.contains(&asset.key))
-            .map(|asset| std::path::PathBuf::from(asset.file_path.as_ref())).collect();
+        let exact_paths: Vec<_> = state
+            .assets
+            .iter()
+            .filter(|asset| state.selected_asset_keys.contains(&asset.key))
+            .map(|asset| std::path::PathBuf::from(asset.file_path.as_ref()))
+            .collect();
         if folder_names.is_empty() {
             return;
         }
@@ -363,6 +432,9 @@ mod tests {
             file_path: SharedString::from(folder_name.to_string()),
             open_path: SharedString::from(folder_name.to_string()),
             icon_path: None,
+            icon_digest: None,
+            world_revision: None,
+            asset_revision: None,
             modified_iso: modified_iso.map(|value| SharedString::from(value.to_string())),
             modified_label: None,
             size_bytes,
@@ -568,7 +640,7 @@ mod tests {
 impl AssetListSignature {
     pub(super) fn from_state(state: &ManagePageState) -> Self {
         Self {
-            assets_ptr: state.assets.as_ref().as_ptr() as usize,
+            assets_layout_revision: state.assets_layout_revision,
             assets_len: state.assets.len(),
             tab: state.tab,
             pack_subtype: state.pack_subtype,
@@ -828,18 +900,35 @@ pub(super) fn render_asset_list(
 
     if state.tab == ManageTab::Map {
         return render_map_grid(
-            colors, version, state, filtered_asset_indices, asset_scroll_handle,
-            asset_content_width(window.viewport_size().width), cx,
+            colors,
+            version,
+            state,
+            filtered_asset_indices,
+            asset_scroll_handle,
+            asset_content_width(window.viewport_size().width),
+            cx,
         );
     }
 
     if state.tab == ManageTab::ResourcePack {
-        return pack_list::render(colors, state, filtered_asset_indices, asset_scroll_handle, cx);
+        return pack_list::render(
+            colors,
+            state,
+            filtered_asset_indices,
+            asset_scroll_handle,
+            cx,
+        );
     }
 
     if state.tab == ManageTab::Mod {
         return super::mod_tab::render_mod_list(
-            colors, version, state, filtered_asset_indices, virtual_mods, asset_scroll_handle, cx,
+            colors,
+            version,
+            state,
+            filtered_asset_indices,
+            virtual_mods,
+            asset_scroll_handle,
+            cx,
         );
     }
 
@@ -1058,8 +1147,7 @@ pub(super) fn render_asset_row(
             .on_mouse_down(MouseButton::Left, {
                 let key = action_key.clone();
                 cx.listener(move |this, _, _, cx| {
-                    if let Some(asset) =
-                        resolve_asset_by_key(cx.global::<ManagePageState>(), &key)
+                    if let Some(asset) = resolve_asset_by_key(cx.global::<ManagePageState>(), &key)
                     {
                         this.open_cape_preview_asset(asset, cx);
                     }
@@ -1150,20 +1238,15 @@ pub(super) fn render_asset_row(
                                         .gap(px(6.))
                                         .min_w(px(0.))
                                         .child(div().flex_1().min_w(px(0.)).child(title))
-                                        .when_some(
-                                            asset.enabled,
-                                            |this, enabled| {
-                                                this.child(
-                                                    div().w(px(6.)).h(px(6.)).rounded_full().bg(
-                                                        if enabled {
-                                                            colors.stat_green_text
-                                                        } else {
-                                                            colors.danger
-                                                        },
-                                                    ),
-                                                )
-                                            },
-                                        ),
+                                        .when_some(asset.enabled, |this, enabled| {
+                                            this.child(div().w(px(6.)).h(px(6.)).rounded_full().bg(
+                                                if enabled {
+                                                    colors.stat_green_text
+                                                } else {
+                                                    colors.danger
+                                                },
+                                            ))
+                                        }),
                                 )
                                 .child(meta)
                                 .on_mouse_down(MouseButton::Left, {

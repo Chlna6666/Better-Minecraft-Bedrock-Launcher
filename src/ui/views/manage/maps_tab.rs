@@ -83,8 +83,14 @@ pub(super) fn render_map_loading(
 ) -> AnyElement {
     let (columns, width) = map_grid_geometry(asset_content_width(viewport.width));
     render_manage_loading_grid(
-        colors, viewport.height, columns, width,
-        MAP_CARD_ROW_PITCH, MAP_CARD_GAP, MAP_CARD_THUMBNAIL_HEIGHT, cx,
+        colors,
+        viewport.height,
+        columns,
+        width,
+        MAP_CARD_ROW_PITCH,
+        MAP_CARD_GAP,
+        MAP_CARD_THUMBNAIL_HEIGHT,
+        cx,
     )
 }
 
@@ -108,7 +114,8 @@ pub(super) fn render_map_grid(
     uniform_list(
         "manage-map-grid",
         count,
-        cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
+        cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+            let current = this.thumbnails.assets(&assets);
             range
                 .map(|row| {
                     let start = row * columns;
@@ -120,9 +127,15 @@ pub(super) fn render_map_grid(
                         .children(
                             indices[start..(start + columns).min(indices.len())]
                                 .iter()
-                                .filter_map(|index| assets.get(*index))
+                                .filter_map(|index| current_asset(&assets, &current, *index))
                                 .filter(|asset| matches!(asset.kind, state::ManageAssetKind::Map))
                                 .map(|asset| {
+                                    let preview = this.thumbnails.asset(
+                                        asset,
+                                        ThumbnailRole::Map,
+                                        &colors,
+                                        cx,
+                                    );
                                     div().w(px(column_width)).flex_none().h_full().child(
                                         render_map_card(
                                             &colors,
@@ -130,6 +143,7 @@ pub(super) fn render_map_grid(
                                             asset,
                                             selecting,
                                             selecting && selected.contains(&asset.key),
+                                            preview,
                                             cx,
                                         ),
                                     )
@@ -148,7 +162,12 @@ pub(super) fn render_map_grid(
     .into_any_element()
 }
 
-pub(super) fn open_map_workbench(version: ManagedVersionEntry, asset: ManageAssetEntry, window: &Window, cx: &mut App) {
+pub(super) fn open_map_workbench(
+    version: ManagedVersionEntry,
+    asset: ManageAssetEntry,
+    window: &Window,
+    cx: &mut App,
+) {
     crate::ui::window::map_viewer::open(
         Some(crate::ui::window::map_viewer::Init {
             version: Some(version),
@@ -167,25 +186,11 @@ fn render_map_card(
     asset: &ManageAssetEntry,
     selecting: bool,
     selected: bool,
+    preview: AnyElement,
     cx: &mut Context<ManagePageView>,
 ) -> AnyElement {
     use crate::ui::components::icon::themed_icon;
     let map_id = asset.key.clone();
-    let ink = c.text_secondary;
-    let fallback = move || {
-        center()
-            .size_full()
-            .child(themed_icon(lucide_gpui::icon!(map), 38., ink))
-            .into_any_element()
-    };
-    let preview = asset.icon_path.as_ref().map_or_else(fallback, |path| {
-        img(std::path::PathBuf::from(path.as_ref()))
-            .size_full()
-            .object_fit(ObjectFit::Cover)
-            .render_to_bounds()
-            .with_fallback(fallback)
-            .into_any_element()
-    });
     let open = {
         let key = map_id.clone();
         let version = version.clone();
@@ -196,16 +201,12 @@ fn render_map_card(
         }
     };
 
-    let crumbs = [
-        asset.detail.as_ref(),
-        asset.size_label.as_ref(),
-        asset.modified_label.as_ref(),
-    ]
-    .into_iter()
-    .flatten()
-    .map(|text| text.as_ref())
-    .collect::<Vec<&str>>()
-    .join(" · ");
+    let crumbs = [asset.size_label.as_ref(), asset.modified_label.as_ref()]
+        .into_iter()
+        .flatten()
+        .map(|text| text.as_ref())
+        .collect::<Vec<&str>>()
+        .join(" · ");
     let menu_view = cx.entity().downgrade();
     let menu_key = map_id.clone();
     let edit_view = cx.entity().downgrade();
@@ -217,7 +218,9 @@ fn render_map_card(
         DropdownOption::from(t!("MapViewer.export")),
     ];
     let can_transfer = transfer::can_transfer_asset(cx.global::<ManagePageState>(), asset, cx);
-    if can_transfer { choices.push(DropdownOption::from(t!("AccountTransfer.menu"))); }
+    if can_transfer {
+        choices.push(DropdownOption::from(t!("AccountTransfer.menu")));
+    }
     let more = Dropdown::with_trigger(
         (ElementId::from("manage-map-more"), map_id.clone()),
         c,
@@ -282,34 +285,36 @@ fn render_map_card(
                 .gap(px(7.))
                 .px(px(12.))
                 .pt(px(7.))
-                .when(selecting, |row| row.child(
-                    labelled_compact_icon_button(
-                        c,
-                        (ElementId::from("manage-map-check"), map_id.clone()),
-                        if selected {
-                            lucide_gpui::icon!(square_check)
+                .when(selecting, |row| {
+                    row.child(
+                        labelled_compact_icon_button(
+                            c,
+                            (ElementId::from("manage-map-check"), map_id.clone()),
+                            if selected {
+                                lucide_gpui::icon!(square_check)
+                            } else {
+                                lucide_gpui::icon!(square)
+                            },
+                            if selected {
+                                t!("ManagePage.mod_clear_selection")
+                            } else {
+                                asset.display_name.clone()
+                            },
+                        )
+                        .text_color(if selected {
+                            c.accent_text
                         } else {
-                            lucide_gpui::icon!(square)
-                        },
-                        if selected {
-                            t!("ManagePage.mod_clear_selection")
-                        } else {
-                            asset.display_name.clone()
-                        },
-                    )
-                    .text_color(if selected {
-                        c.accent_text
-                    } else {
-                        c.text_secondary
-                    })
-                    .tab_index(0)
-                    .on_click({
-                        let key = map_id.clone();
-                        cx.listener(move |this, _, _, cx| {
-                            this.toggle_asset_selection(key.clone(), cx)
+                            c.text_secondary
                         })
-                    }),
-                ))
+                        .tab_index(0)
+                        .on_click({
+                            let key = map_id.clone();
+                            cx.listener(move |this, _, _, cx| {
+                                this.toggle_asset_selection(key.clone(), cx)
+                            })
+                        }),
+                    )
+                })
                 .child(
                     v_stack()
                         .flex_1()
@@ -385,8 +390,9 @@ fn render_map_card(
                             if let Some(asset) =
                                 resolve_asset_by_key(cx.global::<ManagePageState>(), &map_id)
                             {
-                                let _ = view
-                                    .update(cx, |this, cx| launch_map_version(this, &version, &asset, cx));
+                                let _ = view.update(cx, |this, cx| {
+                                    launch_map_version(this, &version, &asset, cx)
+                                });
                             }
                         }
                     }),

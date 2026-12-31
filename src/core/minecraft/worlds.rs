@@ -21,7 +21,12 @@ pub(crate) struct WorldSummary {
     pub folder_path: String,
     pub level_name: Option<String>, // 从 levelname.txt 读取
     pub icon_path: Option<String>,  // 绝对路径
-    pub modified: Option<String>,   // ISO 时间字符串
+    #[serde(skip)]
+    pub icon_digest: Option<u128>,
+    pub modified: Option<String>, // ISO 时间字符串
+    pub last_played: Option<String>,
+    #[serde(skip)]
+    pub revision: bedrock_world::discover::WorldRevision,
     pub size_bytes: Option<u64>,
     pub size_readable: Option<String>,
 
@@ -90,6 +95,10 @@ fn summary(world: bedrock_world::discover::WorldSummary, root: &GameDataRoot) ->
         None
     };
     let size_readable = world.size_bytes.map(bytes_to_human);
+    let icon_digest = world
+        .icon_path
+        .as_deref()
+        .and_then(super::assets::image_content_revision);
     WorldSummary {
         folder_name: world.folder_name,
         folder_path: world.folder_path.to_string_lossy().to_string(),
@@ -97,7 +106,10 @@ fn summary(world: bedrock_world::discover::WorldSummary, root: &GameDataRoot) ->
         icon_path: world
             .icon_path
             .map(|path| path.to_string_lossy().to_string()),
+        icon_digest,
         modified: world.modified.map(systemtime_to_iso),
+        last_played: world.last_played.map(systemtime_to_iso),
+        revision: world.revision,
         size_bytes: world.size_bytes,
         size_readable,
         behavior_packs: world.behavior_packs,

@@ -223,6 +223,120 @@ fn cape_preview_tracks_mannequin_changes() -> Result<(), Box<dyn std::error::Err
 }
 
 #[test]
+fn appearance_mesh_cache_follows_texture_and_geometry_revisions()
+-> Result<(), Box<dyn std::error::Error>> {
+    use image::ImageEncoder as _;
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    use std::fs;
+
+    let dir = tempfile::tempdir()?;
+    let texture = dir.path().join("skin.png");
+    let cape = dir.path().join("cape.png");
+    let elytra = dir.path().join("elytra.png");
+    let geometry = dir.path().join("geometry.json");
+    let write_png = |path: &Path, width, height, color| -> Result<(), Box<dyn std::error::Error>> {
+        let pixels = image::RgbaImage::from_pixel(width, height, Rgba(color));
+        let file = fs::File::create(path)?;
+        PngEncoder::new_with_quality(file, CompressionType::Uncompressed, FilterType::NoFilter)
+            .write_image(
+                pixels.as_raw(),
+                width,
+                height,
+                image::ExtendedColorType::Rgba8,
+            )?;
+        Ok(())
+    };
+    let replace_png =
+        |path: &Path, width, height, color| -> Result<(), Box<dyn std::error::Error>> {
+            let previous = fs::metadata(path)?;
+            let staged = dir.path().join("replacement");
+            write_png(&staged, width, height, color)?;
+            fs::File::options()
+                .write(true)
+                .open(&staged)?
+                .set_times(fs::FileTimes::new().set_modified(previous.modified()?))?;
+            fs::rename(&staged, path)?;
+            assert_eq!(fs::metadata(path)?.len(), previous.len());
+            assert_eq!(fs::metadata(path)?.modified()?, previous.modified()?);
+            Ok(())
+        };
+    let skin = |geometry_source| {
+        skin_player_mesh(
+            &texture,
+            false,
+            SkinLayerMode::Flat,
+            geometry_source,
+            None,
+            None,
+            CapePreviewMode::Cape,
+        )
+    };
+    write_png(&texture, 64, 64, [255, 0, 0, 255])?;
+    let old = skin(None)?;
+    assert!(Arc::ptr_eq(&old, &skin(None)?));
+    replace_png(&texture, 64, 64, [0, 0, 255, 255])?;
+    let updated = skin(None)?;
+    assert!(!Arc::ptr_eq(&old, &updated));
+    assert_eq!(&updated._textures[0].pixels()[..4], &[0, 0, 255, 255]);
+    assert!(Arc::ptr_eq(&updated, &skin(None)?));
+
+    write_png(&cape, 64, 32, [255, 0, 0, 255])?;
+    write_png(&elytra, 64, 32, [0, 255, 0, 255])?;
+    let cape_mesh = || {
+        skin_player_mesh(
+            &texture,
+            false,
+            SkinLayerMode::Flat,
+            None,
+            Some(&cape),
+            Some(&elytra),
+            CapePreviewMode::ElytraSpread,
+        )
+    };
+    let first = cape_mesh()?;
+    replace_png(&cape, 64, 32, [0, 0, 255, 255])?;
+    let second = cape_mesh()?;
+    assert!(!Arc::ptr_eq(&first, &second));
+    assert_eq!(&second._textures[1].pixels()[..4], &[0, 0, 255, 255]);
+    replace_png(&elytra, 64, 32, [255, 255, 0, 255])?;
+    let third = cape_mesh()?;
+    assert!(!Arc::ptr_eq(&second, &third));
+    assert_eq!(&third._textures[2].pixels()[..4], &[255, 255, 0, 255]);
+    assert!(Arc::ptr_eq(&third, &cape_mesh()?));
+
+    let geometry_json = |width| {
+        format!(
+            r#"{{"format_version":"1.12.0","minecraft:geometry":[{{"description":{{"identifier":"geometry.fixture","texture_width":64,"texture_height":64}},"bones":[{{"name":"body","pivot":[0,0,0],"cubes":[{{"origin":[0,0,0],"size":[{width},8,4],"uv":[0,0]}}]}}]}}]}}"#
+        )
+    };
+    let geometry_input = || {
+        Some(SkinPreviewGeometrySource {
+            path: geometry.to_string_lossy().into_owned(),
+            identifier: "geometry.fixture".into(),
+            initial_pose: None,
+        })
+    };
+    fs::write(&geometry, geometry_json(6))?;
+    let original_geometry = skin(geometry_input())?;
+    assert!(original_geometry.uses_authored_rig());
+    let before = fs::metadata(&geometry)?;
+    let replacement = dir.path().join("geometry-replacement");
+    fs::write(&replacement, geometry_json(7))?;
+    fs::File::options()
+        .write(true)
+        .open(&replacement)?
+        .set_times(fs::FileTimes::new().set_modified(before.modified()?))?;
+    fs::rename(&replacement, &geometry)?;
+    assert_eq!(fs::metadata(&geometry)?.len(), before.len());
+    assert_eq!(fs::metadata(&geometry)?.modified()?, before.modified()?);
+    let changed = skin(geometry_input())?;
+    assert!(changed.uses_authored_rig());
+    assert!(!Arc::ptr_eq(&original_geometry, &changed));
+    assert!(Arc::ptr_eq(&changed, &skin(geometry_input())?));
+    Ok(())
+}
+
+#[test]
 fn cape_preview_gaits_and_wing_poses() -> Result<(), Box<dyn std::error::Error>> {
     let texture = skin_texture_asset(&patterned_skin())?;
     let build = |mode| {

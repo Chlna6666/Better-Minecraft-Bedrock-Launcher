@@ -75,10 +75,15 @@ pub(super) fn render_appearance_toolbar(
                 }),
             )
         })
-        .when(selecting && transfer::can_transfer_selection(state, cx), |row| {
-            row.child(button("appearance-transfer", t!("AccountTransfer.menu"))
-                .on_click(cx.listener(|this, _, _, cx| this.request_transfer(None, cx))))
-        })
+        .when(
+            selecting && transfer::can_transfer_selection(state, cx),
+            |row| {
+                row.child(
+                    button("appearance-transfer", t!("AccountTransfer.menu"))
+                        .on_click(cx.listener(|this, _, _, cx| this.request_transfer(None, cx))),
+                )
+            },
+        )
         .when(selecting && !state.selected_asset_keys.is_empty(), |row| {
             row.child(
                 button("appearance-delete", t!("common.delete"))
@@ -123,7 +128,8 @@ pub(super) fn render_skin_pack_management(
         );
     }
 
-    let (columns, card_width) = visual_grid_geometry(asset_content_width(window.viewport_size().width));
+    let (columns, card_width) =
+        visual_grid_geometry(asset_content_width(window.viewport_size().width));
     let indices = filtered_asset_indices.to_vec();
     let assets = state.assets.clone();
     let colors = *colors;
@@ -139,7 +145,8 @@ pub(super) fn render_skin_pack_management(
     uniform_list(
         grid_name,
         row_count,
-        cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
+        cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+            let current = this.thumbnails.assets(&assets);
             range
                 .map(|row| {
                     let start = row * columns;
@@ -151,12 +158,19 @@ pub(super) fn render_skin_pack_management(
                         .children(
                             indices[start..(start + columns).min(indices.len())]
                                 .iter()
-                                .filter_map(|index| assets.get(*index))
+                                .filter_map(|index| current_asset(&assets, &current, *index))
                                 .map(|asset| {
                                     let is_default = supports_skin_redirect
                                         && redirect.as_ref().is_some_and(|target| {
                                             asset_path_matches(&asset.open_path, target)
                                         });
+                                    let role = if matches!(asset.kind, state::ManageAssetKind::Cape)
+                                    {
+                                        ThumbnailRole::Cape
+                                    } else {
+                                        ThumbnailRole::Skin
+                                    };
+                                    let preview = this.thumbnails.asset(asset, role, &colors, cx);
                                     div().w(px(card_width)).h_full().flex_none().child(
                                         appearance_card(
                                             &colors,
@@ -165,6 +179,7 @@ pub(super) fn render_skin_pack_management(
                                             selected.contains(&asset.key),
                                             is_default,
                                             supports_skin_redirect,
+                                            preview,
                                             cx,
                                         ),
                                     )
@@ -194,20 +209,58 @@ pub(super) fn render_appearance_loading(
     use crate::ui::components::skeleton::{skeleton_text, static_block, text_lines};
     let c = *c;
     let (columns, card_width) = visual_grid_geometry(asset_content_width(viewport.width));
-    let id = if tab == ManageTab::SkinPack { "manage-skin-loading" } else { "manage-cape-loading" };
+    let id = if tab == ManageTab::SkinPack {
+        "manage-skin-loading"
+    } else {
+        "manage-cape-loading"
+    };
     super::shared::loading_viewport(id, viewport.height, VISUAL_CARD_ROW_PITCH, cx, move |row| {
-        h_stack().w_full().h(px(VISUAL_CARD_ROW_PITCH)).pb(px(VISUAL_CARD_GAP)).gap(px(VISUAL_CARD_GAP))
+        h_stack()
+            .w_full()
+            .h(px(VISUAL_CARD_ROW_PITCH))
+            .pb(px(VISUAL_CARD_GAP))
+            .gap(px(VISUAL_CARD_GAP))
             .children((0..columns).map(|column| {
-                v_stack().w(px(card_width)).h_full().flex_none().min_w(px(0.))
-                    .rounded(px(VISUAL_CARD_RADIUS)).border_1().border_color(c.border)
-                    .bg(c.paper).overflow_hidden()
-                    .child(center().w_full().h(px(VISUAL_CARD_PREVIEW_HEIGHT)).flex_none().bg(c.surface)
-                        .child(static_block(px(112.), px(112.), px(12.), c.text_secondary, 0.08)))
-                    .child(h_stack().px(px(10.)).flex_1().min_h(px(0.)).items_center().gap(px(8.))
-                        .child(div().flex_1().min_w(px(0.)).child(skeleton_text(
-                            format!("{id}-{row}-{column}").into(), text_lines(&c, &[(112., 10.), (66., 8.)], px(7.)),
-                        )))
-                        .child(static_block(px(30.), px(30.), px(8.), c.text_secondary, 0.08).flex_none()))
+                v_stack()
+                    .w(px(card_width))
+                    .h_full()
+                    .flex_none()
+                    .min_w(px(0.))
+                    .rounded(px(VISUAL_CARD_RADIUS))
+                    .border_1()
+                    .border_color(c.border)
+                    .bg(c.paper)
+                    .overflow_hidden()
+                    .child(
+                        center()
+                            .w_full()
+                            .h(px(VISUAL_CARD_PREVIEW_HEIGHT))
+                            .flex_none()
+                            .bg(c.surface)
+                            .child(static_block(
+                                px(112.),
+                                px(112.),
+                                px(12.),
+                                c.text_secondary,
+                                0.08,
+                            )),
+                    )
+                    .child(
+                        h_stack()
+                            .px(px(10.))
+                            .flex_1()
+                            .min_h(px(0.))
+                            .items_center()
+                            .gap(px(8.))
+                            .child(div().flex_1().min_w(px(0.)).child(skeleton_text(
+                                format!("{id}-{row}-{column}").into(),
+                                text_lines(&c, &[(112., 10.), (66., 8.)], px(7.)),
+                            )))
+                            .child(
+                                static_block(px(30.), px(30.), px(8.), c.text_secondary, 0.08)
+                                    .flex_none(),
+                            ),
+                    )
             }))
     })
 }
@@ -219,44 +272,11 @@ fn appearance_card(
     selected: bool,
     is_default: bool,
     supports_skin_redirect: bool,
+    preview: AnyElement,
     cx: &mut Context<ManagePageView>,
 ) -> Div {
     let id = asset.key.clone();
     let cape = matches!(asset.kind, state::ManageAssetKind::Cape);
-    let image_path = if cape {
-        asset
-            .cape_previews
-            .as_ref()
-            .and_then(|items| items.first())
-            .map(|item| &item.preview_path)
-    } else {
-        asset
-            .skin_previews
-            .as_ref()
-            .and_then(|items| items.first())
-            .and_then(|item| item.preview_path.as_ref())
-    }
-    .or(asset.icon_path.as_ref());
-    let preview_icon = if cape {
-        lucide_gpui::icon!(wind)
-    } else {
-        lucide_gpui::icon!(shirt)
-    };
-    let icon_ink = c.text_secondary;
-    let fallback = move || {
-        center()
-            .size(px(96.))
-            .child(themed_icon(preview_icon, 48., icon_ink))
-            .into_any_element()
-    };
-    let preview = image_path.map_or_else(fallback, |path| {
-        img(std::path::PathBuf::from(path.as_ref()))
-            .size(px(116.))
-            .render_to_bounds()
-            .object_fit(ObjectFit::Contain)
-            .with_fallback(fallback)
-            .into_any_element()
-    });
     let label = asset.skin_count.map_or_else(
         || {
             asset
@@ -280,7 +300,9 @@ fn appearance_card(
     choices.push(DropdownOption::from(t!("common.delete")));
     let transfer_index = choices.len();
     let can_transfer = transfer::can_transfer_asset(cx.global::<ManagePageState>(), asset, cx);
-    if can_transfer { choices.push(DropdownOption::from(t!("AccountTransfer.menu"))); }
+    if can_transfer {
+        choices.push(DropdownOption::from(t!("AccountTransfer.menu")));
+    }
     let more = Dropdown::with_trigger(
         (ElementId::from("manage-appearance-more"), id.clone()),
         c,
@@ -315,7 +337,9 @@ fn appearance_card(
                 1 if supports_skin_redirect && !is_default => {
                     this.set_skin_pack_as_default(menu_key.clone(), cx)
                 }
-                index if index == transfer_index && can_transfer => this.request_transfer(Some(menu_key.clone()), cx),
+                index if index == transfer_index && can_transfer => {
+                    this.request_transfer(Some(menu_key.clone()), cx)
+                }
                 index if index == delete_index => {
                     this.select_asset_only(menu_key.clone(), cx);
                     this.request_delete_selected_assets(cx);
@@ -440,17 +464,36 @@ fn appearance_card(
                     )
                 })
                 .when(!selecting, |item| {
-                    item.child(Tooltip::new(t!("SkinPreview.title")).attach(
-                        crate::ui::components::button::icon_action(
-                            c, (ElementId::from("manage-appearance-preview-action"), preview_key.clone()), lucide_gpui::icon!(eye),
-                        ).size(px(32.)).on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                            if event.standard_click() && let Some(asset) =
-                                resolve_asset_by_key(cx.global::<ManagePageState>(), &preview_key) {
-                                if cape { this.open_cape_preview_asset(asset, cx); }
-                                else { this.open_skin_preview_asset(asset, cx); }
-                            }
-                        }))
-                    )).child(more)
+                    item.child(
+                        Tooltip::new(t!("SkinPreview.title")).attach(
+                            crate::ui::components::button::icon_action(
+                                c,
+                                (
+                                    ElementId::from("manage-appearance-preview-action"),
+                                    preview_key.clone(),
+                                ),
+                                lucide_gpui::icon!(eye),
+                            )
+                            .size(px(32.))
+                            .on_click(cx.listener(
+                                move |this, event: &ClickEvent, _, cx| {
+                                    if event.standard_click()
+                                        && let Some(asset) = resolve_asset_by_key(
+                                            cx.global::<ManagePageState>(),
+                                            &preview_key,
+                                        )
+                                    {
+                                        if cape {
+                                            this.open_cape_preview_asset(asset, cx);
+                                        } else {
+                                            this.open_skin_preview_asset(asset, cx);
+                                        }
+                                    }
+                                },
+                            )),
+                        ),
+                    )
+                    .child(more)
                 }),
         )
 }

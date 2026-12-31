@@ -281,6 +281,27 @@ impl SkinPreviewWindowView {
         theme.colors(now)
     }
 
+    /// Refresh the source pack without resetting the camera or selector.
+    pub(crate) fn refresh_sources(&mut self, init: SkinPreviewWindowInit, cx: &mut Context<Self>) {
+        let selected = self.current_skin().map(|skin| skin.display_name.clone());
+        let next_index = selected
+            .as_ref()
+            .and_then(|name| {
+                init.skins
+                    .iter()
+                    .position(|skin| &skin.display_name == name)
+            })
+            .unwrap_or_else(|| self.selected_index.min(init.skins.len().saturating_sub(1)));
+        self.title = init.title;
+        self.instance_path = init.instance_path;
+        self.skins = init.skins;
+        self.selected_index = next_index;
+        self.selector_page = page_for_index(next_index);
+        self.pack_rig_available = None;
+        self.load_mesh(cx);
+        cx.notify();
+    }
+
     fn current_skin(&self) -> Option<&SkinPreviewWindowSkin> {
         self.skins.get(self.selected_index)
     }

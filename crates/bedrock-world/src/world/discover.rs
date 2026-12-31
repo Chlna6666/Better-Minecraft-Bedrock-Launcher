@@ -1,14 +1,15 @@
 //! Discovery helpers for locating Bedrock world folders on disk.
 
 use crate::error::Result;
-use crate::level::read;
+use crate::level::parse;
 use crate::nbt::NbtTag;
 use crate::version::LevelVersion;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 use walkdir::WalkDir;
 
 const SIZE_SCAN_FILE_LIMIT: usize = 512;
@@ -56,8 +57,14 @@ pub struct WorldSummary {
     pub has_entities_dat: bool,
     /// Optional `world_icon.*` path.
     pub icon_path: Option<PathBuf>,
-    /// Last modified timestamp for the folder.
+    /// Last modified timestamp of the world directory or its saved metadata.
     pub modified: Option<SystemTime>,
+    /// Last play time recorded by Bedrock in level.dat, when valid.
+    #[serde(default)]
+    pub last_played: Option<SystemTime>,
+    /// Filesystem revision for efficient change detection; not persisted in world exports.
+    #[serde(skip)]
+    pub revision: WorldRevision,
     /// Approximate folder size when the scan stays within the file limit.
     pub size_bytes: Option<u64>,
     /// Parsed `world_behavior_packs.json` content.
@@ -70,6 +77,114 @@ pub struct WorldSummary {
     pub resource_packs_count: Option<usize>,
     /// Root directory that yielded this world.
     pub source_root: PathBuf,
+}
+
+const WORLD_ICON_NAMES: [&str; 3] = ["world_icon.jpeg", "world_icon.jpg", "world_icon.png"];
+
+/// Cheap identity for a world metadata file. Includes creation time and, on Unix,
+/// file identity/change time to detect atomic replacement even with preserved mtimes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileRevision {
+    modified: Option<SystemTime>,
+    created: Option<SystemTime>,
+    len: u64,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
+impl FileRevision {
+    fn from_metadata(metadata: fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            modified: metadata.modified().ok(),
+            created: metadata.created().ok(),
+            len: metadata.len(),
+            #[cfg(unix)]
+            identity: (
+                metadata.dev(),
+                metadata.ino(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+            ),
+        }
+    }
+
+    fn read(path: &Path) -> io::Result<Option<Self>> {
+        match fs::metadata(path) {
+            Ok(metadata) if metadata.is_file() => Ok(Some(Self::from_metadata(metadata))),
+            Ok(_) => Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// Filesystem revision of a world's directory, level metadata and selected cover.
+/// Reading it performs only bounded metadata lookups, never opens LevelDB or images.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WorldRevision {
+    directory: Option<FileRevision>,
+    level: Option<FileRevision>,
+    name: Option<FileRevision>,
+    icon: Option<(usize, FileRevision)>,
+}
+
+impl WorldRevision {
+    /// Returns no revision when the folder or its level.dat is absent; other I/O
+    /// errors remain distinguishable from deletion for callers watching live worlds.
+    pub fn read(folder: &Path) -> io::Result<Option<Self>> {
+        let directory = match fs::metadata(folder) {
+            Ok(metadata) if metadata.is_dir() => FileRevision::from_metadata(metadata),
+            Ok(_) => return Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let Some(level) = FileRevision::read(&folder.join("level.dat"))? else {
+            return Ok(None);
+        };
+        let name = FileRevision::read(&folder.join("levelname.txt"))?;
+        let mut icon = None;
+        for (index, file) in WORLD_ICON_NAMES.iter().enumerate() {
+            if let Some(revision) = FileRevision::read(&folder.join(file))? {
+                icon = Some((index, revision));
+                break;
+            }
+        }
+        Ok(Some(Self {
+            directory: Some(directory),
+            level: Some(level),
+            name,
+            icon,
+        }))
+    }
+
+    /// Revision of the selected cover, including its directory's identity.
+    /// The directory revision also catches same-size, timestamp-preserving
+    /// atomic replacements on filesystems without a portable inode API.
+    pub fn icon_revision(self) -> Option<(FileRevision, FileRevision)> {
+        Some((self.icon?.1, self.directory?))
+    }
+
+    fn icon_path(self, folder: &Path) -> Option<PathBuf> {
+        self.icon
+            .map(|(index, _)| folder.join(WORLD_ICON_NAMES[index]))
+    }
+
+    /// Latest modification of the folder or saved level metadata. Updating a file
+    /// in place does not necessarily update its parent directory's modification time.
+    pub fn modified(self) -> Option<SystemTime> {
+        [
+            self.directory,
+            self.level,
+            self.name,
+            self.icon.map(|(_, revision)| revision),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|file| file.modified)
+        .max()
+    }
 }
 
 /// Discovers Bedrock worlds directly under the configured roots.
@@ -87,7 +202,7 @@ pub fn worlds(options: &WorldDiscovery) -> Result<Vec<WorldSummary>> {
 /// Metadata read while discovering a world.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WorldDetail {
-    /// Read the display name, icon and directory timestamp.
+    /// Read the display name, icon and metadata revision.
     List,
     /// Include a bounded size estimate for a size-based list.
     Size(usize),
@@ -133,18 +248,25 @@ pub fn summarize(
 /// Reads one world entry with the requested metadata.
 pub fn entry(folder_path: &Path, source_root: &Path, detail: WorldDetail) -> Option<WorldSummary> {
     let folder_name = folder_path.file_name()?.to_string_lossy().into_owned();
-    if folder_name.starts_with('.') || !folder_path.join("level.dat").exists() {
+    if folder_name.starts_with('.') {
         return None;
     }
+    // Capture before reading metadata, so a concurrent game write cannot make
+    // stale parsed data appear to belong to a newer revision.
+    let revision = WorldRevision::read(folder_path).ok()??;
     let full = matches!(detail, WorldDetail::Full(_));
-    let (level_name, level_version) = read_level_metadata(folder_path, full);
+    let (level_name, level_version, last_played) =
+        read_level_metadata(folder_path, full, revision).ok()?;
     let has_leveldb = full && folder_path.join("db").is_dir();
     let has_chunks_dat = full && folder_path.join("chunks.dat").is_file();
     let has_entities_dat = full && folder_path.join("entities.dat").is_file();
-    let icon_path = find_world_icon(folder_path);
-    let modified = fs::metadata(folder_path)
-        .and_then(|metadata| metadata.modified())
-        .ok();
+    let icon_path = revision.icon_path(folder_path);
+    // On Windows the game may permit metadata queries while denying file
+    // reads. Don't commit a new icon revision until the file is readable.
+    if let Some(icon) = &icon_path {
+        fs::File::open(icon).ok()?;
+    }
+    let modified = revision.modified();
     let size_bytes = match detail {
         WorldDetail::List => None,
         WorldDetail::Size(limit) | WorldDetail::Full(limit) => dir_size_limited(folder_path, limit),
@@ -157,6 +279,11 @@ pub fn entry(folder_path: &Path, source_root: &Path, detail: WorldDetail) -> Opt
         .flatten();
     let behavior_packs_count = behavior_packs.as_ref().map(count_packs);
     let resource_packs_count = resource_packs.as_ref().map(count_packs);
+    // Writes or atomic replacement during this read must be revisited. The
+    // launcher retains the previous row if the folder still exists.
+    if WorldRevision::read(folder_path).ok()?? != revision {
+        return None;
+    }
 
     Some(WorldSummary {
         folder_name,
@@ -168,6 +295,8 @@ pub fn entry(folder_path: &Path, source_root: &Path, detail: WorldDetail) -> Opt
         has_entities_dat,
         icon_path,
         modified,
+        last_played,
+        revision,
         size_bytes,
         behavior_packs,
         resource_packs,
@@ -180,15 +309,42 @@ pub fn entry(folder_path: &Path, source_root: &Path, detail: WorldDetail) -> Opt
 fn read_level_metadata(
     folder_path: &Path,
     include_version: bool,
-) -> (Option<String>, Option<LevelVersion>) {
-    let text_name = fs::read_to_string(folder_path.join("levelname.txt"))
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty());
-    if !include_version && text_name.is_some() {
-        return (text_name, None);
-    }
-    let document = read(&folder_path.join("level.dat")).ok();
+    revision: WorldRevision,
+) -> io::Result<(Option<String>, Option<LevelVersion>, Option<SystemTime>)> {
+    let text_name = match fs::read_to_string(folder_path.join("levelname.txt")) {
+        Ok(value) => Some(value.trim().to_string()).filter(|value| !value.is_empty()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+            ) =>
+        {
+            None
+        }
+        Err(error) => return Err(error),
+    };
+    // LastPlayed comes from Bedrock, not the host filesystem. Keep the ordinary
+    // list reader bounded for malformed/custom worlds; full discovery retains
+    // its original detailed parsing contract.
+    const LIST_LEVEL_DAT_LIMIT: u64 = 16 * 1024 * 1024;
+    let level_path = folder_path.join("level.dat");
+    let bytes = if include_version {
+        Some(fs::read(level_path)?)
+    } else if revision
+        .level
+        .is_some_and(|file| file.len <= LIST_LEVEL_DAT_LIMIT)
+    {
+        let mut bytes = Vec::new();
+        fs::File::open(level_path)?
+            .take(LIST_LEVEL_DAT_LIMIT + 1)
+            .read_to_end(&mut bytes)?;
+        (bytes.len() as u64 <= LIST_LEVEL_DAT_LIMIT).then_some(bytes)
+    } else {
+        None
+    };
+    // Unlike malformed NBT on disk, sharing/permission errors cannot be
+    // confirmed as a new revision. Let the caller keep the old summary/retry.
+    let document = bytes.and_then(|bytes| parse(&bytes).ok());
     let level_name = text_name.or_else(|| {
         let document = document.as_ref()?;
         let NbtTag::Compound(root) = &document.root else {
@@ -206,14 +362,23 @@ fn read_level_metadata(
     } else {
         None
     };
-    (level_name, level_version)
-}
-
-fn find_world_icon(folder_path: &Path) -> Option<PathBuf> {
-    ["world_icon.jpeg", "world_icon.jpg", "world_icon.png"]
-        .iter()
-        .map(|file_name| folder_path.join(file_name))
-        .find(|path| path.exists())
+    let last_played = document.as_ref().and_then(|document| {
+        let NbtTag::Compound(root) = &document.root else {
+            return None;
+        };
+        let seconds = match root.get("LastPlayed")? {
+            NbtTag::Long(value) => u64::try_from(*value).ok()?,
+            NbtTag::Int(value) => u64::try_from(*value).ok()?,
+            _ => return None,
+        };
+        // Bedrock records Unix seconds. Reject zero, negative, and dates beyond
+        // the maximum representable calendar year rather than inventing dates.
+        (1..=253_402_300_799)
+            .contains(&seconds)
+            .then(|| SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(seconds)))
+            .flatten()
+    });
+    Ok((level_name, level_version, last_played))
 }
 
 /// Reads the resource and behavior pack counts for one world.
@@ -295,6 +460,7 @@ mod tests {
             NbtTag::String("Fallback".to_string()),
         );
         level.insert("StorageVersion".to_string(), NbtTag::Int(8));
+        level.insert("LastPlayed".to_string(), NbtTag::Long(1_798_719_074));
         level.insert(
             "LastOpenedWithVersion".to_string(),
             NbtTag::List(vec![
@@ -331,6 +497,10 @@ mod tests {
         assert_eq!(list.level_name.as_deref(), Some("Test World"));
         assert_eq!(list.size_bytes, None);
         assert_eq!(list.level_version, None);
+        assert_eq!(
+            list.last_played,
+            Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_798_719_074))
+        );
         assert_eq!(list.resource_packs_count, None);
         assert!(!list.has_leveldb);
 

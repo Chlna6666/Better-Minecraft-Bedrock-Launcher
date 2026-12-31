@@ -203,14 +203,16 @@ impl ManagePageView {
         self.version_settings_modal = Some(version_settings::VersionSettingsModalState {
             version: version.clone(),
             config: state.version_config.clone(),
-            custom_cloud_enabled: crate::core::minecraft::cloud_saves::load_bloader_custom_cloud_flags(
-                std::path::Path::new(version.path.as_ref()),
-            )
-            .0,
-            custom_cloud_isolate: crate::core::minecraft::cloud_saves::load_bloader_custom_cloud_flags(
-                std::path::Path::new(version.path.as_ref()),
-            )
-            .1,
+            custom_cloud_enabled:
+                crate::core::minecraft::cloud_saves::load_bloader_custom_cloud_flags(
+                    std::path::Path::new(version.path.as_ref()),
+                )
+                .0,
+            custom_cloud_isolate:
+                crate::core::minecraft::cloud_saves::load_bloader_custom_cloud_flags(
+                    std::path::Path::new(version.path.as_ref()),
+                )
+                .1,
             icon_source_path: None,
             saving: false,
             levilamina_loading: supports_levilamina,
@@ -242,7 +244,11 @@ impl ManagePageView {
         if state.selected_folder.as_ref() == Some(&folder) {
             return;
         }
-        let Some(entry) = state.versions.iter().find(|version| version.folder == folder) else {
+        let Some(entry) = state
+            .versions
+            .iter()
+            .find(|version| version.folder == folder)
+        else {
             return;
         };
         let path = entry.path.clone();
@@ -255,6 +261,7 @@ impl ManagePageView {
         if !cx.update_global(|s: &mut ManagePageState, _| s.select_tab(tab)) {
             return;
         }
+        self.asset_watch.clear();
         if tab != ManageTab::VersionSettings {
             self.loader_dialog_path = None;
         }

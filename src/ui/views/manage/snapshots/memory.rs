@@ -11,6 +11,14 @@ fn strings<'a>(values: impl IntoIterator<Item = Option<&'a SharedString>>) -> us
         .sum()
 }
 
+fn revision_bytes(revision: &super::AssetRevision) -> usize {
+    size_of_val(revision)
+        + revision
+            .files()
+            .map(|(path, stamp)| path.as_os_str().len().saturating_mul(3) + size_of_val(stamp) + 64)
+            .sum::<usize>()
+}
+
 fn asset_bytes(asset: &ManageAssetEntry) -> usize {
     let text = strings([
         Some(&asset.key),
@@ -45,7 +53,11 @@ fn asset_bytes(asset: &ManageAssetEntry) -> usize {
         .iter()
         .map(cape_bytes)
         .sum::<usize>();
-    size_of_val(asset) + text + skins + capes
+    size_of_val(asset)
+        + text
+        + skins
+        + capes
+        + asset.asset_revision.as_deref().map_or(0, revision_bytes)
 }
 
 fn skin_bytes(skin: &ManageSkinPreviewEntry) -> usize {
@@ -91,10 +103,14 @@ impl Snapshot {
                 .map(|user| size_of_val(user) + strings([Some(&user.folder_name)]))
                 .sum(),
             Self::Assets(entries) => entries.iter().map(asset_bytes).sum::<usize>(),
+            Self::Mods(entries, revision) => {
+                entries.iter().map(asset_bytes).sum::<usize>() + revision_bytes(revision)
+            }
             Self::Screenshots(entries) => entries
                 .iter()
                 .map(|entry| {
                     size_of_val(entry)
+                        + entry.asset_revision.as_deref().map_or(0, revision_bytes)
                         + strings([
                             Some(&entry.key),
                             Some(&entry.image_path),
@@ -109,18 +125,21 @@ impl Snapshot {
                         ])
                 })
                 .sum(),
-            Self::Servers(entries) => entries
-                .iter()
-                .map(|entry| {
-                    size_of_val(entry)
-                        + strings([
-                            Some(&entry.key),
-                            Some(&entry.name),
-                            Some(&entry.address),
-                            Some(&entry.file_path),
-                        ])
-                })
-                .sum(),
+            Self::Servers(entries, revision) => {
+                revision_bytes(revision)
+                    + entries
+                        .iter()
+                        .map(|entry| {
+                            size_of_val(entry)
+                                + strings([
+                                    Some(&entry.key),
+                                    Some(&entry.name),
+                                    Some(&entry.address),
+                                    Some(&entry.file_path),
+                                ])
+                        })
+                        .sum::<usize>()
+            }
         }
     }
 }

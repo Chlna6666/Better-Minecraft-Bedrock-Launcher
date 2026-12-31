@@ -1,5 +1,5 @@
-use super::*;
 use super::tab_body::PanelEntrance;
+use super::*;
 
 use crate::ui::components::tabs::section_content_inset;
 
@@ -38,6 +38,7 @@ pub struct ManagePageView {
     pub(super) pending_mod_import_items: Vec<crate::core::native_mods::NativeModImportItem>,
     pub(super) server_editor_dialog: Option<ServerEditorDialogState>,
     pub(super) screenshot_preview: Option<ScreenshotPreview>,
+    pub(super) appearance_source: Option<ManageAssetEntry>,
     pub(super) appearance_preview: Option<(
         SharedString,
         Entity<crate::ui::window::skin_pack::SkinPreviewWindowView>,
@@ -51,6 +52,17 @@ pub struct ManagePageView {
     pub(super) last_assets_signature: Option<snapshots::Key>,
     pub(super) last_screenshots_signature: Option<snapshots::Key>,
     pub(super) last_servers_signature: Option<snapshots::Key>,
+    pub(super) asset_watch: crate::ui::hooks::effect::DependencyEffect<
+        snapshots::Key,
+        crate::ui::hooks::asset_changes::FileChangeHook,
+    >,
+    pub(super) asset_images: snapshots::AssetImages,
+    pub(super) thumbnails: ManagedThumbnails,
+    pub(super) visible_assets_key: Option<snapshots::Key>,
+    pub(super) visible_screenshots_key: Option<snapshots::Key>,
+    pub(super) visible_servers_key: Option<snapshots::Key>,
+    pub(super) mod_scope_revision: Option<Arc<snapshots::AssetRevision>>,
+    pub(super) server_scope_revision: Option<Arc<snapshots::AssetRevision>>,
     pub(super) snapshot_interests: HashMap<snapshots::Kind, snapshots::Interest>,
     pub(super) game_root: Option<crate::core::minecraft::paths::GameDataRoot>,
     pub(super) last_global_render_signature: ManagePageRenderSignature,
@@ -113,6 +125,13 @@ impl ManagePageView {
                 let paths = cx.global::<AssetChangeState>().paths.clone();
                 this.reload_matching(
                     |key| {
+                        // A resource-file event is not an account-list update.
+                        // The bridge explicitly evicts Users only when directory
+                        // ownership or a capability has actually changed.
+                        if key.kind() == snapshots::Kind::Users && snapshots::cached(key).is_some()
+                        {
+                            return false;
+                        }
                         paths.as_ref().map_or_else(
                             || key.kind().tracks_asset_paths(),
                             |paths| paths.iter().any(|path| key.matches_change(path)),
@@ -158,10 +177,19 @@ impl ManagePageView {
             pending_mod_import_items: Vec::new(),
             server_editor_dialog: None,
             screenshot_preview: None,
+            appearance_source: None,
             appearance_preview: None,
             level_dat_editor: None,
             last_selected_instance_revision: ManagedInstanceRevision::default(),
             game_root: None,
+            asset_watch: Default::default(),
+            asset_images: snapshots::AssetImages::default(),
+            thumbnails: ManagedThumbnails::default(),
+            visible_assets_key: None,
+            visible_screenshots_key: None,
+            visible_servers_key: None,
+            mod_scope_revision: None,
+            server_scope_revision: None,
             snapshot_interests: HashMap::new(),
             last_version_config_signature: None,
             last_gdk_users_signature: None,
@@ -184,6 +212,7 @@ impl ManagePageView {
             self.world_account = None;
             self.screenshot_preview = None;
             self.appearance_preview = None;
+            self.appearance_source = None;
         }
         if !active {
             self.instance_menu = None;
@@ -191,6 +220,7 @@ impl ManagePageView {
             self.pack_details = None;
             self.hide_mod_updates();
             self.snapshot_interests.clear();
+            self.asset_watch.clear();
             cx.update_global(|state: &mut ManagePageState, _| {
                 state.tab_anim_from = state.tab;
                 state.tab_anim_started_at = None;
@@ -201,6 +231,11 @@ impl ManagePageView {
         self.tab_body_view
             .update(cx, |view, cx| view.set_active(active, cx));
         if active {
+            // Re-enter through the exact scoped ready cache. Pending work may
+            // have warmed it after the previous activation was cancelled.
+            self.last_assets_signature = None;
+            self.last_screenshots_signature = None;
+            self.last_servers_signature = None;
             // Inactive residents do not maintain expensive signatures. The first
             // activation render already reads the latest ManagePageState.
             self.last_global_render_signature =
@@ -234,15 +269,23 @@ impl Render for ManagePageView {
             self.drop_hover = None;
         }
         self.prepare_render(window, cx);
-        if self.active && cx.global::<ManagePageState>().pending_instance_action.is_some() {
+        if self.active
+            && cx
+                .global::<ManagePageState>()
+                .pending_instance_action
+                .is_some()
+        {
             let request = cx.update_global(|state: &mut ManagePageState, _| {
                 state.pending_instance_action.take()
             });
             if let Some((path, command)) = request {
                 cx.defer_in(window, move |this, window, cx| {
                     use super::state::InstanceAction;
-                    if !this.active || cx.global::<ManagePageState>().selected()
-                        .is_none_or(|entry| entry.path != path)
+                    if !this.active
+                        || cx
+                            .global::<ManagePageState>()
+                            .selected()
+                            .is_none_or(|entry| entry.path != path)
                     {
                         return;
                     }
@@ -258,7 +301,6 @@ impl Render for ManagePageView {
             }
         }
 
-
         let now = window.animation_time();
         let theme = cx.global::<ThemeState>();
         let colors = theme.colors(now);
@@ -266,9 +308,13 @@ impl Render for ManagePageView {
         let editor = is_level_dat_editor_route(cx);
         // An editor is a separate page; library tabs share a fixed header rail.
         let entrance = crate::ui::animation::section_entrance(
-            window, "manage-editor-slide", usize::from(editor),
+            window,
+            "manage-editor-slide",
+            usize::from(editor),
             crate::ui::animation::SectionMotion {
-                travel: 6., from_opacity: 0.62, duration: std::time::Duration::from_millis(230),
+                travel: 6.,
+                from_opacity: 0.62,
+                duration: std::time::Duration::from_millis(230),
             },
         );
         let width = window.viewport_size().width;
@@ -315,11 +361,14 @@ impl Render for ManagePageView {
                 .child(entrance(page))
         } else {
             let page = self.render_page(&colors, &state, section_content_inset(width), cx);
-            page_shell(entrance(div().size_full().child(page).into_any_element()), &colors)
-                .when(state.tab == ManageTab::VersionSettings, |frame| {
-                    // This page already owns a fixed bottom action row.
-                    frame.bottom(version_settings::PAGE_BOTTOM_INSET)
-                })
+            page_shell(
+                entrance(div().size_full().child(page).into_any_element()),
+                &colors,
+            )
+            .when(state.tab == ManageTab::VersionSettings, |frame| {
+                // This page already owns a fixed bottom action row.
+                frame.bottom(version_settings::PAGE_BOTTOM_INSET)
+            })
         };
         div().size_full().relative().child(frame)
     }
@@ -350,11 +399,9 @@ impl ManagePageView {
         let library = state.tab == ManageTab::Overview;
         let header = match (library, state.selected()) {
             (false, Some(version)) => div().child(version_header(colors, version, cx)),
-            _ => div().h(px(74.)).pt(px(19.)).child(
-                div()
-                    .h(px(43.))
-                    .child(crate::ui::components::page_shell::RouteHeading(t!("TopNav.library"))),
-            ),
+            _ => div().h(px(74.)).pt(px(19.)).child(div().h(px(43.)).child(
+                crate::ui::components::page_shell::RouteHeading(t!("TopNav.library")),
+            )),
         };
         // The instance identity replaces the large overview heading. Keep the tab
         // rail at the same retained path so selection survives the shell swap.
@@ -363,13 +410,23 @@ impl ManagePageView {
             .min_h(px(0.))
             .relative()
             .child(header.flex_none().px(inset))
-            .child(div().flex_none().min_w(px(0.)).px(inset).child(render_tab_bar(colors, state, cx)))
             .child(
-                v_stack().flex_1().min_h(px(0.)).overflow_hidden()
+                div()
+                    .flex_none()
+                    .min_w(px(0.))
+                    .px(inset)
+                    .child(render_tab_bar(colors, state, cx)),
+            )
+            .child(
+                v_stack()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_hidden()
                     .when(!library, |body| body.pt(px(12.)))
-                    .when(!library && state.tab != ManageTab::VersionSettings, |body| {
-                        body.pb(px(14.))
-                    })
+                    .when(
+                        !library && state.tab != ManageTab::VersionSettings,
+                        |body| body.pb(px(14.)),
+                    )
                     .child(self.tab_body_view.clone()),
             );
         if let Some(target) = self.drop_hover.as_ref().map(|preview| preview.target) {
@@ -395,7 +452,12 @@ impl ManagePageView {
                     div()
                         .p(px(14.))
                         .size_full()
-                        .child(render_manage_loading_rows(colors, viewport_height, true, cx)),
+                        .child(render_manage_loading_rows(
+                            colors,
+                            viewport_height,
+                            true,
+                            cx,
+                        )),
                 )
                 .into_any_element();
         }
@@ -463,7 +525,12 @@ impl ManagePageView {
         // failed and ready states, and needs neither the asset toolbar nor its probe.
         if state.tab == ManageTab::Statistics {
             let body = render_statistics_tab(
-                colors, state, &self.statistics_scroll_handle, &self.statistics_controls, window, cx,
+                colors,
+                state,
+                &self.statistics_scroll_handle,
+                &self.statistics_controls,
+                window,
+                cx,
             );
             return frame(paint(body));
         }
@@ -473,7 +540,11 @@ impl ManagePageView {
         let i18n = cx.global::<I18n>().clone();
 
         if state.tab == ManageTab::VersionSettings {
-            if self.version_settings_modal.as_ref().is_some_and(|draft| draft.version.path != version.path) {
+            if self
+                .version_settings_modal
+                .as_ref()
+                .is_some_and(|draft| draft.version.path != version.path)
+            {
                 self.loader_dialog_path = None;
                 self.version_settings_modal = None;
             }
@@ -481,23 +552,29 @@ impl ManagePageView {
             let body = if let Some(draft) = self.version_settings_modal.as_ref() {
                 version_settings::render_page(draft, colors, window, cx)
             } else if let Some(error) = &state.version_config_error {
-                empty_state(colors, "images/manage/empty.svg", t!("common.error"), error.clone())
-                    .into_any_element()
+                empty_state(
+                    colors,
+                    "images/manage/empty.svg",
+                    t!("common.error"),
+                    error.clone(),
+                )
+                .into_any_element()
             } else {
                 version_settings::render_loading(version, colors, window.viewport_size())
             };
             return frame(paint(body));
         }
 
-        if is_asset_tab(state.tab) && self.asset_list_cache.refresh(state) {
-            self.asset_scroll_handle.set_offset(point(px(0.), px(0.)));
+        // Background asset changes should not jump the current viewport.
+        // Explicit search/sort/account/tab switches own scroll resets.
+        if is_asset_tab(state.tab) {
+            self.asset_list_cache.refresh(state);
         }
-        if state.tab == ManageTab::Screenshot && self.screenshot_list_cache.refresh(state) {
-            self.screenshot_scroll_handle
-                .set_offset(point(px(0.), px(0.)));
+        if state.tab == ManageTab::Screenshot {
+            self.screenshot_list_cache.refresh(state);
         }
-        if state.tab == ManageTab::Server && self.server_list_cache.refresh(state) {
-            self.server_scroll_handle.set_offset(point(px(0.), px(0.)));
+        if state.tab == ManageTab::Server {
+            self.server_list_cache.refresh(state);
         }
         let filtered_assets = self.asset_list_cache.filtered_indices();
         let filtered_screenshots = self.screenshot_list_cache.filtered_indices();
@@ -511,10 +588,16 @@ impl ManagePageView {
         let scoped = should_render_gdk_dropdown(state, version);
         let appearance_bulk = (state.tab == ManageTab::SkinPack
             || (state.tab == ManageTab::Cape && version_settings::supports_capes(version)))
-            .then(|| window.use_keyed_state(
-                (ElementId::from(("manage-appearance-choice", state.tab.index())), version.path.clone()),
-                cx, |_, _| false,
-            ));
+        .then(|| {
+            window.use_keyed_state(
+                (
+                    ElementId::from(("manage-appearance-choice", state.tab.index())),
+                    version.path.clone(),
+                ),
+                cx,
+                |_, _| false,
+            )
+        });
         let appearance_selecting = appearance_bulk.as_ref().is_some_and(|bulk| *bulk.read(cx));
         let can_restore_skin = state.tab == ManageTab::SkinPack
             && version.is_gdk()
@@ -525,9 +608,7 @@ impl ManagePageView {
         } else if state.tab == ManageTab::Cape {
             h_stack()
         } else {
-            render_active_toolbar_actions(
-                colors, state, cx,
-            )
+            render_active_toolbar_actions(colors, state, cx)
         };
         // Match the library rail: search anchors the left edge; category and
         // account controls never force the trailing commands off a narrow window.
@@ -537,15 +618,30 @@ impl ManagePageView {
             .items_center()
             .gap(px(10.))
             .child(
-                h_stack().flex_1().min_w(px(if scoped { 344. } else { 168. }))
-                    .gap(px(10.)).items_center().flex_wrap()
+                h_stack()
+                    .flex_1()
+                    .min_w(px(if scoped { 344. } else { 168. }))
+                    .gap(px(10.))
+                    .items_center()
+                    .flex_wrap()
                     .when_some(input, |search, input| {
-                        search.child(div().w(px(if scoped && window.viewport_size().width <= px(760.) { 170. } else { 230. })).min_w(px(112.))
-                            .child(render_toolbar_search_input(input, colors, cx)))
+                        search.child(
+                            div()
+                                .w(px(if scoped && window.viewport_size().width <= px(760.) {
+                                    170.
+                                } else {
+                                    230.
+                                }))
+                                .min_w(px(112.))
+                                .child(render_toolbar_search_input(input, colors, cx)),
+                        )
                     })
                     .when(state.tab == ManageTab::Mod, |row| {
                         row.child(mod_updates::toolbar_button(
-                            colors, &version.path, self.mod_update_instances.contains(&version.path), cx,
+                            colors,
+                            &version.path,
+                            self.mod_update_instances.contains(&version.path),
+                            cx,
                         ))
                     })
                     .when(can_restore_skin, |row| {
@@ -554,14 +650,19 @@ impl ManagePageView {
                     .when(state.tab == ManageTab::ResourcePack, |row| {
                         row.child(render_pack_subtype_switch(colors, state, cx))
                     })
-                    .when(scoped, |row| row.child(render_gdk_dropdown(colors, state, cx))),
+                    .when(scoped, |row| {
+                        row.child(render_gdk_dropdown(colors, state, cx))
+                    }),
             )
             .child(actions.ml_auto());
 
         let content = if self.game_root.is_none()
             && !matches!(
                 state.tab,
-                ManageTab::Mod | ManageTab::Overview | ManageTab::Statistics | ManageTab::VersionSettings
+                ManageTab::Mod
+                    | ManageTab::Overview
+                    | ManageTab::Statistics
+                    | ManageTab::VersionSettings
             )
             && let Some(error) = &state.version_config_error
         {
@@ -575,7 +676,10 @@ impl ManagePageView {
         } else if (self.game_root.is_none()
             && !matches!(
                 state.tab,
-                ManageTab::Mod | ManageTab::Overview | ManageTab::Statistics | ManageTab::VersionSettings
+                ManageTab::Mod
+                    | ManageTab::Overview
+                    | ManageTab::Statistics
+                    | ManageTab::VersionSettings
             )
             && state.version_config_loading)
             || (version.is_gdk() && is_gdk_user_scoped_tab(state.tab) && state.gdk_users_loading)
@@ -583,8 +687,9 @@ impl ManagePageView {
             render_tab_loading(colors, state.tab, window.viewport_size(), cx)
         } else {
             match state.tab {
-                ManageTab::Overview | ManageTab::Statistics | ManageTab::VersionSettings =>
-                    unreachable!("handled before rendering the asset toolbar"),
+                ManageTab::Overview | ManageTab::Statistics | ManageTab::VersionSettings => {
+                    unreachable!("handled before rendering the asset toolbar")
+                }
                 ManageTab::Mod | ManageTab::ResourcePack | ManageTab::Map => render_asset_list(
                     colors,
                     version,
@@ -641,17 +746,25 @@ impl ManagePageView {
         // list's intrinsic height (which can extend below the painted clip).
         let tab = state.tab;
         let viewport = window.viewport_size();
-        let top = self.asset_viewport_top
+        let top = self
+            .asset_viewport_top
             .filter(|(measured_tab, _)| *measured_tab == tab)
             .map(|(_, top)| top)
-            .unwrap_or(px(230.) + crate::ui::components::page_shell::compact_chrome_extra(viewport.width));
-        let height = (viewport.height - top
-            - crate::ui::components::page_shell::PAGE_INSET_BOTTOM - px(14.)).max(px(0.));
+            .unwrap_or(
+                px(230.) + crate::ui::components::page_shell::compact_chrome_extra(viewport.width),
+            );
+        let height = (viewport.height
+            - top
+            - crate::ui::components::page_shell::PAGE_INSET_BOTTOM
+            - px(14.))
+        .max(px(0.));
         let owner = cx.entity().downgrade();
         let viewport_probe = move || {
             bounds_observer(move |bounds, _, cx| {
                 let sample = Some((tab, bounds.top()));
-                let Some(parent) = owner.upgrade() else { return; };
+                let Some(parent) = owner.upgrade() else {
+                    return;
+                };
                 if parent.read(cx).asset_viewport_top == sample {
                     return;
                 }
@@ -666,7 +779,9 @@ impl ManagePageView {
                         }
                     });
                 });
-            }).absolute().inset_0()
+            })
+            .absolute()
+            .inset_0()
         };
         let content = v_stack()
             .w_full()
@@ -677,42 +792,47 @@ impl ManagePageView {
             .overflow_hidden()
             .child(content);
 
-        frame(v_stack()
-            .flex_1()
-            .min_h(px(0.))
-            .overflow_hidden()
-            .gap(px(8.))
-            .when(
-                !matches!(state.tab, ManageTab::Overview | ManageTab::Statistics),
-                |container| {
-                    container.child(div().relative().child(toolbar).when(
-                        (self.game_root.is_none()
+        frame(
+            v_stack()
+                .flex_1()
+                .min_h(px(0.))
+                .overflow_hidden()
+                .gap(px(8.))
+                .when(
+                    !matches!(state.tab, ManageTab::Overview | ManageTab::Statistics),
+                    |container| {
+                        container.child(div().relative().child(toolbar).when(
+                            (self.game_root.is_none()
                                 && !matches!(
                                     state.tab,
-                                    ManageTab::Mod | ManageTab::Overview | ManageTab::Statistics | ManageTab::VersionSettings
+                                    ManageTab::Mod
+                                        | ManageTab::Overview
+                                        | ManageTab::Statistics
+                                        | ManageTab::VersionSettings
                                 ))
-                            || (version.is_gdk()
-                                && is_gdk_user_scoped_tab(state.tab)
-                                && state.gdk_users_loading),
-                        |this| this.child(div().absolute().inset_0().occlude()),
-                    ))
-                },
-            )
-            .when(
-                state.tab == ManageTab::Mod && !state.selected_asset_keys.is_empty(),
-                |container| container.child(render_mod_batch_actions(colors, state, cx)),
-            )
-            .child(
-                v_stack()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .min_w(px(0.))
-                    .id("manage-content")
-                    .relative()
-                    .overflow_hidden()
-                    .child(viewport_probe())
-                    .child(paint(content.into_any_element())),
-            )
-            .into_any_element())
+                                || (version.is_gdk()
+                                    && is_gdk_user_scoped_tab(state.tab)
+                                    && state.gdk_users_loading),
+                            |this| this.child(div().absolute().inset_0().occlude()),
+                        ))
+                    },
+                )
+                .when(
+                    state.tab == ManageTab::Mod && !state.selected_asset_keys.is_empty(),
+                    |container| container.child(render_mod_batch_actions(colors, state, cx)),
+                )
+                .child(
+                    v_stack()
+                        .flex_1()
+                        .min_h(px(0.))
+                        .min_w(px(0.))
+                        .id("manage-content")
+                        .relative()
+                        .overflow_hidden()
+                        .child(viewport_probe())
+                        .child(paint(content.into_any_element())),
+                )
+                .into_any_element(),
+        )
     }
 }

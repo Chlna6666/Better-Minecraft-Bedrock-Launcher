@@ -18,6 +18,31 @@ pub(in crate::ui::views::manage) struct PackDetails {
 }
 
 impl PackDetails {
+    pub(in crate::ui::views::manage) fn image_changed(
+        &self,
+        before: &[ManageAssetEntry],
+        after: &[ManageAssetEntry],
+        changed_paths: &[std::path::PathBuf],
+    ) -> bool {
+        let matches = |entry: &&ManageAssetEntry| {
+            entry.key == self.asset.key && entry.file_path == self.asset.file_path
+        };
+        let old = before
+            .iter()
+            .find(matches)
+            .and_then(|entry| entry.icon_path.as_ref());
+        let next = after
+            .iter()
+            .find(matches)
+            .and_then(|entry| entry.icon_path.as_ref());
+        old != next
+            || next.is_some_and(|path| {
+                changed_paths
+                    .iter()
+                    .any(|changed| changed == Path::new(path.as_ref()))
+            })
+    }
+
     fn current(&self, cx: &App) -> bool {
         let state = cx.global::<ManagePageState>();
         state.tab == ManageTab::ResourcePack
@@ -47,9 +72,15 @@ pub(super) fn render(
     let list = uniform_list(
         "manage-pack-list",
         count,
-        cx.processor(move |_, rows: std::ops::Range<usize>, _, cx| {
+        cx.processor(move |this, rows: std::ops::Range<usize>, _, cx| {
+            let current = this.thumbnails.assets(&assets);
             rows.filter_map(|index| {
-                let entry = assets.get(*indices.get(index)?)?;
+                let entry = current_asset(&assets, &current, *indices.get(index)?)?;
+                let role = match subtype {
+                    ManagePackSubtype::Resource => ThumbnailRole::ResourcePack,
+                    ManagePackSubtype::Behavior => ThumbnailRole::BehaviorPack,
+                };
+                let tile = this.thumbnails.asset(entry, role, &c, cx);
                 Some(pack_row(
                     &c,
                     entry,
@@ -58,6 +89,7 @@ pub(super) fn render(
                     selecting,
                     selecting && selected.contains(&entry.key),
                     index > 0,
+                    tile,
                     cx,
                 ))
             })
@@ -98,6 +130,7 @@ fn pack_row(
     selecting: bool,
     selected: bool,
     separated: bool,
+    tile: AnyElement,
     cx: &mut Context<ManagePageView>,
 ) -> Stateful<Div> {
     let caption = match subtype {
@@ -116,29 +149,17 @@ fn pack_row(
     .map(|part| part.to_string())
     .collect::<Vec<_>>()
     .join(" · ");
-    let kind_icon = match subtype {
-        ManagePackSubtype::Resource => lucide_gpui::icon!(package),
-        ManagePackSubtype::Behavior => lucide_gpui::icon!(layers),
-    };
-    let tile = entry.icon_path.as_ref().map_or_else(
-        || {
-            center()
-                .size(px(32.))
-                .rounded(px(5.))
-                .bg(c.surface)
-                .child(themed_icon(kind_icon, 17., c.text_secondary))
-                .into_any_element()
-        },
-        |path| rounded_manage_thumbnail(c, path, kind_icon.into(), c.surface),
-    );
-
     let key = entry.key.clone();
     let details = instance.map(|instance| PackDetails {
         instance: instance.clone(),
         asset: entry.clone(),
         subtype,
     });
-    let menu = if selecting { None } else { details.map(|details| pack_menu(c, details, cx)) };
+    let menu = if selecting {
+        None
+    } else {
+        details.map(|details| pack_menu(c, details, cx))
+    };
 
     let name = entry.display_name.clone();
     h_stack()
@@ -153,9 +174,13 @@ fn pack_row(
         .when(selecting, |row| row.cursor_pointer().tab_index(0))
         .when(separated, |s| s.border_t_1().border_color(c.border))
         .when(selected, |s| s.bg(c.accent_wash))
-        .when(selecting, |row| row.hover(|s| s.bg(if selected { c.accent_wash } else { c.surface }))
-            .focus_visible(|s| s.bg(c.accent_wash).underline()))
-        .when(selecting, |row| row.child(super::layout::asset_selection_mark(c, selected)))
+        .when(selecting, |row| {
+            row.hover(|s| s.bg(if selected { c.accent_wash } else { c.surface }))
+                .focus_visible(|s| s.bg(c.accent_wash).underline())
+        })
+        .when(selecting, |row| {
+            row.child(super::layout::asset_selection_mark(c, selected))
+        })
         .child(div().flex_none().child(tile))
         .child(
             v_stack()
@@ -178,19 +203,27 @@ fn pack_row(
         // A pack's presence on disk is not activation. World assignments are
         // independent of the installed package and not changed by this list.
         .children(menu)
-        .when(selecting, |row| row.on_click(cx.listener(move |view, event: &ClickEvent, _, cx| {
-            if event.standard_click() && cx.global::<ManagePageState>().asset_selection_mode {
-                view.toggle_asset_selection(key.clone(), cx);
-            }
-        })))
+        .when(selecting, |row| {
+            row.on_click(cx.listener(move |view, event: &ClickEvent, _, cx| {
+                if event.standard_click() && cx.global::<ManagePageState>().asset_selection_mode {
+                    view.toggle_asset_selection(key.clone(), cx);
+                }
+            }))
+        })
 }
 
 fn pack_menu(c: &ThemeColors, details: PackDetails, cx: &mut Context<ManagePageView>) -> Dropdown {
     let owner = cx.entity().downgrade();
     let id = SharedString::from(format!("manage-pack-actions-{}", details.asset.file_path));
-    let can_transfer = transfer::can_transfer_asset(cx.global::<ManagePageState>(), &details.asset, cx);
-    let mut choices = vec![DropdownOption::from(t!("PackDetails.details")), DropdownOption::from(t!("PackDetails.folder"))];
-    if can_transfer { choices.push(DropdownOption::from(t!("AccountTransfer.menu"))); }
+    let can_transfer =
+        transfer::can_transfer_asset(cx.global::<ManagePageState>(), &details.asset, cx);
+    let mut choices = vec![
+        DropdownOption::from(t!("PackDetails.details")),
+        DropdownOption::from(t!("PackDetails.folder")),
+    ];
+    if can_transfer {
+        choices.push(DropdownOption::from(t!("AccountTransfer.menu")));
+    }
     Dropdown::with_trigger(
         id,
         c,
@@ -284,7 +317,10 @@ pub(in crate::ui::views::manage) fn render_details(
             cx.notify();
         });
     });
-    let asset = &details.asset;
+    let asset = view
+        .read(cx)
+        .thumbnails
+        .latest_asset(&details.asset.key, Some(&details.asset.file_path))?;
     let kind = subtype_label(details.subtype);
     let manifest = SharedString::from(
         Path::new(asset.file_path.as_ref())

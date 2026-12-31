@@ -131,20 +131,34 @@ impl CustomGeometryBuilder {
     }
 }
 
+#[cfg(all(test, windows))]
 pub(super) fn build_mesh(
     image: &DynamicImage,
     geometry_path: &Path,
     identifier: &str,
     initial_pose: Option<&crate::core::minecraft::skin_packs::pose::Rotations>,
 ) -> Result<Option<CustomGeometryMesh>, String> {
-    let raw = fs::read_to_string(geometry_path).map_err(|error| {
+    let raw = read_geometry_source(geometry_path)?;
+    build_mesh_from_source(image, &raw, identifier, initial_pose)
+}
+
+pub(super) fn read_geometry_source(geometry_path: &Path) -> Result<String, String> {
+    fs::read_to_string(geometry_path).map_err(|error| {
         t!(
             "SkinPreview.error.geometry_read_failed",
             error = error.to_string()
         )
         .to_string()
-    })?;
-    let root = crate::core::minecraft::skin_packs::parse_geometry(&raw).map_err(|error| {
+    })
+}
+
+pub(super) fn build_mesh_from_source(
+    image: &DynamicImage,
+    raw: &str,
+    identifier: &str,
+    initial_pose: Option<&crate::core::minecraft::skin_packs::pose::Rotations>,
+) -> Result<Option<CustomGeometryMesh>, String> {
+    let root = crate::core::minecraft::skin_packs::parse_geometry(raw).map_err(|error| {
         t!(
             "SkinPreview.error.geometry_parse_failed",
             error = error.to_string()

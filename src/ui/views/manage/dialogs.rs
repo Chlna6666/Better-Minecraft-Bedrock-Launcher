@@ -30,7 +30,9 @@ pub(super) enum ConfirmAction {
         selected_gdk_user: Option<SharedString>,
         entry: ManageServerEntry,
     },
-    RemoveLeviLamina { instance: SharedString },
+    RemoveLeviLamina {
+        instance: SharedString,
+    },
 }
 
 #[derive(Clone)]
@@ -204,7 +206,11 @@ impl ManagePageView {
                 }
                 cx.notify();
             }
-            ConfirmAction::DeleteScreenshots { instance, user, entries } => {
+            ConfirmAction::DeleteScreenshots {
+                instance,
+                user,
+                entries,
+            } => {
                 let state = cx.global::<ManagePageState>();
                 let same_scope = state.tab == ManageTab::Screenshot
                     && state.selected().is_some_and(|entry| entry.path == instance)
@@ -218,10 +224,14 @@ impl ManagePageView {
                     for entry in entries {
                         match data::start_delete_screenshot_task(&entry) {
                             Ok(task) => watch_resource_mutation(
-                                task, t!("ManagePage.screenshot_deleted"),
-                                ResourceChange::DeleteScreenshot(entry.image_path), cx,
+                                task,
+                                t!("ManagePage.screenshot_deleted"),
+                                ResourceChange::DeleteScreenshot(entry.image_path),
+                                cx,
                             ),
-                            Err(error) => { toast::error(cx, SharedString::from(error)); }
+                            Err(error) => {
+                                toast::error(cx, SharedString::from(error));
+                            }
                         }
                     }
                 }
@@ -270,7 +280,6 @@ impl ManagePageView {
                 }
                 cx.notify();
             }
-
         }
     }
 
@@ -460,11 +469,16 @@ impl ManagePageView {
             match dialog.delay_input.read(cx).value().trim().parse::<u64>() {
                 Ok(value) => value,
                 Err(error) => {
-                    toast::error(cx, t!("ManagePage.invalid_input", message = &error.to_string()));
+                    toast::error(
+                        cx,
+                        t!("ManagePage.invalid_input", message = &error.to_string()),
+                    );
                     return;
                 }
             }
-        } else { 0 };
+        } else {
+            0
+        };
 
         match target {
             ModTypeDialogTarget::ExistingAsset { asset } => {
@@ -561,9 +575,15 @@ fn mod_settings_row(
     control: impl IntoElement,
     separated: bool,
 ) -> Div {
-    h_stack().w_full().min_w(px(0.)).items_center().gap(px(12.))
+    h_stack()
+        .w_full()
+        .min_w(px(0.))
+        .items_center()
+        .gap(px(12.))
         .min_h(px(if separated { 59. } else { 58. }))
-        .when(separated, |row| row.border_t_1().border_color(colors.border))
+        .when(separated, |row| {
+            row.border_t_1().border_color(colors.border)
+        })
         .child(div().flex_1().min_w(px(0.)).text_size(px(13.)).child(label))
         .child(control)
 }
@@ -614,9 +634,11 @@ pub(super) fn render_value_prompt(
                 }
             }))
             .child(
-                div().px(body_inset).pt(px(4.)).pb(px(17.)).child(
-                    Input::new(&dialog.input).neutral_shell().w_full(),
-                ),
+                div()
+                    .px(body_inset)
+                    .pt(px(4.))
+                    .pb(px(17.))
+                    .child(Input::new(&dialog.input).neutral_shell().w_full()),
             )
             .child(dialog::actions(
                 colors,
@@ -654,34 +676,71 @@ pub(super) fn render_value_prompt(
         let pending = dialog.pending;
         let compact = body_inset == px(16.);
         let actions = colors.system_actions();
-        let delay = Input::new(&dialog.input).neutral_shell().w(px(210.)).max_w(relative(0.56));
+        let delay = Input::new(&dialog.input)
+            .neutral_shell()
+            .w(px(210.))
+            .max_w(relative(0.56));
         let footer = dialog::actions(
             colors,
             Empty,
             primary_button(
-                &actions, "mod-delay-save",
-                if pending { t!("common.saving") } else { t!("Import.done") },
+                &actions,
+                "mod-delay-save",
+                if pending {
+                    t!("common.saving")
+                } else {
+                    t!("Import.done")
+                },
             )
-            .min_w(px(76.)).h(px(34.)).tab_stop(!pending)
+            .min_w(px(76.))
+            .h(px(34.))
+            .tab_stop(!pending)
             .opacity(if pending { 0.65 } else { 1. })
-            .when(!pending, |button| button.on_click(move |_, _, cx| {
-                let _ = save.update(cx, |this, cx| this.save_value_prompt(cx));
-            })),
-        ).when(compact, |row| row.py(px(12.)).min_h(px(59.)));
+            .when(!pending, |button| {
+                button.on_click(move |_, _, cx| {
+                    let _ = save.update(cx, |this, cx| this.save_value_prompt(cx));
+                })
+            }),
+        )
+        .when(compact, |row| row.py(px(12.)).min_h(px(59.)));
         let content = dialog::container(colors, px(472.))
-            .child(dialog::title_bar(colors, asset.display_name.clone(), move |cx| close.dismiss(cx))
-                .when(compact, |head| head.h(px(61.))))
-            .child(v_stack().px(body_inset).pt(px(6.)).pb(px(18.))
-                .child(mod_settings_row(colors, t!("ManagePage.mod_loading_method"),
-                    div().max_w(relative(0.56)).text_size(px(13.)).text_color(colors.text_secondary)
-                        .truncate().child(fixed_mod_loading_label(asset)), false))
-                .child(mod_settings_row(colors, format!("{} (ms)", t!("ManagePage.inject_delay")).into(),
-                    delay, true)))
+            .child(
+                dialog::title_bar(colors, asset.display_name.clone(), move |cx| {
+                    close.dismiss(cx)
+                })
+                .when(compact, |head| head.h(px(61.))),
+            )
+            .child(
+                v_stack()
+                    .px(body_inset)
+                    .pt(px(6.))
+                    .pb(px(18.))
+                    .child(mod_settings_row(
+                        colors,
+                        t!("ManagePage.mod_loading_method"),
+                        div()
+                            .max_w(relative(0.56))
+                            .text_size(px(13.))
+                            .text_color(colors.text_secondary)
+                            .truncate()
+                            .child(fixed_mod_loading_label(asset)),
+                        false,
+                    ))
+                    .child(mod_settings_row(
+                        colors,
+                        format!("{} (ms)", t!("ManagePage.inject_delay")).into(),
+                        delay,
+                        true,
+                    )),
+            )
             .child(footer);
         return modal::dismissible_layer(
-            content, colors.backdrop, dismiss,
+            content,
+            colors.backdrop,
+            dismiss,
             modal::DismissOptions::default().with_handle(modal_dismiss_handle),
-        ).into_any_element();
+        )
+        .into_any_element();
     }
 
     let save_view_handle = view_handle.clone();
@@ -821,35 +880,80 @@ pub(super) fn render_mod_type_dialog(
         let actions = colors.system_actions();
         let compact = body_inset == px(16.);
         let delay = if dialog.selected_mod_type.as_ref() == "hot-inject" {
-            Input::new(&dialog.delay_input).neutral_shell().w(px(210.)).max_w(relative(0.56)).into_any_element()
+            Input::new(&dialog.delay_input)
+                .neutral_shell()
+                .w(px(210.))
+                .max_w(relative(0.56))
+                .into_any_element()
         } else {
-            div().w(px(210.)).max_w(relative(0.56)).h(px(38.)).rounded(px(10.))
-                .border_1().border_color(colors.border).bg(colors.canvas_field).px(px(11.))
-                .flex().items_center().text_color(colors.text_muted).child("—").into_any_element()
+            div()
+                .w(px(210.))
+                .max_w(relative(0.56))
+                .h(px(38.))
+                .rounded(px(10.))
+                .border_1()
+                .border_color(colors.border)
+                .bg(colors.canvas_field)
+                .px(px(11.))
+                .flex()
+                .items_center()
+                .text_color(colors.text_muted)
+                .child("—")
+                .into_any_element()
         };
         let footer = dialog::actions(
             colors,
             Empty,
-            primary_button(&actions, "manage-mod-type-save",
-                if dialog.pending { t!("common.saving") } else { t!("Import.done") })
-                .min_w(px(76.)).h(px(34.)).tab_stop(!dialog.pending)
-                .when(!dialog.pending, |button| button.on_click(move |_, _, cx| {
+            primary_button(
+                &actions,
+                "manage-mod-type-save",
+                if dialog.pending {
+                    t!("common.saving")
+                } else {
+                    t!("Import.done")
+                },
+            )
+            .min_w(px(76.))
+            .h(px(34.))
+            .tab_stop(!dialog.pending)
+            .when(!dialog.pending, |button| {
+                button.on_click(move |_, _, cx| {
                     let _ = save_view_handle.update(cx, |this, cx| this.save_mod_type_dialog(cx));
-                })),
-        ).when(compact, |footer| footer.py(px(12.)).min_h(px(59.)));
+                })
+            }),
+        )
+        .when(compact, |footer| footer.py(px(12.)).min_h(px(59.)));
         let content = dialog::container(colors, px(472.))
-            .child(dialog::title_bar(colors, display_name, move |cx| close.dismiss(cx))
-                .when(compact, |head| head.h(px(61.))))
-            .child(v_stack().px(body_inset).pt(px(6.)).pb(px(18.))
-                .child(mod_settings_row(colors, t!("ManagePage.mod_loading_method"),
-                    dropdown.fit_trigger_label().with_height(px(38.)), false))
-                .child(mod_settings_row(colors, format!("{} (ms)", t!("ManagePage.inject_delay")).into(),
-                    delay, true)))
+            .child(
+                dialog::title_bar(colors, display_name, move |cx| close.dismiss(cx))
+                    .when(compact, |head| head.h(px(61.))),
+            )
+            .child(
+                v_stack()
+                    .px(body_inset)
+                    .pt(px(6.))
+                    .pb(px(18.))
+                    .child(mod_settings_row(
+                        colors,
+                        t!("ManagePage.mod_loading_method"),
+                        dropdown.fit_trigger_label().with_height(px(38.)),
+                        false,
+                    ))
+                    .child(mod_settings_row(
+                        colors,
+                        format!("{} (ms)", t!("ManagePage.inject_delay")).into(),
+                        delay,
+                        true,
+                    )),
+            )
             .child(footer);
         return modal::dismissible_layer(
-            content, colors.backdrop, dismiss,
+            content,
+            colors.backdrop,
+            dismiss,
             modal::DismissOptions::default().with_handle(modal_dismiss_handle),
-        ).into_any_element();
+        )
+        .into_any_element();
     }
 
     let field_label = |label: SharedString| {
@@ -1064,7 +1168,10 @@ fn instance_locations(
                                 .iter()
                                 .find(|entry| entry.path == reveal_path)
                             {
-                                view.open_location(std::path::Path::new(entry.path.as_ref()).to_owned(), cx);
+                                view.open_location(
+                                    std::path::Path::new(entry.path.as_ref()).to_owned(),
+                                    cx,
+                                );
                             }
                             view.instance_menu = None;
                             cx.notify();
@@ -1082,7 +1189,11 @@ fn instance_locations(
     for row in sheet.rows() {
         let enabled = row.path.is_some();
         let id = SharedString::from(format!("instance-location-{}-{}", row.key, row.index));
-        let base = if enabled { selectable(c, id.clone()) } else { div().id(id.clone()) };
+        let base = if enabled {
+            selectable(c, id.clone())
+        } else {
+            div().id(id.clone())
+        };
         let row_view = base
             .debug_selector(|| id.to_string())
             .w_full()
@@ -1095,24 +1206,41 @@ fn instance_locations(
             .gap(px(10.))
             .child(themed_icon(row.glyph, 16., c.text_secondary).flex_none())
             .child(
-                v_stack().flex_1().min_w(px(0.))
-                    .child(div().truncate().text_size(px(13.)).line_height(px(17.)).child(row.label))
-                    .child(div().truncate().text_size(px(11.)).line_height(px(14.))
-                        .text_color(c.text_secondary).child(row.detail)),
+                v_stack()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(13.))
+                            .line_height(px(17.))
+                            .child(row.label),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(11.))
+                            .line_height(px(14.))
+                            .text_color(c.text_secondary)
+                            .child(row.detail),
+                    ),
             )
             .tab_stop(enabled)
             .when(!enabled, |row| row.opacity(0.60))
             .when_some(row.path, |row, path| {
                 let owner = weak.clone();
-                row.child(themed_icon(lucide_gpui::icon!(chevron_right), 14., c.text_muted).flex_none())
-                    .on_click(move |event, _, cx| {
-                        if event.standard_click() {
-                            cx.stop_propagation();
-                            let _ = owner.update(cx, |this, cx| this.open_location(path.clone(), cx));
-                        }
-                    })
+                row.child(
+                    themed_icon(lucide_gpui::icon!(chevron_right), 14., c.text_muted).flex_none(),
+                )
+                .on_click(move |event, _, cx| {
+                    if event.standard_click() {
+                        cx.stop_propagation();
+                        let _ = owner.update(cx, |this, cx| this.open_location(path.clone(), cx));
+                    }
+                })
             });
-        list = list.child(crate::ui::components::tooltip::Tooltip::new(row.tooltip).attach(row_view));
+        list =
+            list.child(crate::ui::components::tooltip::Tooltip::new(row.tooltip).attach(row_view));
     }
     let copy_path = path.to_string();
     let panel = dialog::container(c, px(488.))
@@ -1387,9 +1515,17 @@ pub fn render_manage_overlay(
     cx: &App,
 ) -> Option<AnyElement> {
     let body_inset = px(if viewport.width <= px(760.) { 16. } else { 24. });
-    if let Some(editor) = &view.read(cx).options_editor {return Some(modal::layer(editor.clone(),colors.backdrop));}
+    if let Some(editor) = &view.read(cx).options_editor {
+        return Some(modal::layer(editor.clone(), colors.backdrop));
+    }
     if let Some(prompt) = view.read(cx).world_account.as_ref() {
-        return Some(world_account::render(prompt, colors, view.downgrade(), viewport, cx));
+        return Some(world_account::render(
+            prompt,
+            colors,
+            view.downgrade(),
+            viewport,
+            cx,
+        ));
     }
     if let Some(draft) = view.read(cx).transfer_dialog.as_ref() {
         return Some(transfer::render(draft, colors, i18n, view.downgrade()));
@@ -1397,7 +1533,12 @@ pub fn render_manage_overlay(
     if let Some(confirm) = &view.read(cx).confirm_dialog
         && matches!(&confirm.action, ConfirmAction::RemoveLeviLamina { .. })
     {
-        return Some(render_confirm_dialog(confirm, colors, i18n, view.downgrade()));
+        return Some(render_confirm_dialog(
+            confirm,
+            colors,
+            i18n,
+            view.downgrade(),
+        ));
     }
     if let Some(loader) = super::version_settings::render_loader_dialog(colors, view, cx) {
         return Some(loader);
@@ -1419,7 +1560,12 @@ pub fn render_manage_overlay(
             // header, with Esc supplied by the shared modal layer.
             .occlude()
             .max_h(viewport.height * 0.90)
-            .child(dialog::title_bar_with_pointer(colors, title, true, move |cx| close.dismiss(cx)))
+            .child(dialog::title_bar_with_pointer(
+                colors,
+                title,
+                true,
+                move |cx| close.dismiss(cx),
+            ))
             .child(
                 div()
                     .id("appearance-preview-scroll")
@@ -1431,12 +1577,18 @@ pub fn render_manage_overlay(
                     .pb(px(24.))
                     .child(preview),
             );
-        return Some(modal::dismissible_layer(body, colors.backdrop, Rc::new(move |cx| {
-            let _ = owner.update(cx, |view, cx| {
-                view.appearance_preview = None;
-                cx.notify();
-            });
-        }), modal::DismissOptions::default().with_handle(handle)));
+        return Some(modal::dismissible_layer(
+            body,
+            colors.backdrop,
+            Rc::new(move |cx| {
+                let _ = owner.update(cx, |view, cx| {
+                    view.appearance_preview = None;
+                    view.appearance_source = None;
+                    cx.notify();
+                });
+            }),
+            modal::DismissOptions::default().with_handle(handle),
+        ));
     }
     if cx.global::<ManagePageState>().tab == ManageTab::Screenshot
         && let Some(photo) = view.read(cx).screenshot_preview.as_ref()

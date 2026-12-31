@@ -194,6 +194,23 @@ Removing unused compatibility APIs alone is not a measured performance improveme
   the launcher or GDK game launch is available.
 - WebGL is a stub and `gfx-metal` still has unimplemented offscreen paths; see each crate README.
 
+### Application hooks and effect lifetime
+
+Render-owned local state continues to use `gpui_hooks`. For application subscriptions,
+background tasks and file observation independent of frame cadence, `src/ui/hooks/effect.rs`
+provides dependency-driven effects: reuse unchanged dependencies, dispose the old resource before
+installing a new dependency, and clean up when the owning view is destroyed. The Manage library uses
+the shared hook in `src/ui/hooks/asset_changes.rs`: observe only the current instance, account and
+asset type's direct directories and declared file dependencies, coalesce native events, and use
+low-frequency metadata checks for missed events. The `manage/snapshots` domain normalizes asset
+paths and updates snapshots and precisely affected image caches through the existing AssetChange
+bridge. Never recursively poll world LevelDB or depend on game-process exit; changing scope must
+cancel its old subscription and discard stale results. Render an existing snapshot for the exact
+scope first, then revalidate asynchronously without clearing a warm list or blocking UI. Separate
+disk observation revisions from presentation: identical content only advances the observation,
+while an image-only change notifies its retained thumbnail Entity without writing the page-global
+state. Insertions, removals, naming and sorting changes update the necessary list layout.
+
 ## 6. Runtime and threading
 
 - **Foreground UI thread**: `gpui::App`/`Window`/renderer are owner-thread objects; GPU devices are

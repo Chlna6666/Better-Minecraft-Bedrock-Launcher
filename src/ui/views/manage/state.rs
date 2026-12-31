@@ -131,6 +131,9 @@ pub struct ManageAssetEntry {
     pub file_path: SharedString,
     pub open_path: SharedString,
     pub icon_path: Option<SharedString>,
+    pub(super) icon_digest: Option<u128>,
+    pub world_revision: Option<bedrock_world::discover::WorldRevision>,
+    pub(super) asset_revision: Option<Arc<super::snapshots::AssetRevision>>,
     pub modified_iso: Option<SharedString>,
     pub modified_label: Option<SharedString>,
     pub size_bytes: Option<u64>,
@@ -151,10 +154,32 @@ pub struct ManageAssetEntry {
     pub kind: ManageAssetKind,
 }
 
-#[derive(Clone, Debug)]
+impl ManageAssetEntry {
+    /// The exact card image source, independent of the optional pack icon used
+    /// in detail views.
+    pub(super) fn primary_image_path(&self) -> Option<&SharedString> {
+        match self.kind {
+            ManageAssetKind::SkinPack => self
+                .skin_previews
+                .as_ref()
+                .and_then(|items| items.first())
+                .and_then(|item| item.preview_path.as_ref()),
+            ManageAssetKind::Cape => self
+                .cape_previews
+                .as_ref()
+                .and_then(|items| items.first())
+                .map(|item| &item.preview_path),
+            _ => None,
+        }
+        .or(self.icon_path.as_ref())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct ManageScreenshotEntry {
     pub key: SharedString,
     pub image_path: SharedString,
+    pub(super) asset_revision: Option<Arc<super::snapshots::AssetRevision>>,
     pub folder_path: SharedString,
     pub file_name: SharedString,
     pub capture_time_iso: Option<SharedString>,
@@ -166,7 +191,7 @@ pub struct ManageScreenshotEntry {
     pub gdk_user: Option<SharedString>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ManageServerEntry {
     pub key: SharedString,
     pub index: usize,
@@ -274,6 +299,7 @@ pub struct ManagePageState {
     pub gdk_users_request_id: u64,
 
     pub assets: Arc<[ManageAssetEntry]>,
+    pub(super) assets_layout_revision: u64,
     pub assets_loaded: bool,
     pub assets_loading: bool,
     pub assets_error: Option<SharedString>,
@@ -281,6 +307,7 @@ pub struct ManagePageState {
 
     pub screenshot_search_query: SharedString,
     pub screenshots: Arc<[ManageScreenshotEntry]>,
+    pub(super) screenshots_layout_revision: u64,
     pub screenshots_loaded: bool,
     pub screenshots_loading: bool,
     pub screenshots_error: Option<SharedString>,
@@ -450,9 +477,11 @@ impl ManagePageState {
         self.gdk_users = Arc::from([]);
         self.gdk_users_error = None;
         self.assets = Arc::from([]);
+        self.assets_layout_revision = self.assets_layout_revision.wrapping_add(1);
         self.assets_loaded = false;
         self.assets_error = None;
         self.screenshots = Arc::from([]);
+        self.screenshots_layout_revision = self.screenshots_layout_revision.wrapping_add(1);
         self.screenshots_loaded = false;
         self.screenshots_error = None;
         self.servers = Arc::from([]);
@@ -501,12 +530,14 @@ impl Default for ManagePageState {
             gdk_users_error: None,
             gdk_users_request_id: 0,
             assets: Arc::<[ManageAssetEntry]>::from(Vec::new()),
+            assets_layout_revision: 0,
             assets_loaded: false,
             assets_loading: false,
             assets_error: None,
             assets_request_id: 0,
             screenshot_search_query: SharedString::from(""),
             screenshots: Arc::<[ManageScreenshotEntry]>::from(Vec::new()),
+            screenshots_layout_revision: 0,
             screenshots_loaded: false,
             screenshots_loading: false,
             screenshots_error: None,
@@ -582,6 +613,9 @@ mod tests {
             file_path: SharedString::from("asset_path"),
             open_path: SharedString::from("asset_path"),
             icon_path: None,
+            icon_digest: None,
+            world_revision: None,
+            asset_revision: None,
             modified_iso: None,
             modified_label: None,
             size_bytes: None,
@@ -608,6 +642,7 @@ mod tests {
         let screenshots: Arc<[ManageScreenshotEntry]> = vec![ManageScreenshotEntry {
             key: SharedString::from("screenshot"),
             image_path: SharedString::from("image"),
+            asset_revision: None,
             folder_path: SharedString::from("folder"),
             file_name: SharedString::from("image.png"),
             capture_time_iso: None,
@@ -723,7 +758,10 @@ impl ManagedVersionEntry {
         let _ = crate::ui::hooks::launcher::start(self.launch_descriptor(args), cx);
     }
 
-    pub(super) fn launch_descriptor(&self, args: Option<SharedString>) -> crate::ui::hooks::launcher::LaunchVersionDescriptor {
+    pub(super) fn launch_descriptor(
+        &self,
+        args: Option<SharedString>,
+    ) -> crate::ui::hooks::launcher::LaunchVersionDescriptor {
         crate::ui::hooks::launcher::LaunchVersionDescriptor {
             folder: self.folder.clone(),
             name: self.name.clone(),
@@ -778,7 +816,8 @@ impl ManagedVersionEntry {
 
 impl ManagePageState {
     pub(super) fn account_folder(&self, xuid: u64) -> Option<SharedString> {
-        self.gdk_users.iter()
+        self.gdk_users
+            .iter()
             .find(|user| user.directory_evidence.matches(xuid))
             .map(|user| user.folder_name.clone())
     }
@@ -788,13 +827,18 @@ impl ManagePageState {
     pub(super) fn include_player(&mut self, xuid: u64) {
         use crate::core::minecraft::player_directory;
         let folder = player_directory::folder_id(xuid).to_string();
-        if self.gdk_users.iter().any(|user| user.folder_name.as_ref() == folder) {
+        if self
+            .gdk_users
+            .iter()
+            .any(|user| user.folder_name.as_ref() == folder)
+        {
             return;
         }
         let mut users = self.gdk_users.to_vec();
         users.push(ManageGdkUser {
             directory_evidence: player_directory::Evidence::new(
-                &folder, player_directory::RecordedXuid::Value(xuid),
+                &folder,
+                player_directory::RecordedXuid::Value(xuid),
             ),
             folder_name: folder.into(),
             has_worlds: false,
@@ -808,7 +852,9 @@ impl ManagePageState {
 
 pub(crate) fn follow_account(xuid: u64, cx: &mut gpui::App) {
     use gpui::BorrowAppContext as _;
-    let Some(state) = cx.try_global::<ManagePageState>() else { return };
+    let Some(state) = cx.try_global::<ManagePageState>() else {
+        return;
+    };
     if !state.selected().is_some_and(ManagedVersionEntry::is_gdk) {
         return;
     }

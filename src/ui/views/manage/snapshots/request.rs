@@ -52,18 +52,27 @@ impl Kind {
             ManageTab::Map => Self::World,
             ManageTab::Screenshot => Self::Screenshot,
             ManageTab::Server => Self::Server,
-            ManageTab::Overview | ManageTab::Statistics | ManageTab::VersionSettings => return None,
+            ManageTab::Overview | ManageTab::Statistics | ManageTab::VersionSettings => {
+                return None;
+            }
         })
     }
 
     pub(in crate::ui::views::manage) fn tracks_asset_paths(self) -> bool {
-        !matches!(self, Self::Config | Self::Screenshot | Self::Server)
+        !matches!(self, Self::Config)
     }
 
     pub(in crate::ui::views::manage) fn uses_gdk_user(self) -> bool {
         matches!(
             self,
-            Self::World | Self::WorldSizes | Self::Screenshot | Self::Server | Self::ResourcePack | Self::BehaviorPack | Self::SkinPack | Self::Cape
+            Self::World
+                | Self::WorldSizes
+                | Self::Screenshot
+                | Self::Server
+                | Self::ResourcePack
+                | Self::BehaviorPack
+                | Self::SkinPack
+                | Self::Cape
         )
     }
 }
@@ -140,8 +149,10 @@ impl Key {
                 if let Some(user) = user {
                     return path
                         .starts_with(user_com_mojang_dir(&root.path, user).join(target.name()))
-                        || (target.should_include_shared() && path.starts_with(
-                            user_com_mojang_dir(&root.path, "Shared").join(target.name())));
+                        || (target.should_include_shared()
+                            && path.starts_with(
+                                user_com_mojang_dir(&root.path, "Shared").join(target.name()),
+                            ));
                 }
                 let users = root.path.join("Users");
                 let Ok(relative) = path.strip_prefix(users) else {
@@ -161,9 +172,62 @@ impl Key {
         }
     }
 
+    /// A lexical relative path in a target directory, including deleted files.
+    /// Unlike a directory scan this does no filesystem I/O on the UI thread.
+    fn relative_target<'a>(&self, path: &'a Path, target: GameTargetDir) -> Option<&'a Path> {
+        let Self::Game { root, user, .. } = self else {
+            return None;
+        };
+        let base = match root.build_type {
+            BuildType::Uwp => com_mojang_dir(&root.path),
+            BuildType::Gdk => match user {
+                Some(user) => user_com_mojang_dir(&root.path, user),
+                None => return None,
+            },
+        };
+        path.strip_prefix(base.join(target.name())).ok()
+    }
+
+    pub(in crate::ui::views::manage) fn requires_rescan(&self) -> bool {
+        // The Mod snapshot also carries the registration scope revision.
+        // Refresh its small manifest list and stamp together.
+        matches!(self.kind(), Kind::Screenshot | Kind::Server | Kind::Mod)
+    }
+
     pub(in crate::ui::views::manage) fn matches_change(&self, path: &Path) -> bool {
         match self {
-            Self::Game { kind: Kind::Users, .. } => self.contains_path(path),
+            Self::Game {
+                kind: Kind::Screenshot,
+                ..
+            } => {
+                let Some(relative) = self.relative_target(path, GameTargetDir::Screenshots) else {
+                    return false;
+                };
+                let depth = relative.components().count();
+                // The scanner admits photos directly in Screenshots or one
+                // directory below it. An extensionless first-level path
+                // denotes a directory event; callers can announce the root for
+                // deleted directories with a dotted name.
+                depth == 0
+                    || (depth == 1 && relative.extension().is_none())
+                    || (depth <= 2
+                        && relative
+                            .extension()
+                            .and_then(|ext| ext.to_str())
+                            .is_some_and(|ext| {
+                                ["png", "jpeg", "jpg", "json", "mc"]
+                                    .iter()
+                                    .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+                            }))
+            }
+            Self::Game {
+                kind: Kind::Server, ..
+            } => self
+                .relative_target(path, GameTargetDir::MinecraftPe)
+                .is_some_and(|relative| relative == Path::new("external_servers.txt")),
+            Self::Game {
+                kind: Kind::Users, ..
+            } => self.contains_path(path),
             Self::Game { kind, .. } => {
                 matches!(
                     kind,
@@ -175,10 +239,14 @@ impl Key {
                         | Kind::WorldSizes
                 ) && self.contains_path(path)
             }
-            Self::Mods(instance) => path.parent().is_some_and(|parent| {
+            Self::Mods(instance) => {
                 let instance = Path::new(instance.as_ref());
-                parent == instance.join("mods") || parent == instance.join("BLoader").join("mods")
-            }),
+                path == instance.join(".bmcbl-levilamina-lock.json")
+                    || path.parent().is_some_and(|parent| {
+                        parent == instance.join("mods")
+                            || parent == instance.join("BLoader").join("mods")
+                    })
+            }
             _ => false,
         }
     }
@@ -196,9 +264,8 @@ impl Key {
             locale,
         } = self
         else {
-            return Ok(Snapshot::Assets(
-                data::load_mod_assets(self.root()).await?.into(),
-            ));
+            let (entries, revision) = data::scan_mod_assets(self.root()).await?;
+            return Ok(Snapshot::Mods(entries.into(), revision));
         };
         let (tab, subtype) = match kind {
             Kind::ResourcePack => (ManageTab::ResourcePack, ManagePackSubtype::Resource),
@@ -220,11 +287,9 @@ impl Key {
                 ));
             }
             Kind::Server => {
-                return Ok(Snapshot::Servers(
-                    data::scan_external_servers(root.clone(), user.clone())
-                        .await?
-                        .into(),
-                ));
+                let (entries, revision) =
+                    data::scan_servers_snapshot(root.clone(), user.clone()).await?;
+                return Ok(Snapshot::Servers(entries.into(), revision));
             }
             Kind::Users => return Ok(Snapshot::Users(data::load_gdk_users(root).await?.into())),
             Kind::Config | Kind::Mod => unreachable!("instance scoped snapshot"),

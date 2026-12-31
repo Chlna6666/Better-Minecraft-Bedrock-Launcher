@@ -12,28 +12,38 @@ impl ManagePageView {
         cx.spawn(async move |_, cx| {
             let lookup = gpui_tokio::Tokio::spawn_result(cx, async move {
                 let directory = crate::tasks::runtime::blocking::run_io(move || {
-                    root.scan_dirs(crate::core::minecraft::paths::GameTargetDir::Screenshots,
-                        user.as_deref()).into_iter().find(|path| path.is_dir())
-                }).await.map_err(anyhow::Error::msg)?;
+                    root.scan_dirs(
+                        crate::core::minecraft::paths::GameTargetDir::Screenshots,
+                        user.as_deref(),
+                    )
+                    .into_iter()
+                    .find(|path| path.is_dir())
+                })
+                .await
+                .map_err(anyhow::Error::msg)?;
                 Ok::<_, anyhow::Error>(directory)
-            }).await;
+            })
+            .await;
             match lookup {
                 Ok(Some(path)) => {
-                    if let Err(error) = crate::utils::open_path::open(
-                        path.to_string_lossy().into_owned()
-                    ).await {
+                    if let Err(error) =
+                        crate::utils::open_path::open(path.to_string_lossy().into_owned()).await
+                    {
                         let _ = cx.update(|cx| toast::error(cx, SharedString::from(error)));
                     }
                 }
                 Ok(None) => {
-                    let _ = cx.update(|cx| toast::error(cx, t!("ManagePage.screenshot_directory_missing")));
+                    let _ = cx.update(|cx| {
+                        toast::error(cx, t!("ManagePage.screenshot_directory_missing"))
+                    });
                 }
                 Err(error) => {
                     let _ = cx.update(|cx| toast::error(cx, SharedString::from(error.to_string())));
                 }
             }
             Ok::<(), anyhow::Error>(())
-        }).detach();
+        })
+        .detach();
     }
 }
 
@@ -267,7 +277,7 @@ impl RenderOnce for PhotoDialog {
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct ScreenshotListSignature {
-    pub(super) screenshots_ptr: usize,
+    pub(super) screenshots_layout_revision: u64,
     pub(super) screenshots_len: usize,
     pub(super) selected_gdk_user: Option<SharedString>,
     pub(super) query: SharedString,
@@ -285,15 +295,22 @@ impl ManagePageView {
     }
     pub(super) fn request_delete_selected_screenshots(&mut self, cx: &mut Context<Self>) {
         let state = cx.global::<ManagePageState>();
-        if state.tab != ManageTab::Screenshot || !state.asset_selection_mode || state.screenshots_loading {
+        if state.tab != ManageTab::Screenshot
+            || !state.asset_selection_mode
+            || state.screenshots_loading
+        {
             return;
         }
-        let Some(instance) = state.selected().map(|entry| entry.path.clone()) else { return; };
-        let mut entries = state.selected_asset_keys.iter().filter_map(|key| {
-            resolve_screenshot_by_key(state, key)
-        }).collect::<Vec<_>>();
-        entries.sort_unstable_by(|a,b| a.image_path.cmp(&b.image_path));
-        entries.dedup_by(|a,b| a.image_path == b.image_path);
+        let Some(instance) = state.selected().map(|entry| entry.path.clone()) else {
+            return;
+        };
+        let mut entries = state
+            .selected_asset_keys
+            .iter()
+            .filter_map(|key| resolve_screenshot_by_key(state, key))
+            .collect::<Vec<_>>();
+        entries.sort_unstable_by(|a, b| a.image_path.cmp(&b.image_path));
+        entries.dedup_by(|a, b| a.image_path == b.image_path);
         if entries.is_empty() {
             return;
         }
@@ -337,7 +354,7 @@ impl ManagePageView {
 impl ScreenshotListSignature {
     pub(super) fn from_state(state: &ManagePageState) -> Self {
         Self {
-            screenshots_ptr: state.screenshots.as_ref().as_ptr() as usize,
+            screenshots_layout_revision: state.screenshots_layout_revision,
             screenshots_len: state.screenshots.len(),
             selected_gdk_user: state.selected_gdk_user.clone(),
             query: SharedString::from(state.screenshot_search_query.trim().to_string()),
@@ -414,7 +431,14 @@ pub(super) fn render_screenshot_loading(
 ) -> AnyElement {
     let (columns, width) = grid_geometry(asset_content_width(viewport.width));
     render_manage_loading_grid(
-        colors, viewport.height, columns, width, ROW_PITCH, GRID_GAP, THUMB_HEIGHT, cx,
+        colors,
+        viewport.height,
+        columns,
+        width,
+        ROW_PITCH,
+        GRID_GAP,
+        THUMB_HEIGHT,
+        cx,
     )
 }
 
@@ -469,7 +493,11 @@ pub(super) fn render_screenshot_list(
     let (columns, card_width) = grid_geometry(asset_content_width(window.viewport_size().width));
     let colors = *colors;
     let selecting = state.asset_selection_mode;
-    let selected = state.selected_asset_keys.iter().cloned().collect::<std::collections::HashSet<_>>();
+    let selected = state
+        .selected_asset_keys
+        .iter()
+        .cloned()
+        .collect::<std::collections::HashSet<_>>();
     let rows = filtered_indices.len().div_ceil(columns);
     let gallery = ScreenshotGallery {
         entries: state.screenshots.clone(),
@@ -483,7 +511,8 @@ pub(super) fn render_screenshot_list(
     uniform_list(
         "manage-screenshot-grid-scroll",
         rows,
-        cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
+        cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+            let current = this.thumbnails.screenshots(&gallery.entries);
             range
                 .map(|row| {
                     let start = row * columns;
@@ -494,7 +523,15 @@ pub(super) fn render_screenshot_list(
                         .children(
                             (start..(start + columns).min(gallery.visible.len())).filter_map(
                                 |index| {
-                                    let entry = gallery.entry(index)?;
+                                    let previous = gallery.entry(index)?;
+                                    let actual_index = *gallery.visible.get(index)?;
+                                    let entry = current
+                                        .get(actual_index)
+                                        .filter(|entry| entry.key == previous.key)
+                                        .or_else(|| {
+                                            current.iter().find(|entry| entry.key == previous.key)
+                                        })?;
+                                    let preview = this.thumbnails.screenshot(entry, &colors, cx);
                                     Some(render_screenshot_card(
                                         &colors,
                                         entry,
@@ -503,6 +540,7 @@ pub(super) fn render_screenshot_list(
                                         px(card_width),
                                         selecting,
                                         selecting && selected.contains(&entry.key),
+                                        preview,
                                         cx,
                                     ))
                                 },
@@ -533,6 +571,7 @@ fn render_screenshot_card(
     width: Pixels,
     selecting: bool,
     selected: bool,
+    preview: AnyElement,
     cx: &mut Context<ManagePageView>,
 ) -> Div {
     let key = entry.key.clone();
@@ -602,14 +641,17 @@ fn render_screenshot_card(
     .flat_trigger()
     .align_menu_end();
     let keys_gallery = gallery.clone();
-    let placeholder_color = colors.text_secondary;
     v_stack()
         .w(width)
         .h(px(CARD_HEIGHT))
         .flex_none()
         .rounded(px(17.))
         .border_1()
-        .border_color(if selected { colors.accent } else { colors.border })
+        .border_color(if selected {
+            colors.accent
+        } else {
+            colors.border
+        })
         .bg(colors.paper)
         .overflow_hidden()
         .child(
@@ -622,22 +664,7 @@ fn render_screenshot_card(
                 .cursor_pointer()
                 .tab_index(0)
                 .focus_visible(|s| s.border_2().border_color(colors.accent_text))
-                .child(
-                    img(PathBuf::from(entry.image_path.as_ref()))
-                        .size_full()
-                        .object_fit(ObjectFit::Cover)
-                        .render_to_bounds()
-                        .with_fallback(move || {
-                            center()
-                                .size_full()
-                                .child(themed_icon(
-                                    lucide_gpui::icon!(image),
-                                    22.,
-                                    placeholder_color,
-                                ))
-                                .into_any_element()
-                        }),
-                )
+                .child(preview)
                 .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
                     if !event.keystroke.modifiers.modified()
                         && matches!(event.keystroke.key.as_str(), "enter" | "space")
@@ -650,16 +677,16 @@ fn render_screenshot_card(
                         cx.stop_propagation();
                     }
                 }))
-                .on_click(
-                    cx.listener(move |view, event: &ClickEvent, _, cx| {
-                        if !event.standard_click() { return; }
-                        if selecting {
-                            view.toggle_asset_selection(click_key.clone(), cx);
-                        } else {
-                            open_preview(view, &gallery, index, cx);
-                        }
-                    }),
-                ),
+                .on_click(cx.listener(move |view, event: &ClickEvent, _, cx| {
+                    if !event.standard_click() {
+                        return;
+                    }
+                    if selecting {
+                        view.toggle_asset_selection(click_key.clone(), cx);
+                    } else {
+                        open_preview(view, &gallery, index, cx);
+                    }
+                })),
         )
         .child(
             h_stack()
@@ -668,16 +695,23 @@ fn render_screenshot_card(
                 .items_center()
                 .px(px(19.))
                 .gap(px(15.))
-                .when(selecting, |caption| caption.child(
-                    Tooltip::new(entry.file_name.clone()).attach(
-                        center().id((ElementId::from("screenshot-check"), check_key.clone()))
-                            .size(px(26.)).tab_stop(true).cursor_pointer()
-                            .child(super::layout::asset_selection_mark(colors, selected))
-                            .on_click(cx.listener(move |view, event: &ClickEvent, _, cx| {
-                                if event.standard_click() { view.toggle_asset_selection(check_key.clone(), cx); }
-                            })),
-                    ),
-                ))
+                .when(selecting, |caption| {
+                    caption.child(
+                        Tooltip::new(entry.file_name.clone()).attach(
+                            center()
+                                .id((ElementId::from("screenshot-check"), check_key.clone()))
+                                .size(px(26.))
+                                .tab_stop(true)
+                                .cursor_pointer()
+                                .child(super::layout::asset_selection_mark(colors, selected))
+                                .on_click(cx.listener(move |view, event: &ClickEvent, _, cx| {
+                                    if event.standard_click() {
+                                        view.toggle_asset_selection(check_key.clone(), cx);
+                                    }
+                                })),
+                        ),
+                    )
+                })
                 .child(
                     v_stack()
                         .flex_1()

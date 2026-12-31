@@ -13,9 +13,8 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::hash::{Hash, Hasher};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
 use zip::ZipArchive;
 
 use super::paths::{GameDataRoot, GamePathOptions, GameTargetDir, resolve_target_parent};
@@ -296,6 +295,41 @@ fn decode_png(bytes: &[u8]) -> Result<image::DynamicImage, String> {
         .map_err(|error| format!("披风纹理解码失败：{error}"))
 }
 
+/// Cache identity belongs to the actual member bytes, not its containing directory
+/// or archive metadata. The path/member identity also keeps separate packs distinct.
+fn cape_cache_path(
+    cache_dir: &Path,
+    pack_path: &Path,
+    member_name: &str,
+    bytes: &[u8],
+    variant: &str,
+) -> PathBuf {
+    let mut source = DefaultHasher::new();
+    (pack_path, member_name, variant).hash(&mut source);
+    let content = xxhash_rust::xxh3::xxh3_128(bytes);
+    cache_dir.join(format!("{:016x}-{content:032x}.png", source.finish()))
+}
+
+/// Publish a complete PNG before making its immutable key visible to readers.
+fn publish_cache_png(
+    target: &Path,
+    write: impl FnOnce(&mut File) -> Result<(), String>,
+) -> Result<(), String> {
+    let dir = target.parent().ok_or("invalid cape cache path")?;
+    fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+    let mut staged = tempfile::NamedTempFile::new_in(dir).map_err(|error| error.to_string())?;
+    write(staged.as_file_mut())?;
+    match staged.persist_noclobber(target) {
+        Ok(_) => Ok(()),
+        Err(error)
+            if error.error.kind() == std::io::ErrorKind::AlreadyExists && target.is_file() =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error.error.to_string()),
+    }
+}
+
 /// Validates and stores one pack PNG in the launcher cache, returning the cached path.
 fn cache_png(
     pack_path: &Path,
@@ -303,6 +337,31 @@ fn cache_png(
     bytes: &[u8],
     require_cape_ratio: bool,
 ) -> Result<PathBuf, String> {
+    cache_png_at(
+        &crate::utils::file_ops::cache_subdir("cape_previews"),
+        pack_path,
+        member_name,
+        bytes,
+        require_cape_ratio,
+    )
+}
+
+fn cache_png_at(
+    cache_dir: &Path,
+    pack_path: &Path,
+    member_name: &str,
+    bytes: &[u8],
+    require_cape_ratio: bool,
+) -> Result<PathBuf, String> {
+    let variant = if require_cape_ratio {
+        "texture-v2"
+    } else {
+        "icon-v2"
+    };
+    let target = cape_cache_path(cache_dir, pack_path, member_name, bytes, variant);
+    if target.is_file() {
+        return Ok(target);
+    }
     let image = decode_png(bytes)?;
     let (width, height) = (image.width(), image.height());
     let size_valid = if require_cape_ratio {
@@ -313,24 +372,9 @@ fn cache_png(
     if !size_valid {
         return Err(format!("披风纹理尺寸无效：{width}x{height}"));
     }
-    let metadata = fs::metadata(pack_path).map_err(|error| error.to_string())?;
-    let modified = metadata
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok());
-    let key = format!(
-        "{}|{member_name}|{}|{modified:?}",
-        pack_path.display(),
-        metadata.len()
-    );
-    let mut hasher = DefaultHasher::new();
-    key.hash(&mut hasher);
-    let cache_dir = crate::utils::file_ops::cache_subdir("cape_previews");
-    fs::create_dir_all(&cache_dir).map_err(|error| error.to_string())?;
-    let target = cache_dir.join(format!("{:016x}.png", hasher.finish()));
-    if !target.is_file() {
-        fs::write(&target, bytes).map_err(|error| error.to_string())?;
-    }
+    publish_cache_png(&target, |file| {
+        file.write_all(bytes).map_err(|error| error.to_string())
+    })?;
     Ok(target)
 }
 
@@ -367,47 +411,57 @@ pub(crate) fn mannequin_texture(bytes: Option<&[u8]>) -> image::DynamicImage {
 
 /// Renders the cached cape-on-mannequin preview used by pack and cape rows.
 fn cache_preview(pack_path: &Path, member_name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    cache_preview_at(
+        &crate::utils::file_ops::cache_subdir("cape_previews"),
+        pack_path,
+        member_name,
+        bytes,
+    )
+}
+
+fn cache_preview_at(
+    cache_dir: &Path,
+    pack_path: &Path,
+    member_name: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, String> {
+    let preview = cape_cache_path(
+        cache_dir,
+        pack_path,
+        member_name,
+        bytes,
+        "mannequin-preview-v2",
+    );
+    if preview.is_file() {
+        return Ok(preview);
+    }
     let image = decode_png(bytes)?;
     let (width, height) = (image.width(), image.height());
     if !is_cape_texture_size(width, height) {
         return Err(format!("披风纹理尺寸无效：{width}x{height}"));
     }
-    let metadata = fs::metadata(pack_path).map_err(|error| error.to_string())?;
-    let modified = metadata
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok());
-    let key = format!(
-        "{}|{member_name}|{}|{modified:?}|preview",
-        pack_path.display(),
-        metadata.len()
-    );
-    let mut hasher = DefaultHasher::new();
-    key.hash(&mut hasher);
-    let cache_dir = crate::utils::file_ops::cache_subdir("cape_previews");
-    fs::create_dir_all(&cache_dir).map_err(|error| error.to_string())?;
-    let preview = cache_dir.join(format!("{:016x}.preview.png", hasher.finish()));
-    if !preview.is_file() {
-        let scale = width / 64;
-        // Bedrock's cape bone is rotated 180°, so the outer face seen from behind is the
-        // unwrap's front region at (1, 1)-(11, 17).
-        let face =
-            image::imageops::crop_imm(&image, scale, scale, 10 * scale, 16 * scale).to_image();
-        let face = image::imageops::resize(&face, 34, 43, image::imageops::FilterType::Nearest);
-        let mut canvas = image::RgbaImage::from_pixel(64, 64, PREVIEW_CANVAS_COLOR);
-        for y in 2..17 {
-            for x in 25..39 {
-                canvas.put_pixel(x, y, MANNEQUIN_HEAD_COLOR);
-            }
+    let scale = width / 64;
+    // Bedrock's cape bone is rotated 180°, so the outer face seen from behind is the
+    // unwrap's front region at (1, 1)-(11, 17).
+    let face = image::imageops::crop_imm(&image, scale, scale, 10 * scale, 16 * scale).to_image();
+    let face = image::imageops::resize(&face, 34, 43, image::imageops::FilterType::Nearest);
+    let mut canvas = image::RgbaImage::from_pixel(64, 64, PREVIEW_CANVAS_COLOR);
+    for y in 2..17 {
+        for x in 25..39 {
+            canvas.put_pixel(x, y, MANNEQUIN_HEAD_COLOR);
         }
-        for y in 17..54 {
-            for x in 10..54 {
-                canvas.put_pixel(x, y, MANNEQUIN_TORSO_COLOR);
-            }
-        }
-        image::imageops::overlay(&mut canvas, &face, 15, 17);
-        canvas.save(&preview).map_err(|error| error.to_string())?;
     }
+    for y in 17..54 {
+        for x in 10..54 {
+            canvas.put_pixel(x, y, MANNEQUIN_TORSO_COLOR);
+        }
+    }
+    image::imageops::overlay(&mut canvas, &face, 15, 17);
+    publish_cache_png(&preview, |file| {
+        image::DynamicImage::ImageRgba8(canvas)
+            .write_to(file, image::ImageFormat::Png)
+            .map_err(|error| error.to_string())
+    })?;
     Ok(preview)
 }
 
@@ -1064,6 +1118,53 @@ mod tests {
             .write_to(&mut png, ImageFormat::Png)
             .ok();
         png.into_inner()
+    }
+
+    #[test]
+    fn cape_cache_follows_member_content_without_parent_metadata_changes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let pack = dir.path().join("pack");
+        let cache = dir.path().join("cache");
+        fs::create_dir(&pack)?;
+        let file = pack.join("cape.png");
+        let first = cape_png();
+        let mut changed = decode_png(&first)?.to_rgba8();
+        changed.put_pixel(5, 5, Rgba([17, 23, 31, 255]));
+        let mut encoded = Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(changed).write_to(&mut encoded, ImageFormat::Png)?;
+        let second = encoded.into_inner();
+        fs::write(&file, &first)?;
+        let original = cache_png_at(&cache, &pack, "cape.png", &first, true)?;
+        let original_preview = cache_preview_at(&cache, &pack, "cape.png", &first)?;
+        let directory_time = fs::metadata(&pack)?.modified()?;
+        fs::write(&file, &second)?;
+        assert_eq!(fs::metadata(&pack)?.modified()?, directory_time);
+        let texture = cache_png_at(&cache, &pack, "cape.png", &second, true)?;
+        let preview = cache_preview_at(&cache, &pack, "cape.png", &second)?;
+        assert_ne!(original, texture);
+        assert_ne!(original_preview, preview);
+        assert_eq!(
+            image::open(&texture)?.get_pixel(5, 5),
+            Rgba([17, 23, 31, 255])
+        );
+        assert_ne!(
+            image::open(&original_preview)?.to_rgba8(),
+            image::open(&preview)?.to_rgba8()
+        );
+        assert_eq!(
+            texture,
+            cache_png_at(&cache, &pack, "cape.png", &second, true)?
+        );
+        assert_eq!(
+            preview,
+            cache_preview_at(&cache, &pack, "cape.png", &second)?
+        );
+        assert_ne!(
+            texture,
+            cache_png_at(&cache, &pack, "cape.png", &second, false)?
+        );
+        Ok(())
     }
 
     fn manifest_json() -> String {

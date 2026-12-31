@@ -60,6 +60,21 @@ pub struct ImportAssetsResult {
     pub failed_count: usize,
 }
 
+/// Content identity for small directly displayed thumbnails. The regular
+/// filesystem watcher samples metadata only; hash bytes on actual discovery
+/// or a reported change, never on idle probe ticks.
+pub(crate) fn image_content_revision(path: &std::path::Path) -> Option<u128> {
+    use std::io::Read as _;
+    const LIMIT: u64 = 4 * 1024 * 1024;
+    let file = fs::File::open(path).ok()?;
+    if file.metadata().ok()?.len() > LIMIT {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= LIMIT).then(|| xxhash_rust::xxh3::xxh3_128(&bytes))
+}
+
 static ASSET_CHANGES: Lazy<broadcast::Sender<Arc<[PathBuf]>>> =
     Lazy::new(|| broadcast::channel(32).0);
 
@@ -120,11 +135,16 @@ fn resolve_delete_asset_path(payload: &DeleteAssetPayload) -> Result<PathBuf, St
     if let Some(path) = &payload.exact_path {
         if path.file_name().and_then(|name| name.to_str()) != Some(payload.name.as_str())
             || !crate::core::minecraft::paths::scan_game_dirs(&options, dir_name)
-                .iter().any(|root| path.parent() == Some(root.as_path()))
+                .iter()
+                .any(|root| path.parent() == Some(root.as_path()))
         {
             return Err("Resource location changed".into());
         }
-        if crate::core::minecraft::cloud_saves::archive::directories(path.parent().ok_or("Invalid resource location")?).is_err() {
+        if crate::core::minecraft::cloud_saves::archive::directories(
+            path.parent().ok_or("Invalid resource location")?,
+        )
+        .is_err()
+        {
             return Err("Invalid resource location".into());
         }
         if let Ok(meta) = fs::symlink_metadata(path)

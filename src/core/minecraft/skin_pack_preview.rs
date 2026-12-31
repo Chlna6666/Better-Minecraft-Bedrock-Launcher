@@ -4,8 +4,8 @@ use image::{DynamicImage, GenericImageView as _, ImageFormat, ImageReader, RgbaI
 use std::collections::hash_map::DefaultHasher;
 use std::fs;
 use std::hash::{Hash, Hasher};
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
 
 const SKIN_PREVIEW_CANVAS_SIZE: u32 = 64;
 const SKIN_PREVIEW_HEAD_OFFSET: u32 = 0;
@@ -71,7 +71,23 @@ pub(super) fn generate(
     texture_path: &Path,
     declared: Option<ArmModel>,
 ) -> Result<(PathBuf, ArmModel)> {
-    let mut output_path = preview_cache_path(texture_path, "head-front-v2")?;
+    generate_at(
+        texture_path,
+        declared,
+        &crate::utils::file_ops::cache_subdir("skin_previews"),
+    )
+}
+
+fn generate_at(
+    texture_path: &Path,
+    declared: Option<ArmModel>,
+    cache_dir: &Path,
+) -> Result<(PathBuf, ArmModel)> {
+    // This path is reached by a pack scan, never an animation frame. Reading
+    // encoded bytes rather than decoding on warm cache hits keeps the thumbnail
+    // valid even after same-size, timestamp-preserving file replacement.
+    let bytes = read_skin_texture(texture_path)?;
+    let mut output_path = preview_cache_path(cache_dir, texture_path, &bytes, "head-front-v3");
     if let Some(model) = declared {
         if output_path.is_file() {
             return Ok((output_path, model));
@@ -87,7 +103,7 @@ pub(super) fn generate(
         }
     }
 
-    let image = open_skin_texture(texture_path)?;
+    let image = decode_skin_texture(texture_path, &bytes)?;
     let model = declared.unwrap_or_else(|| ArmModel::infer(&image));
     if declared.is_none() {
         output_path.set_extension(format!("{}.png", model.label()));
@@ -96,8 +112,18 @@ pub(super) fn generate(
     if let Some(parent) = output_path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let mut file = fs::File::create(&output_path)?;
-    DynamicImage::ImageRgba8(preview).write_to(&mut file, ImageFormat::Png)?;
+    let parent = output_path
+        .parent()
+        .context("missing skin preview cache directory")?;
+    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+    DynamicImage::ImageRgba8(preview).write_to(staged.as_file_mut(), ImageFormat::Png)?;
+    match staged.persist_noclobber(&output_path) {
+        Ok(_) => {}
+        Err(error)
+            if error.error.kind() == std::io::ErrorKind::AlreadyExists && output_path.is_file() => {
+        }
+        Err(error) => return Err(error.error.into()),
+    }
     Ok((output_path, model))
 }
 
@@ -119,19 +145,30 @@ pub(crate) fn skin_texture_dimensions(texture_path: &Path) -> Result<(u32, u32)>
         .with_context(|| format!("读取皮肤纹理尺寸失败: {}", texture_path.display()))
 }
 
-fn preview_cache_path(texture_path: &Path, variant: &str) -> Result<PathBuf> {
+/// Read and decode from the same byte revision for content-addressed preview caches.
+pub(crate) fn read_skin_texture(path: &Path) -> Result<Vec<u8>> {
+    fs::read(path).with_context(|| format!("读取皮肤纹理失败: {}", path.display()))
+}
+
+pub(crate) fn decode_skin_texture(path: &Path, bytes: &[u8]) -> Result<DynamicImage> {
+    ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .with_context(|| format!("识别皮肤纹理格式失败: {}", path.display()))?
+        .decode()
+        .with_context(|| format!("解码皮肤纹理失败: {}", path.display()))
+}
+
+fn preview_cache_path(
+    cache_dir: &Path,
+    texture_path: &Path,
+    bytes: &[u8],
+    variant: &str,
+) -> PathBuf {
     let mut hasher = DefaultHasher::new();
     variant.hash(&mut hasher);
     texture_path.hash(&mut hasher);
-    let metadata = fs::metadata(texture_path)?;
-    metadata.len().hash(&mut hasher);
-    if let Ok(modified) = metadata.modified()
-        && let Ok(duration) = modified.duration_since(UNIX_EPOCH)
-    {
-        duration.as_nanos().hash(&mut hasher);
-    }
-    let file_name = format!("{:016x}.png", hasher.finish());
-    Ok(crate::utils::file_ops::cache_subdir("skin_previews").join(file_name))
+    let content = xxhash_rust::xxh3::xxh3_128(bytes);
+    cache_dir.join(format!("{:016x}-{content:032x}.png", hasher.finish()))
 }
 
 fn build_image(source: &DynamicImage) -> Result<RgbaImage> {
@@ -309,6 +346,52 @@ mod tests {
             preview.dimensions(),
             (SKIN_PREVIEW_CANVAS_SIZE, SKIN_PREVIEW_CANVAS_SIZE)
         );
+    }
+
+    #[test]
+    fn skin_thumbnail_detects_replaced_content_even_at_preserved_mtime() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("skin.png");
+        let cache = dir.path().join("cache");
+        let image = |color| DynamicImage::ImageRgba8(RgbaImage::from_pixel(64, 64, Rgba(color)));
+        // Uncompressed PNGs guarantee equal encoded lengths for these fixtures.
+        let write = |path: &Path, color| -> Result<()> {
+            use image::ImageEncoder as _;
+            use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+            let file = fs::File::create(path)?;
+            PngEncoder::new_with_quality(file, CompressionType::Uncompressed, FilterType::NoFilter)
+                .write_image(
+                    image(color).as_bytes(),
+                    64,
+                    64,
+                    image::ExtendedColorType::Rgba8,
+                )?;
+            Ok(())
+        };
+        write(&source, [255, 0, 0, 255])?;
+        let metadata = fs::metadata(&source)?;
+        let first = generate_at(&source, None, &cache)?.0;
+        assert_eq!(
+            image::open(&first)?.to_rgba8().get_pixel(32, 32).0,
+            [255, 0, 0, 255]
+        );
+        let replacement = dir.path().join("replacement");
+        write(&replacement, [0, 0, 255, 255])?;
+        fs::File::options()
+            .write(true)
+            .open(&replacement)?
+            .set_times(fs::FileTimes::new().set_modified(metadata.modified()?))?;
+        fs::rename(&replacement, &source)?;
+        assert_eq!(fs::metadata(&source)?.len(), metadata.len());
+        assert_eq!(fs::metadata(&source)?.modified()?, metadata.modified()?);
+        let second = generate_at(&source, None, &cache)?.0;
+        assert_ne!(first, second);
+        assert_eq!(
+            image::open(&second)?.to_rgba8().get_pixel(32, 32).0,
+            [0, 0, 255, 255]
+        );
+        assert_eq!(second, generate_at(&source, None, &cache)?.0);
+        Ok(())
     }
 
     #[test]

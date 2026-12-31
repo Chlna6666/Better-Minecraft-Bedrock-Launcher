@@ -4,13 +4,16 @@ use gpui_3d::{
     TextureSampling, Transform, TransformTrack, TriangleEdgeMask, Vec2, Vec3, Vertex,
 };
 use image::{DynamicImage, GenericImageView as _};
-use std::collections::HashMap;
+use indexmap::IndexMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use super::color::{Face, shade_cuboid_face};
+#[cfg(all(test, windows))]
+use super::custom_geometry::build_mesh;
 use super::custom_geometry::{
-    CustomGeometryBoneRole, CustomGeometryMesh, CustomGeometryPartMesh, build_mesh,
+    CustomGeometryBoneRole, CustomGeometryMesh, CustomGeometryPartMesh, build_mesh_from_source,
+    read_geometry_source,
 };
 use super::geometry::{
     ColorRun, CuboidSize, FaceGrid, SKIN_MIN_SIZE, SkinVertex, face_rect_corners, face_region,
@@ -18,7 +21,9 @@ use super::geometry::{
 };
 use super::uv::{CuboidUv, TextureRegion, arm_uv, body_uv, head_uv, leg_uv};
 use crate::core::minecraft::capes::{mannequin_texture, read_mannequin};
+#[cfg(all(test, windows))]
 use crate::core::minecraft::skin_pack_preview::open_skin_texture;
+use crate::core::minecraft::skin_pack_preview::{decode_skin_texture, read_skin_texture};
 use std::time::Duration;
 
 const SKIN_OVERLAY_INFLATE: f32 = 0.24;
@@ -133,52 +138,89 @@ pub(super) fn skin_player_mesh(
     cape_elytra_texture_path: Option<&Path>,
     cape_mode: CapePreviewMode,
 ) -> Result<Arc<SkinPreviewMeshes>, String> {
-    static CACHE: OnceLock<Mutex<HashMap<String, Arc<SkinPreviewMeshes>>>> = OnceLock::new();
+    // The cache is entered only by background preview requests, not rendering
+    // frames. Exact input bytes are hashed once, and decoded/parsed only on a
+    // miss. Old revisions remain alive only while owners retain their Arc.
+    const CACHE_CAPACITY: usize = 32;
+    static CACHE: OnceLock<Mutex<IndexMap<String, Arc<SkinPreviewMeshes>>>> = OnceLock::new();
 
-    let geometry_cache_key = geometry_source.as_ref().map_or_else(
-        || "geometry=none".to_string(),
-        |geometry| {
-            format!(
-                "geometry={}|id={}|pose={:?}",
-                geometry.path, geometry.identifier, geometry.initial_pose
-            )
-        },
-    );
+    let read_optional = |path: Option<&Path>| -> Result<Option<Vec<u8>>, String> {
+        path.map(|path| read_skin_texture(path).map_err(|error| format!("{error:#}")))
+            .transpose()
+    };
+    let content_key = |bytes: Option<&[u8]>| bytes.map(xxhash_rust::xxh3::xxh3_128);
     let mannequin = cape_texture_path.and_then(|_| read_mannequin(texture_path));
-    let dummy_key = mannequin.as_ref().map(|(key, _)| *key);
+    let texture_bytes = if cape_texture_path.is_some() {
+        None
+    } else {
+        read_optional(Some(texture_path))?
+    };
+    let cape_bytes = read_optional(cape_texture_path)?;
+    let elytra_bytes = read_optional(cape_elytra_texture_path)?;
+    let geometry_raw = geometry_source
+        .as_ref()
+        .map(|source| read_geometry_source(Path::new(&source.path)))
+        .transpose()?;
+    let geometry_cache_key = geometry_source
+        .as_ref()
+        .zip(geometry_raw.as_deref())
+        .map_or_else(
+            || "geometry=none".to_string(),
+            |(geometry, raw)| {
+                format!(
+                    "geometry={:?}|id={:?}|pose={:?}|content={:032x}",
+                    geometry.path,
+                    geometry.identifier,
+                    geometry.initial_pose,
+                    xxhash_rust::xxh3::xxh3_128(raw.as_bytes())
+                )
+            },
+        );
+    let dummy_key = content_key(mannequin.as_ref().map(|(_, bytes)| bytes.as_slice()));
+    let texture_key = content_key(texture_bytes.as_deref());
+    let cape_key = content_key(cape_bytes.as_deref());
+    let elytra_key = content_key(elytra_bytes.as_deref());
     let cache_key = format!(
-        "{}|slim={slim_arms}|layer={layer_mode:?}|{geometry_cache_key}|dummy={dummy_key:?}|cape={cape_texture_path:?}|elytra={cape_elytra_texture_path:?}|cape_mode={cape_mode:?}",
-        texture_path.to_string_lossy(),
+        "{texture_path:?}|texture={texture_key:?}|slim={slim_arms}|layer={layer_mode:?}|{geometry_cache_key}|dummy={dummy_key:?}|cape={cape_texture_path:?}:{cape_key:?}|elytra={cape_elytra_texture_path:?}:{elytra_key:?}|cape_mode={cape_mode:?}",
     );
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(cache) = cache.lock()
-        && let Some(meshes) = cache.get(&cache_key)
+    let cache = CACHE.get_or_init(|| Mutex::new(IndexMap::new()));
+    if let Ok(mut cache) = cache.lock()
+        && let Some(meshes) = cache.shift_remove(&cache_key)
     {
-        return Ok(meshes.clone());
+        let result = meshes.clone();
+        cache.insert(cache_key, meshes);
+        return Ok(result);
     }
 
+    let decode_optional =
+        |path: Option<&Path>, bytes: Option<&[u8]>| -> Result<Option<Arc<TextureAsset>>, String> {
+            path.zip(bytes)
+                .map(|(path, bytes)| {
+                    let image =
+                        decode_skin_texture(path, bytes).map_err(|error| format!("{error:#}"))?;
+                    skin_texture_asset(&image)
+                })
+                .transpose()
+        };
     let image = if cape_texture_path.is_some() {
         mannequin_texture(mannequin.as_ref().map(|(_, bytes)| bytes.as_slice()))
     } else {
-        open_skin_texture(texture_path).map_err(|error| format!("{error:#}"))?
+        decode_skin_texture(
+            texture_path,
+            texture_bytes
+                .as_deref()
+                .expect("ordinary skin bytes were read"),
+        )
+        .map_err(|error| format!("{error:#}"))?
     };
     let texture = skin_texture_asset(&image)?;
-    let cape_texture = cape_texture_path
-        .map(|path| open_skin_texture(path).map_err(|error| format!("{error:#}")))
-        .transpose()?
-        .as_ref()
-        .map(skin_texture_asset)
-        .transpose()?;
-    let cape_elytra_texture = cape_elytra_texture_path
-        .map(|path| open_skin_texture(path).map_err(|error| format!("{error:#}")))
-        .transpose()?
-        .as_ref()
-        .map(skin_texture_asset)
-        .transpose()?;
-    let meshes = if let Some(geometry_source) = geometry_source.as_ref()
-        && let Some(custom_mesh) = build_mesh(
+    let cape_texture = decode_optional(cape_texture_path, cape_bytes.as_deref())?;
+    let cape_elytra_texture = decode_optional(cape_elytra_texture_path, elytra_bytes.as_deref())?;
+    let meshes = if let Some((geometry_source, raw)) =
+        geometry_source.as_ref().zip(geometry_raw.as_deref())
+        && let Some(custom_mesh) = build_mesh_from_source(
             &image,
-            Path::new(&geometry_source.path),
+            raw,
             &geometry_source.identifier,
             geometry_source.initial_pose.as_ref(),
         )? {
@@ -194,7 +236,17 @@ pub(super) fn skin_player_mesh(
         )?)
     };
     if let Ok(mut cache) = cache.lock() {
+        // Another worker may have built the same request while this one was
+        // decoding. Prefer its retained value rather than duplicating resources.
+        if let Some(existing) = cache.shift_remove(&cache_key) {
+            let result = existing.clone();
+            cache.insert(cache_key, existing);
+            return Ok(result);
+        }
         cache.insert(cache_key, meshes.clone());
+        while cache.len() > CACHE_CAPACITY {
+            cache.shift_remove_index(0);
+        }
     }
     Ok(meshes)
 }

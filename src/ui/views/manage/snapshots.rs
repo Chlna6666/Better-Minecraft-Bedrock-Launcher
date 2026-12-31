@@ -11,6 +11,7 @@ use gpui::SharedString;
 use tokio::sync::{Notify, OnceCell, Semaphore};
 
 use super::data;
+
 use super::state::{
     ManageAssetEntry, ManageGdkUser, ManagePackSubtype, ManageScreenshotEntry, ManageServerEntry,
     ManageTab, ManageVersionConfig,
@@ -18,6 +19,11 @@ use super::state::{
 
 mod changes;
 mod memory;
+mod observe;
+pub(super) mod presentation;
+pub(super) mod revision;
+pub(super) use observe::{AssetImages, mod_scope_paths, server_scope_paths};
+pub(super) use revision::AssetRevision;
 mod request;
 
 #[cfg(test)]
@@ -33,8 +39,9 @@ static SCANS: Semaphore = Semaphore::const_new(2);
 #[derive(Clone)]
 pub(super) enum Snapshot {
     Assets(Arc<[ManageAssetEntry]>),
+    Mods(Arc<[ManageAssetEntry]>, Arc<AssetRevision>),
     Screenshots(Arc<[ManageScreenshotEntry]>),
-    Servers(Arc<[ManageServerEntry]>),
+    Servers(Arc<[ManageServerEntry]>, Arc<AssetRevision>),
     Users(Arc<[ManageGdkUser]>),
     Config(Arc<ManageVersionConfig>),
 }

@@ -16,15 +16,18 @@ fn key(path: impl AsRef<Path>, layout: BuildType, kind: Kind) -> Key {
 }
 
 fn servers(name: &str) -> Snapshot {
-    Snapshot::Servers(Arc::from([ManageServerEntry {
-        key: "server:0".into(),
-        index: 0,
-        name: name.to_owned().into(),
-        address: "localhost".into(),
-        port: 19132,
-        file_path: "external_servers.txt".into(),
-        line_number: 1,
-    }]))
+    Snapshot::Servers(
+        Arc::from([ManageServerEntry {
+            key: "server:0".into(),
+            index: 0,
+            name: name.to_owned().into(),
+            address: "localhost".into(),
+            port: 19132,
+            file_path: "external_servers.txt".into(),
+            line_number: 1,
+        }]),
+        Arc::default(),
+    )
 }
 
 fn pending(key: &Key) -> (Arc<Flight>, Interest) {
@@ -81,10 +84,66 @@ fn game_keys_follow_the_root_and_only_use_relevant_fields() {
     let pack = Path::new("shared/Users/Shared/games/com.mojang/resource_packs/pack_a");
     assert!(resource(&root, None, &en).matches_change(pack));
     assert!(resource(&root, Some(&a), &en).matches_change(pack));
-    assert!(!resource(&root, Some(&b), &en).matches_change(Path::new("shared/Users/A/games/com.mojang/resource_packs/private")));
+    assert!(!resource(&root, Some(&b), &en).matches_change(Path::new(
+        "shared/Users/A/games/com.mojang/resource_packs/private"
+    )));
     assert!(!resource(&isolated, None, &en).matches_change(pack));
     assert!(!Key::game(&root, Kind::BehaviorPack, None, &en).matches_change(pack));
     assert!(!maps(&root, Some(&a), &en).matches_change(pack));
+}
+
+#[test]
+fn external_asset_paths_respect_account_and_file_kind() {
+    let root = GameDataRoot {
+        path: Arc::from(Path::new("instance")),
+        build_type: BuildType::Gdk,
+        edition: Edition::Release,
+    };
+    let user = SharedString::from("A");
+    let locale = SharedString::from("en-US");
+    let screenshot = Key::game(&root, Kind::Screenshot, Some(&user), &locale);
+    let server = Key::game(&root, Kind::Server, Some(&user), &locale);
+    let base = Path::new("instance/Users/A/games/com.mojang");
+    for relative in [
+        "Screenshots",
+        "Screenshots/day",
+        "Screenshots/photo.PNG",
+        "Screenshots/day/photo.jpeg",
+        "Screenshots/day/photo.json",
+        "Screenshots/photo.mc",
+    ] {
+        assert!(
+            screenshot.matches_change(&base.join(relative)),
+            "{relative}"
+        );
+    }
+    for relative in [
+        "Screenshots/day/too/deep.png",
+        "Screenshots/photo.txt",
+        "minecraftpe/external_servers.txt",
+        "resource_packs/pack/pack_icon.png",
+    ] {
+        assert!(
+            !screenshot.matches_change(&base.join(relative)),
+            "{relative}"
+        );
+    }
+    assert!(!screenshot.matches_change(Path::new(
+        "instance/Users/B/games/com.mojang/Screenshots/photo.png"
+    )));
+    assert!(server.matches_change(&base.join("minecraftpe/external_servers.txt")));
+    assert!(!server.matches_change(&base.join("minecraftpe/options.txt")));
+    assert!(!server.matches_change(Path::new(
+        "instance/Users/Shared/games/com.mojang/minecraftpe/external_servers.txt"
+    )));
+    let mods = Key::Mods("instance".into());
+    let lock = Path::new("instance/.bmcbl-levilamina-lock.json");
+    assert!(mods.matches_change(lock));
+    assert!(mods.requires_rescan());
+    assert!(mods.matches_change(Path::new("instance/mods/fixture")));
+    assert!(mods.matches_change(Path::new("instance/BLoader/mods/fixture")));
+    assert!(!mods.matches_change(Path::new("instance/mods/fixture/entry.dll")));
+    assert!(!mods.matches_change(Path::new("other/.bmcbl-levilamina-lock.json")));
 }
 
 #[test]
@@ -125,7 +184,9 @@ fn an_import_reads_only_its_changed_pack() {
     assert_eq!(base.len(), 1);
     let untouched = parse_asset_changes(&key, std::slice::from_ref(&existing), &base);
     assert!(matches!(untouched, std::borrow::Cow::Borrowed(_)));
-    std::fs::remove_file(existing.join("manifest.json")).unwrap();
+    // A partial external write is not evidence of deletion. Truly removed
+    // descriptors are covered by the dedicated eviction regression.
+    std::fs::write(existing.join("manifest.json"), b"{").unwrap();
     let unreadable = parse_asset_changes(&key, std::slice::from_ref(&existing), &base);
     assert!(matches!(unreadable, std::borrow::Cow::Borrowed(_)));
 
@@ -140,7 +201,7 @@ async fn a_hundred_warm_lookups_share_one_snapshot() {
     let temp = tempfile::tempdir().unwrap();
     let key = key(temp.path(), BuildType::Uwp, Kind::Server);
     let (flight, _consumer) = pending(&key);
-    let Snapshot::Servers(first) = flight
+    let Snapshot::Servers(first, _) = flight
         .load(&key, async { Ok(servers("first")) })
         .await
         .unwrap()
@@ -148,7 +209,7 @@ async fn a_hundred_warm_lookups_share_one_snapshot() {
         panic!("expected servers");
     };
     for _ in 0..100 {
-        let Lookup::Ready(Snapshot::Servers(next)) = lookup(&key) else {
+        let Lookup::Ready(Snapshot::Servers(next, _)) = lookup(&key) else {
             panic!("warm lookup would have to scan");
         };
         assert!(Arc::ptr_eq(&first, &next));
@@ -170,7 +231,7 @@ async fn in_flight_waiters_receive_the_same_oversized_result() {
         Ok(servers(&"x".repeat(MAX_BYTES / 2)))
     };
     let (left, right) = tokio::join!(first.load(&key, scan()), second.load(&key, scan()));
-    let (Snapshot::Servers(left), Snapshot::Servers(right)) = (left.unwrap(), right.unwrap())
+    let (Snapshot::Servers(left, _), Snapshot::Servers(right, _)) = (left.unwrap(), right.unwrap())
     else {
         panic!("expected servers");
     };

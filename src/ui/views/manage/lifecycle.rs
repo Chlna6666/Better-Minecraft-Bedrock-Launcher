@@ -1,4 +1,7 @@
-use super::snapshots::{Key, Kind, Lookup, Snapshot};
+use super::snapshots::{
+    Key, Kind, Lookup, Snapshot,
+    presentation::{self, Presentation},
+};
 use super::state::LibrarySort;
 use super::*;
 use crate::core::minecraft::paths::{BuildType, GameDataRoot, GamePathOptions, game_root_at};
@@ -83,7 +86,7 @@ pub(super) enum ManageTabBodyDataSignature {
         asset_sort_desc: bool,
         asset_selection_mode: bool,
         selected_asset_keys: Vec<SharedString>,
-        assets_ptr: usize,
+        assets_layout_revision: u64,
         assets_len: usize,
         assets_loaded: bool,
         assets_loading: bool,
@@ -94,7 +97,7 @@ pub(super) enum ManageTabBodyDataSignature {
         search_query: SharedString,
         selecting: bool,
         keys: Vec<SharedString>,
-        screenshots_ptr: usize,
+        screenshots_layout_revision: u64,
         screenshots_len: usize,
         screenshots_loaded: bool,
         screenshots_loading: bool,
@@ -141,7 +144,7 @@ impl ManageTabBodyRenderSignature {
                 asset_sort_desc: state.asset_sort_desc,
                 asset_selection_mode: state.asset_selection_mode,
                 selected_asset_keys: state.selected_asset_keys.clone(),
-                assets_ptr: state.assets.as_ptr() as usize,
+                assets_layout_revision: state.assets_layout_revision,
                 assets_len: state.assets.len(),
                 assets_loaded: state.assets_loaded,
                 assets_loading: state.assets_loading,
@@ -152,7 +155,7 @@ impl ManageTabBodyRenderSignature {
                 search_query: state.screenshot_search_query.clone(),
                 selecting: state.asset_selection_mode,
                 keys: state.selected_asset_keys.clone(),
-                screenshots_ptr: state.screenshots.as_ptr() as usize,
+                screenshots_layout_revision: state.screenshots_layout_revision,
                 screenshots_len: state.screenshots.len(),
                 screenshots_loaded: state.screenshots_loaded,
                 screenshots_loading: state.screenshots_loading,
@@ -220,7 +223,8 @@ mod render_signature_tests {
         let users: Arc<[ManageGdkUser]> = Arc::from([ManageGdkUser {
             folder_name: "player".into(),
             directory_evidence: crate::core::minecraft::player_directory::Evidence::new(
-                "player", Default::default(),
+                "player",
+                Default::default(),
             ),
             has_worlds: false,
             has_screenshots: true,
@@ -252,7 +256,10 @@ mod render_signature_tests {
 
     #[test]
     fn statistics_settles_a_retry_even_when_the_snapshot_revision_is_unchanged() {
-        let mut state = ManagePageState { tab: ManageTab::Statistics, ..ManagePageState::default() };
+        let mut state = ManagePageState {
+            tab: ManageTab::Statistics,
+            ..ManagePageState::default()
+        };
         let ready = ManageTabBodyRenderSignature::from_state(&state);
         state.loading = true;
         let loading = ManageTabBodyRenderSignature::from_state(&state);
@@ -440,7 +447,11 @@ impl ManagePageView {
         self.world_account = None;
         self.version_settings_modal = None;
         self.confirm_dialog = None;
-        if !self.transfer_dialog.as_ref().is_some_and(|draft| draft.pending) {
+        if !self
+            .transfer_dialog
+            .as_ref()
+            .is_some_and(|draft| draft.pending)
+        {
             self.transfer_dialog = None;
         }
         self.value_prompt = None;
@@ -489,6 +500,7 @@ impl ManagePageView {
             return;
         }
         self.game_root = root;
+        self.asset_watch.clear();
         if let Some(Key::Game { kind, .. }) = self.last_assets_signature.as_ref() {
             self.clear_snapshot(*kind, cx);
         }
@@ -509,11 +521,13 @@ impl ManagePageView {
 
     pub(super) fn sync_data_requests(&mut self, cx: &mut Context<Self>) {
         if !self.active {
+            self.asset_watch.clear();
             return;
         }
         self.sync_selected_version(cx);
         let identity = &self.last_selected_instance_revision;
         let (Some(instance), Some(folder)) = (&identity.path, &identity.folder) else {
+            self.asset_watch.clear();
             return;
         };
         self.request_snapshot(
@@ -532,13 +546,20 @@ impl ManagePageView {
             kind => kind,
         };
         let settings = state.tab == ManageTab::VersionSettings;
+        if kind.is_none() {
+            self.asset_watch.clear();
+        }
         self.snapshot_interests.retain(|pending, _| {
             *pending == Kind::Config
                 || Some(*pending) == kind
                 || (*pending == Kind::Users && (settings || kind.is_some_and(Kind::uses_gdk_user)))
         });
         if settings {
-            if let Some(root) = self.game_root.clone().filter(|r| r.build_type == BuildType::Gdk) {
+            if let Some(root) = self
+                .game_root
+                .clone()
+                .filter(|r| r.build_type == BuildType::Gdk)
+            {
                 let locale = SharedString::from(cx.global::<I18n>().locale().code());
                 self.request_snapshot(Key::game(&root, Kind::Users, None, &locale), cx);
             }
@@ -554,11 +575,14 @@ impl ManagePageView {
         }
         if kind == Kind::Mod {
             if let Some(path) = self.last_selected_instance_revision.path.clone() {
-                self.request_snapshot(Key::Mods(path), cx);
+                let key = Key::Mods(path);
+                self.request_snapshot(key.clone(), cx);
+                self.watch_assets(&key, cx);
             }
             return;
         }
         let Some(root) = self.game_root.clone() else {
+            self.asset_watch.clear();
             return;
         };
         let locale = SharedString::from(cx.global::<I18n>().locale().code());
@@ -566,9 +590,11 @@ impl ManagePageView {
             self.request_snapshot(Key::game(&root, Kind::Users, None, &locale), cx);
             let state = cx.global::<ManagePageState>();
             if state.gdk_users_loading || state.gdk_users_error.is_some() {
+                self.asset_watch.clear();
                 return;
             }
             if state.selected_gdk_user.is_none() {
+                self.asset_watch.clear();
                 if self.snapshot_signature(kind).is_some() {
                     self.clear_snapshot(kind, cx);
                 }
@@ -577,7 +603,9 @@ impl ManagePageView {
         }
 
         let user = cx.global::<ManagePageState>().selected_gdk_user.as_ref();
-        self.request_snapshot(Key::game(&root, kind, user, &locale), cx);
+        let key = Key::game(&root, kind, user, &locale);
+        self.request_snapshot(key.clone(), cx);
+        self.watch_assets(&key, cx);
         if kind == Kind::Server {
             let state = cx.global::<ManagePageState>();
             if state.servers_loaded && !state.servers.is_empty() && state.server_motd.is_empty() {
@@ -591,35 +619,46 @@ impl ManagePageView {
             return;
         };
         let state = cx.global::<ManagePageState>();
-        if !self.active || state.gdk_users_loading || self.player_directory_probe.as_ref() == Some(&key) {
+        if !self.active
+            || state.gdk_users_loading
+            || self.player_directory_probe.as_ref() == Some(&key)
+        {
             return;
         }
         let Some(root) = self.game_root.clone() else {
             return;
         };
         let cached = state.gdk_users.clone();
-        let evidence = cached.iter().map(|entry| {
-            (entry.folder_name.to_string(), entry.directory_evidence)
-        }).collect();
+        let evidence = cached
+            .iter()
+            .map(|entry| (entry.folder_name.to_string(), entry.directory_evidence))
+            .collect();
         self.player_directory_probe = Some(key.clone());
         cx.spawn(async move |view, cx| {
             let result = gpui_tokio::Tokio::spawn_result(cx, async move {
                 let changed = crate::tasks::manage_service::gdk_users_changed(
-                    root.path.join("Users"), evidence,
-                ).await.map_err(anyhow::Error::msg)?;
+                    root.path.join("Users"),
+                    evidence,
+                )
+                .await
+                .map_err(anyhow::Error::msg)?;
                 if !changed {
                     return Ok(None);
                 }
-                let users = data::load_gdk_users(&root).await.map_err(anyhow::Error::msg)?;
+                let users = data::load_gdk_users(&root)
+                    .await
+                    .map_err(anyhow::Error::msg)?;
                 Ok(Some(Snapshot::Users(users.into())))
-            }).await;
+            })
+            .await;
             let _ = view.update(cx, |this, cx| {
                 if this.player_directory_probe.as_ref() != Some(&key) {
                     return;
                 }
                 this.player_directory_probe = None;
                 let state = cx.global::<ManagePageState>();
-                if !this.active || this.last_gdk_users_signature.as_ref() != Some(&key)
+                if !this.active
+                    || this.last_gdk_users_signature.as_ref() != Some(&key)
                     || state.gdk_users_loading
                     || !Arc::ptr_eq(&cached, &state.gdk_users)
                 {
@@ -631,7 +670,8 @@ impl ManagePageView {
                     this.sync_data_requests(cx);
                 }
             });
-        }).detach();
+        })
+        .detach();
     }
 
     fn snapshot_signature(&mut self, kind: Kind) -> &mut Option<Key> {
@@ -658,31 +698,74 @@ impl ManagePageView {
             Lookup::Ready(value) => self.apply_snapshot(kind, Ok(value), cx),
             Lookup::Pending(flight) => {
                 self.snapshot_interests.insert(kind, flight.subscribe());
-                cx.update_global(|state: &mut ManagePageState, _| match kind {
-                    Kind::Config => {
-                        state.version_config_loading = true;
-                        state.version_config_error = None;
-                    }
-                    Kind::Users => {
-                        state.gdk_users_loading = true;
-                        state.gdk_users_error = None;
-                    }
+                let state = cx.global::<ManagePageState>();
+                let keep_warm = match kind {
+                    Kind::Config | Kind::Users => false,
                     Kind::Screenshot => {
-                        state.screenshots_loading = true;
-                        state.screenshots_loaded = false;
-                        state.screenshots_error = None;
+                        self.visible_screenshots_key.as_ref() == Some(&key)
+                            && state.screenshots_loaded
+                            && state.screenshots_error.is_none()
                     }
                     Kind::Server => {
-                        state.servers_loading = true;
-                        state.servers_loaded = false;
-                        state.servers_error = None;
+                        self.visible_servers_key.as_ref() == Some(&key)
+                            && state.servers_loaded
+                            && state.servers_error.is_none()
                     }
                     _ => {
-                        state.assets_loading = true;
-                        state.assets_loaded = false;
-                        state.assets_error = None;
+                        self.visible_assets_key.as_ref() == Some(&key)
+                            && state.assets_loaded
+                            && state.assets_error.is_none()
                     }
-                });
+                };
+                if !keep_warm {
+                    cx.update_global(|state: &mut ManagePageState, _| match kind {
+                        Kind::Config => {
+                            state.version_config_loading = true;
+                            state.version_config_error = None;
+                        }
+                        Kind::Users => {
+                            state.gdk_users_loading = true;
+                            state.gdk_users_error = None;
+                        }
+                        Kind::Screenshot => {
+                            state.screenshots_loading = true;
+                            state.screenshots_loaded = false;
+                            state.screenshots_error = None;
+                            state.screenshots = Arc::from([]);
+                            state.screenshots_layout_revision =
+                                state.screenshots_layout_revision.wrapping_add(1);
+                            state.selected_asset_keys.clear();
+                        }
+                        Kind::Server => {
+                            state.servers_loading = true;
+                            state.servers_loaded = false;
+                            state.servers_error = None;
+                            state.servers = Arc::from([]);
+                            state.server_motd = Arc::new(HashMap::new());
+                        }
+                        _ => {
+                            state.assets_loading = true;
+                            state.assets_loaded = false;
+                            state.assets_error = None;
+                            state.assets = Arc::from([]);
+                            state.assets_layout_revision =
+                                state.assets_layout_revision.wrapping_add(1);
+                            state.selected_asset_keys.clear();
+                        }
+                    });
+                    match kind {
+                        Kind::Config | Kind::Users => {}
+                        Kind::Screenshot => {
+                            self.visible_screenshots_key = None;
+                            self.thumbnails.update_screenshots(&Arc::from([]), &[], cx);
+                        }
+                        Kind::Server => self.visible_servers_key = None,
+                        _ => {
+                            self.visible_assets_key = None;
+                            self.thumbnails.update_assets(&Arc::from([]), &[], cx);
+                        }
+                    }
+                }
                 cx.spawn(async move |handle, cx| {
                     let request = key.clone();
                     let work = flight.clone();
@@ -703,7 +786,7 @@ impl ManagePageView {
                             Kind::Server => state.servers_loading,
                             _ => state.assets_loading,
                         };
-                        if !pending
+                        if (!pending && !keep_warm)
                             || this
                                 .snapshot_interests
                                 .get(&kind)
@@ -711,7 +794,15 @@ impl ManagePageView {
                         {
                             return;
                         }
+                        let owns_flight = this.snapshot_interests.get(&kind).is_some_and(|interest|interest.is_for(&flight));
+                        if keep_warm && !owns_flight { return; }
                         this.snapshot_interests.remove(&kind);
+                        if keep_warm && result.is_err() && flight.ensure_current().is_ok() {
+                            // A failed background validation must not blank a
+                            // valid displayed cache. A later event/reactivation retries.
+                            tracing::debug!(kind=?kind,"Keep warm Manage snapshot after failed refresh");
+                            return;
+                        }
                         if flight.ensure_current().is_err() {
                             *this.snapshot_signature(kind) = None;
                         } else {
@@ -789,7 +880,8 @@ impl ManagePageView {
             Kind::Config => return,
             Kind::Users => Snapshot::Users(Arc::from([])),
             Kind::Screenshot => Snapshot::Screenshots(Arc::from([])),
-            Kind::Server => Snapshot::Servers(Arc::from([])),
+            Kind::Server => Snapshot::Servers(Arc::from([]), Arc::default()),
+            Kind::Mod => Snapshot::Mods(Arc::from([]), Arc::default()),
             _ => Snapshot::Assets(Arc::from([])),
         };
         self.apply_snapshot(kind, Ok(empty), cx);
@@ -824,6 +916,104 @@ impl ManagePageView {
                 })
             });
             self.set_game_root(root, cx);
+        }
+        let mut asset_layout_changed = false;
+        let mut screenshot_layout_changed = false;
+        match &result {
+            Ok(Snapshot::Assets(assets) | Snapshot::Mods(assets, _)) => {
+                let key = self.last_assets_signature.clone();
+                let same_scope = key.is_some() && self.visible_assets_key == key;
+                let state = cx.global::<ManagePageState>();
+                let before = self.thumbnails.assets(&state.assets);
+                let change = presentation::assets(&before, assets);
+                let ready =
+                    state.assets_loaded && !state.assets_loading && state.assets_error.is_none();
+                asset_layout_changed = !same_scope || change == Presentation::Layout;
+                self.visible_assets_key = key;
+                if let Ok(Snapshot::Mods(_, revision)) = &result {
+                    self.mod_scope_revision = Some(revision.clone());
+                }
+                if same_scope && ready && change == Presentation::Unchanged {
+                    return;
+                }
+                let changed_paths = self.asset_images.apply(assets, cx);
+                self.thumbnails.update_assets(assets, &changed_paths, cx);
+                if same_scope
+                    && change == Presentation::Images
+                    && self.pack_details.as_ref().is_some_and(|details| {
+                        details.image_changed(&before, assets, &changed_paths)
+                    })
+                {
+                    // The modal is a separate overlay (not the card thumbnail).
+                    // Only wake it if its own icon changed.
+                    cx.notify();
+                }
+                if matches!(kind, Kind::SkinPack | Kind::Cape) {
+                    self.update_appearance_preview(assets, cx);
+                }
+                if same_scope && ready && change != Presentation::Layout {
+                    // Retained thumbnail leaves own the fresh image source;
+                    // do not publish a tracked global read for the entire list.
+                    return;
+                }
+            }
+            Ok(Snapshot::Screenshots(entries)) => {
+                let key = self.last_screenshots_signature.clone();
+                let same_scope = key.is_some() && self.visible_screenshots_key == key;
+                let state = cx.global::<ManagePageState>();
+                let before = self.thumbnails.screenshots(&state.screenshots);
+                let change = presentation::screenshots(&before, entries);
+                let ready = state.screenshots_loaded
+                    && !state.screenshots_loading
+                    && state.screenshots_error.is_none();
+                screenshot_layout_changed = !same_scope || change == Presentation::Layout;
+                self.visible_screenshots_key = key;
+                if same_scope && ready && change == Presentation::Unchanged {
+                    return;
+                }
+                let changed_paths = self.asset_images.apply_screenshots(entries, cx);
+                self.thumbnails
+                    .update_screenshots(entries, &changed_paths, cx);
+                if same_scope && ready && change != Presentation::Layout {
+                    return;
+                }
+            }
+            Ok(Snapshot::Servers(servers, revision)) => {
+                let key = self.last_servers_signature.clone();
+                let same_scope = key.is_some() && self.visible_servers_key == key;
+                self.visible_servers_key = key;
+                self.server_scope_revision = Some(revision.clone());
+                let state = cx.global::<ManagePageState>();
+                if same_scope
+                    && state.servers_loaded
+                    && !state.servers_loading
+                    && state.servers_error.is_none()
+                    && state.servers == *servers
+                {
+                    return;
+                }
+            }
+            Ok(Snapshot::Users(users)) => {
+                let state = cx.global::<ManagePageState>();
+                if Arc::ptr_eq(&state.gdk_users, users)
+                    && !state.gdk_users_loading
+                    && state.gdk_users_error.is_none()
+                {
+                    return;
+                }
+            }
+            Ok(Snapshot::Config(config)) => {
+                let state = cx.global::<ManagePageState>();
+                if state.version_config == **config
+                    && !state.version_config_loading
+                    && state.version_config_error.is_none()
+                {
+                    return;
+                }
+            }
+            Err(_) if kind == Kind::Mod => self.mod_scope_revision = None,
+            Err(_) if kind == Kind::Server => self.server_scope_revision = None,
+            _ => {}
         }
         cx.update_global(|state: &mut ManagePageState, cx| {
             let error = result
@@ -869,6 +1059,10 @@ impl ManagePageView {
                     }
                 }
                 (Kind::Screenshot, value) => {
+                    if screenshot_layout_changed {
+                        state.screenshots_layout_revision =
+                            state.screenshots_layout_revision.wrapping_add(1);
+                    }
                     state.screenshots_loading = false;
                     state.screenshots_loaded = true;
                     state.screenshots_error = error;
@@ -882,7 +1076,7 @@ impl ManagePageView {
                     state.servers_loaded = true;
                     state.servers_error = error;
                     state.servers = match value {
-                        Some(Snapshot::Servers(servers)) => servers,
+                        Some(Snapshot::Servers(servers, _)) => servers,
                         _ => Arc::from([]),
                     };
                     state.server_motd = Arc::new(HashMap::new());
@@ -890,11 +1084,14 @@ impl ManagePageView {
                     state.server_motd_request_id = state.server_motd_request_id.wrapping_add(1);
                 }
                 (_, value) => {
+                    if asset_layout_changed {
+                        state.assets_layout_revision = state.assets_layout_revision.wrapping_add(1);
+                    }
                     state.assets_loading = false;
                     state.assets_loaded = true;
                     state.assets_error = error;
                     state.assets = match value {
-                        Some(Snapshot::Assets(assets)) => assets,
+                        Some(Snapshot::Assets(assets) | Snapshot::Mods(assets, _)) => assets,
                         _ => Arc::from([]),
                     };
                     state
@@ -903,6 +1100,11 @@ impl ManagePageView {
                 }
             }
         });
+        if self.asset_watch.key().is_some_and(|key| key.kind() == kind)
+            && let Some(hook) = self.asset_watch.resource()
+        {
+            hook.rebind();
+        }
     }
 
     pub(super) fn refresh_server_motds(&mut self, cx: &mut Context<Self>) {
