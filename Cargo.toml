@@ -69,6 +69,7 @@ mc-motd = { git = "https://github.com/BE-Community-Dev/mc-motd.git", branch = "m
 bedrock-world = { path = "crates/bedrock-world" }
 bedrock-nbt = { path = "crates/bedrock-nbt" }
 bedrock-block-model = { path = "crates/bedrock-block-model" }
+bedrock-brarchive = { path = "crates/bedrock-brarchive" }
 bedrock-light = { path = "crates/bedrock-light" }
 bedrock-scene = { path = "crates/bedrock-scene" }
 bedrock-voxel = { path = "crates/bedrock-voxel" }

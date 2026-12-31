@@ -56,6 +56,7 @@ fn skin_info_from_texture_path(texture_path: &Path) -> McSkinPackSkinInfo {
         model_label,
         geometry_path: None,
         geometry_identifier: None,
+        base_pose_animation: None,
     }
 }
 

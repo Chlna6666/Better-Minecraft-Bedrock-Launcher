@@ -1208,6 +1208,7 @@ dependencies = [
  "anyhow",
  "base64 0.23.1",
  "bedrock-block-model",
+ "bedrock-brarchive",
  "bedrock-leveldb",
  "bedrock-light",
  "bedrock-map-render",

@@ -15,6 +15,26 @@ fn geometry_accepts_pack_comments_and_trailing_commas() {
 }
 
 #[test]
+fn geometry_accepts_legacy_model_missing_the_enclosing_brace() {
+    // A shipped birthday pack ends its single legacy model with the bone flags and only one
+    // closing brace: the model closes, the enclosing object does not.
+    let raw = r#"{
+  "geometry.2ndBirthday.PartyWitherSkeleton": {
+  "bones": [
+    {
+      "pivot": [0.0, 24.0, 0.0],
+      "name": "body"
+    }
+  ],
+  "texturewidth": 64,
+  "animationNoHeadBob": false,
+  "animationInvertedCrouch": false
+}"#;
+    let root = parse_geometry(raw).unwrap();
+    assert!(root["geometry.2ndBirthday.PartyWitherSkeleton"]["bones"].is_array());
+}
+
+#[test]
 fn skin_display_name_uses_pack_scoped_localization() {
     let skins_json = SkinsJson {
         serialize_name: None,
@@ -50,6 +70,7 @@ fn full_texture_path_is_separate_from_head_preview_path() {
         model_label: "Alex".to_string(),
         geometry_path: None,
         geometry_identifier: None,
+        base_pose_animation: None,
     };
     let pack = McSkinPackInfo {
         folder_name: "pack".to_string(),

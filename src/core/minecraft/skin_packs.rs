@@ -12,6 +12,7 @@ use crate::core::minecraft::resource_packs::{Header, Module, load_lang_map_for_p
 use crate::core::minecraft::skin_pack_preview::{ArmModel, generate};
 
 mod fallback;
+pub(crate) mod pose;
 
 const PARALLEL_SKIN_PREVIEW_THRESHOLD: usize = 12;
 
@@ -54,6 +55,7 @@ pub struct McSkinPackSkinInfo {
     pub model_label: String,
     pub geometry_path: Option<String>,
     pub geometry_identifier: Option<String>,
+    pub base_pose_animation: Option<String>,
 }
 
 impl McSkinPackSkinInfo {
@@ -282,6 +284,10 @@ fn skin_info_from_json(
         model_label,
         geometry_path,
         geometry_identifier,
+        base_pose_animation: skin.extra.get("animations")
+            .and_then(|a| a.get("humanoid_base_pose")).and_then(Value::as_str)
+            .filter(|id| id.len() <= 256 && id.starts_with("animation."))
+            .map(str::to_owned),
     }
 }
 
