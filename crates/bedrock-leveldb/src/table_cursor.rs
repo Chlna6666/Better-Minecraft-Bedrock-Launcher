@@ -1,4 +1,7 @@
-use crate::coding::{crc32c, get_length_prefixed_slice, get_varint32, get_varint64, masked_crc32c};
+use crate::coding::{
+    crc32c, get_block_entry_lengths, get_length_prefixed_slice, get_varint32, get_varint64,
+    masked_crc32c,
+};
 use crate::compression::{COMPRESSION_NONE, decompress_into, decompress_owned};
 use crate::error::{LevelDbError, Result};
 use bytes::Bytes;
@@ -274,12 +277,14 @@ impl OwnedBlockDecoder {
             return Ok(None);
         }
         let mut input = &self.block[self.offset..self.entries_end];
-        let shared = usize::try_from(get_varint32(&mut input)?)
-            .map_err(|_| LevelDbError::corruption("native block shared key length overflow"))?;
-        let non_shared = usize::try_from(get_varint32(&mut input)?)
-            .map_err(|_| LevelDbError::corruption("native block key delta length overflow"))?;
-        let value_len = usize::try_from(get_varint32(&mut input)?)
-            .map_err(|_| LevelDbError::corruption("native block value length overflow"))?;
+        let (shared, non_shared, value_len) = get_block_entry_lengths(
+            &mut input,
+            [
+                "native block shared key length overflow",
+                "native block key delta length overflow",
+                "native block value length overflow",
+            ],
+        )?;
         if shared > self.key.len() {
             return Err(LevelDbError::corruption(
                 "native block shared prefix exceeds previous key".to_string(),
@@ -673,12 +678,14 @@ impl BorrowedBlockDecoder {
             return Ok(None);
         }
         let mut input = &block[self.offset..self.entries_end];
-        let shared = usize::try_from(get_varint32(&mut input)?)
-            .map_err(|_| LevelDbError::corruption("native block shared key length overflow"))?;
-        let non_shared = usize::try_from(get_varint32(&mut input)?)
-            .map_err(|_| LevelDbError::corruption("native block key delta length overflow"))?;
-        let value_len = usize::try_from(get_varint32(&mut input)?)
-            .map_err(|_| LevelDbError::corruption("native block value length overflow"))?;
+        let (shared, non_shared, value_len) = get_block_entry_lengths(
+            &mut input,
+            [
+                "native block shared key length overflow",
+                "native block key delta length overflow",
+                "native block value length overflow",
+            ],
+        )?;
         if shared > self.key.len() {
             return Err(LevelDbError::corruption(
                 "native block shared prefix exceeds previous key".to_string(),

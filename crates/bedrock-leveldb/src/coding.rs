@@ -32,6 +32,33 @@ pub(crate) fn get_varint32(input: &mut &[u8]) -> Result<u32> {
     Err(LevelDbError::corruption("varint32 is too long".to_string()))
 }
 
+/// Reads the three varint lengths at the start of a native LevelDB block entry.
+///
+/// The common case has no continuation bits in any field. Advance the input
+/// once and leave all longer or malformed encodings to the original decoder,
+/// preserving its error category and cursor consumption.
+#[inline]
+pub(crate) fn get_block_entry_lengths(
+    input: &mut &[u8],
+    overflow: [&'static str; 3],
+) -> Result<(usize, usize, usize)> {
+    if let [shared, non_shared, value_len, rest @ ..] = *input {
+        if (*shared | *non_shared | *value_len) < 0x80 {
+            *input = rest;
+            return Ok((
+                usize::from(*shared),
+                usize::from(*non_shared),
+                usize::from(*value_len),
+            ));
+        }
+    }
+    Ok((
+        usize::try_from(get_varint32(input)?).map_err(|_| LevelDbError::corruption(overflow[0]))?,
+        usize::try_from(get_varint32(input)?).map_err(|_| LevelDbError::corruption(overflow[1]))?,
+        usize::try_from(get_varint32(input)?).map_err(|_| LevelDbError::corruption(overflow[2]))?,
+    ))
+}
+
 pub(crate) fn get_varint64(input: &mut &[u8]) -> Result<u64> {
     let mut result = 0_u64;
     for index in 0..10 {
@@ -132,6 +159,78 @@ mod tests {
 
         let mut truncated = [0x80].as_slice();
         assert!(get_varint32(&mut truncated).is_err());
+    }
+
+    #[test]
+    fn block_entry_lengths_match_sequential_varint_decoder() {
+        const OVERFLOW: [&str; 3] = ["shared overflow", "delta overflow", "value overflow"];
+        fn compare(bytes: &[u8]) {
+            let mut expected_input = bytes;
+            let expected = (|| -> Result<(usize, usize, usize)> {
+                Ok((
+                    usize::try_from(get_varint32(&mut expected_input)?)
+                        .map_err(|_| LevelDbError::corruption(OVERFLOW[0]))?,
+                    usize::try_from(get_varint32(&mut expected_input)?)
+                        .map_err(|_| LevelDbError::corruption(OVERFLOW[1]))?,
+                    usize::try_from(get_varint32(&mut expected_input)?)
+                        .map_err(|_| LevelDbError::corruption(OVERFLOW[2]))?,
+                ))
+            })();
+            let mut actual_input = bytes;
+            let actual = get_block_entry_lengths(&mut actual_input, OVERFLOW);
+            match (expected, actual) {
+                (Ok(expected), Ok(actual)) => assert_eq!(expected, actual),
+                (Err(expected), Err(actual)) => {
+                    assert_eq!(expected.kind(), actual.kind());
+                    assert_eq!(expected.to_string(), actual.to_string());
+                }
+                (expected, actual) => panic!("different result: {expected:?} vs {actual:?}"),
+            }
+            // Preserve input consumption even for the failing second or third field.
+            assert_eq!(expected_input, actual_input);
+        }
+
+        for a in [
+            0, 1, 127, 128, 255, 16_383, 16_384, 2_097_151, 2_097_152, u32::MAX,
+        ] {
+            for b in [0, 1, 127, 128, 16_384, u32::MAX] {
+                for c in [0, 1, 127, 128, 16_384, u32::MAX] {
+                    let mut bytes = Vec::new();
+                    put_varint32(a, &mut bytes);
+                    put_varint32(b, &mut bytes);
+                    put_varint32(c, &mut bytes);
+                    for len in 0..=bytes.len() {
+                        compare(&bytes[..len]);
+                    }
+                    bytes.extend_from_slice(&[0xff, 0x80, 1]);
+                    compare(&bytes);
+                }
+            }
+        }
+
+        // Noncanonical but accepted encodings, overflow in each field, and
+        // random corrupt/truncated inputs must behave exactly as the slow path.
+        for bytes in [
+            &[0x80, 0, 2, 3][..],
+            &[0, 0x80, 0, 3][..],
+            &[0, 2, 0x80, 0][..],
+            &[0xff, 0xff, 0xff, 0xff, 0x10, 2, 3][..],
+            &[0, 0xff, 0xff, 0xff, 0xff, 0x10, 3][..],
+            &[0, 2, 0xff, 0xff, 0xff, 0xff, 0x10][..],
+        ] {
+            compare(bytes);
+        }
+        let mut state = 0x32ab_8145u32;
+        for len in 0..=17 {
+            for _ in 0..2048 {
+                let mut bytes = [0u8; 17];
+                for byte in &mut bytes[..len] {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    *byte = (state >> 24) as u8;
+                }
+                compare(&bytes[..len]);
+            }
+        }
     }
 
     #[test]

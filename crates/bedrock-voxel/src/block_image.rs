@@ -170,15 +170,12 @@ pub fn plan_flat_image_tracked(
                 continue;
             }
             let color = composite_over_background(pixel, options.background);
-            let adjusted = color.map(f32::from);
-            let target = if let Some((current, _)) = error.as_ref() {
-                std::array::from_fn(|c| (adjusted[c] + current[x + 1][c]).clamp(0., 255.))
-            } else {
-                adjusted
-            };
             let kind = is_translucent(pixel);
-            let index = memo.nearest(target.map(|c| c.round() as u8), kind, &palettes[kind]);
-            if let Some((current, next)) = error.as_mut() {
+            let index = if let Some((current, next)) = error.as_mut() {
+                let adjusted = color.map(f32::from);
+                let target: [f32; 3] =
+                    std::array::from_fn(|c| (adjusted[c] + current[x + 1][c]).clamp(0., 255.));
+                let index = memo.nearest(target.map(|c| c.round() as u8), kind, &palettes[kind]);
                 diffuse_color_error(
                     subtract_color(target, candidate_rgb[index].map(f32::from)),
                     current,
@@ -187,7 +184,12 @@ pub fn plan_flat_image_tracked(
                     width as usize,
                     reverse,
                 );
-            }
+                index
+            } else {
+                // Without diffusion the composite is already an exact RGB8.
+                // Casting it to floats and rounding back cannot change a byte.
+                memo.nearest(color, kind, &palettes[kind])
+            };
             blocks.push(emit(x, row, &candidates[index].state));
         }
         Ok::<_, String>(())

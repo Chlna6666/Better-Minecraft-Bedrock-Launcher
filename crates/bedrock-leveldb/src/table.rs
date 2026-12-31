@@ -1,5 +1,5 @@
 use crate::bloom::{BloomFilterBlock, FILTER_META_KEY};
-use crate::coding::{get_varint32, get_varint64, masked_crc32c};
+use crate::coding::{get_block_entry_lengths, get_varint64, masked_crc32c};
 use crate::compression::{COMPRESSION_NONE, with_decompressed};
 use crate::error::{LevelDbError, Result};
 use crate::options::{ScanOutcome, VisitorControl};
@@ -1167,17 +1167,20 @@ impl<'a> BlockEntryDecoder<'a> {
         })
     }
 
+    #[rustversion::attr(since(1.101), optimize(speed))]
     fn next(&mut self) -> Result<Option<DecodedBlockEntry<'_>>> {
         if self.offset >= self.entries_end {
             return Ok(None);
         }
         let mut input = &self.block[self.offset..self.entries_end];
-        let shared = usize::try_from(get_varint32(&mut input)?)
-            .map_err(|_| LevelDbError::corruption("native shared key length overflow"))?;
-        let non_shared = usize::try_from(get_varint32(&mut input)?)
-            .map_err(|_| LevelDbError::corruption("native key delta length overflow"))?;
-        let value_len = usize::try_from(get_varint32(&mut input)?)
-            .map_err(|_| LevelDbError::corruption("native value length overflow"))?;
+        let (shared, non_shared, value_len) = get_block_entry_lengths(
+            &mut input,
+            [
+                "native shared key length overflow",
+                "native key delta length overflow",
+                "native value length overflow",
+            ],
+        )?;
         if shared > self.key.len() {
             return Err(LevelDbError::corruption(
                 "native shared prefix exceeds previous key".to_string(),

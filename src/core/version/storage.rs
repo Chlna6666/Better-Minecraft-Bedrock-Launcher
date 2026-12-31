@@ -137,6 +137,8 @@ fn is_link(meta: &std::fs::Metadata) -> bool {
 // shared by several versions and must not be attributed to each one.
 fn measure(root: &Path, partial: &mut bool) -> Usage {
     let mut total = Usage::default();
+    let root_components = root.components().count();
+    let mut categories = Vec::<UsageBucket>::new();
     let mut entries = walkdir::WalkDir::new(root)
         .follow_root_links(false)
         .into_iter();
@@ -147,6 +149,29 @@ fn measure(root: &Path, partial: &mut bool) -> Usage {
         };
         if entry.file_type().is_symlink() {
             continue;
+        }
+        // WalkDir yields directories before their children. Reuse the first
+        // classified ancestor instead of splitting every file's full path.
+        let depth = entry.depth();
+        categories.truncate(depth);
+        let parent = if categories.len() == depth {
+            categories.last().copied().unwrap_or(UsageBucket::Files)
+        } else {
+            classify_components(
+                entry
+                    .path()
+                    .components()
+                    .skip(root_components)
+                    .take(depth.saturating_sub(1)),
+            )
+        };
+        if entry.file_type().is_dir() && categories.len() == depth {
+            let category = if depth != 0 && matches!(parent, UsageBucket::Files) {
+                UsageBucket::from_name(entry.file_name())
+            } else {
+                parent
+            };
+            categories.push(category);
         }
         let Ok(meta) = entry.metadata() else {
             *partial = true;
@@ -161,36 +186,55 @@ fn measure(root: &Path, partial: &mut bool) -> Usage {
         if !meta.is_file() {
             continue;
         }
-        let mut bucket = &mut total.files;
-        for component in entry
-            .path()
-            .components()
-            .skip(root.components().count())
-            .take(entry.depth().saturating_sub(1))
-        {
-            let part = component.as_os_str();
-            if part.eq_ignore_ascii_case("minecraftWorlds") {
-                bucket = &mut total.worlds;
-                break;
-            }
-            if [
-                "mods",
-                "resource_packs",
-                "behavior_packs",
-                "skin_packs",
-                "development_resource_packs",
-                "development_behavior_packs",
-            ]
-            .iter()
-            .any(|name| part.eq_ignore_ascii_case(name))
-            {
-                bucket = &mut total.packs;
-                break;
-            }
-        }
+        let bucket = match parent {
+            UsageBucket::Files => &mut total.files,
+            UsageBucket::Worlds => &mut total.worlds,
+            UsageBucket::Packs => &mut total.packs,
+        };
         *bucket = bucket.saturating_add(meta.len());
     }
     total
+}
+
+#[derive(Clone, Copy)]
+enum UsageBucket {
+    Files,
+    Worlds,
+    Packs,
+}
+impl UsageBucket {
+    fn from_name(part: &std::ffi::OsStr) -> Self {
+        if part.eq_ignore_ascii_case("minecraftWorlds") {
+            Self::Worlds
+        } else if [
+            "mods",
+            "resource_packs",
+            "behavior_packs",
+            "skin_packs",
+            "development_resource_packs",
+            "development_behavior_packs",
+        ]
+        .iter()
+        .any(|name| part.eq_ignore_ascii_case(name))
+        {
+            Self::Packs
+        } else {
+            Self::Files
+        }
+    }
+}
+#[cold]
+#[inline(never)]
+fn classify_components<'a>(
+    components: impl Iterator<Item = std::path::Component<'a>>,
+) -> UsageBucket {
+    for component in components {
+        let category = UsageBucket::from_name(component.as_os_str());
+        if !matches!(category, UsageBucket::Files) {
+            return category;
+        }
+    }
+    UsageBucket::Files
 }
 
 #[cfg(test)]
@@ -260,5 +304,27 @@ mod tests {
         );
         measure(&root.join("absent"), &mut partial);
         assert!(partial);
+    }
+    #[test]
+    fn directory_classification_resets_at_siblings_and_ignores_root_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("resource_packs");
+        for (file, bytes) in [
+            ("a/skin_packs", 3),
+            ("mods/a/minecraftWorlds/w", 5),
+            ("minecraftWorlds/w/MODS/a", 7),
+            ("a/Development_Resource_Packs/p", 11),
+            ("b/c", 13),
+        ] {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, vec![0; bytes]).unwrap();
+        }
+        let mut partial = false;
+        let usage = measure(&root, &mut partial);
+        assert!(!partial);
+        assert_eq!(usage.files, 16);
+        assert_eq!(usage.worlds, 7);
+        assert_eq!(usage.packs, 16);
     }
 }

@@ -90,6 +90,7 @@ pub(crate) fn parse_named_tag(reader: &mut Decoder<'_>, depth: usize) -> Result<
     Ok((name, value))
 }
 
+#[rustversion::attr(since(1.101), optimize(speed))]
 fn parse_tag_payload(reader: &mut Decoder<'_>, tag_type: u8, depth: usize) -> Result<NbtTag> {
     ensure_depth(depth, tag_type)?;
     match tag_type {
@@ -322,6 +323,7 @@ fn write_i32_len(writer: &mut Encoder, len: usize) -> Result<()> {
     write_i32(writer, len as i32)
 }
 
+#[rustversion::attr(since(1.101), optimize(speed))]
 fn parse_list(reader: &mut Decoder<'_>, depth: usize) -> Result<NbtTag> {
     let element_type = read_u8(reader)?;
     let raw_len = read_i32(reader)?;
@@ -341,6 +343,7 @@ fn parse_list(reader: &mut Decoder<'_>, depth: usize) -> Result<NbtTag> {
     Ok(NbtTag::List(values))
 }
 
+#[rustversion::attr(since(1.101), optimize(speed))]
 fn parse_compound(reader: &mut Decoder<'_>, depth: usize) -> Result<NbtTag> {
     let mut map = IndexMap::new();
     loop {

@@ -13,6 +13,7 @@ pub(crate) fn parse_root(data: &[u8]) -> Result<NbtRef<'_>> {
     parse_payload(&mut input, tag_type, 0)
 }
 
+#[rustversion::attr(since(1.101), optimize(speed))]
 fn parse_payload<'a>(input: &mut &'a [u8], tag_type: u8, depth: usize) -> Result<NbtRef<'a>> {
     if depth > MAX_NBT_DEPTH {
         return Err(nbt_error("NBT nesting exceeds maximum depth"));
@@ -42,6 +43,7 @@ fn parse_payload<'a>(input: &mut &'a [u8], tag_type: u8, depth: usize) -> Result
     }
 }
 
+#[rustversion::attr(since(1.101), optimize(speed))]
 fn parse_list<'a>(input: &mut &'a [u8], depth: usize) -> Result<NbtRef<'a>> {
     let element_type = take_u8(input)?;
     let len = take_len(input, "list")?;
@@ -55,6 +57,7 @@ fn parse_list<'a>(input: &mut &'a [u8], depth: usize) -> Result<NbtRef<'a>> {
     Ok(NbtRef::List(values))
 }
 
+#[rustversion::attr(since(1.101), optimize(speed))]
 fn parse_compound<'a>(input: &mut &'a [u8], depth: usize) -> Result<NbtRef<'a>> {
     let mut values = Vec::new();
     loop {
@@ -145,6 +148,7 @@ fn take_byte_len(input: &mut &[u8], name: &str) -> Result<usize> {
     Ok(len)
 }
 
+#[rustversion::attr(since(1.101), optimize(speed))]
 fn take_u8(input: &mut &[u8]) -> Result<u8> {
     take(input, 1)?
         .first()
@@ -152,6 +156,7 @@ fn take_u8(input: &mut &[u8]) -> Result<u8> {
         .ok_or_else(|| nbt_error("NBT byte is truncated"))
 }
 
+#[rustversion::attr(since(1.101), optimize(speed))]
 fn take_array<const N: usize>(input: &mut &[u8]) -> Result<[u8; N]> {
     take(input, N)?
         .try_into()

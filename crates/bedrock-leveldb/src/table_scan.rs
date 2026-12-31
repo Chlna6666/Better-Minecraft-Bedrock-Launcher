@@ -1,4 +1,4 @@
-use crate::coding::{get_varint32, get_varint64, masked_crc32c};
+use crate::coding::{get_block_entry_lengths, get_varint64, masked_crc32c};
 use crate::compression::{COMPRESSION_NONE, decompress_append, decompress_into};
 use crate::error::{LevelDbError, Result};
 use crate::manifest::{Manifest, TableFileMeta};
@@ -1238,6 +1238,7 @@ fn decode_planned_run<const RETAIN_VALUES: bool>(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[rustversion::attr(since(1.101), optimize(speed))]
 fn decode_block_entries(
     decoded: &[u8],
     decoded_base: usize,
@@ -1254,12 +1255,14 @@ fn decode_block_entries(
 
     while offset < entries_end {
         let mut input = &decoded[offset..entries_end];
-        let shared = usize::try_from(get_varint32(&mut input)?)
-            .map_err(|_| LevelDbError::corruption("native block shared key length overflow"))?;
-        let non_shared = usize::try_from(get_varint32(&mut input)?)
-            .map_err(|_| LevelDbError::corruption("native block key delta length overflow"))?;
-        let value_len = usize::try_from(get_varint32(&mut input)?)
-            .map_err(|_| LevelDbError::corruption("native block value length overflow"))?;
+        let (shared, non_shared, value_len) = get_block_entry_lengths(
+            &mut input,
+            [
+                "native block shared key length overflow",
+                "native block key delta length overflow",
+                "native block value length overflow",
+            ],
+        )?;
         if shared > decoder_key.len() {
             return Err(LevelDbError::corruption(
                 "native block shared prefix exceeds previous key",
@@ -1331,12 +1334,14 @@ fn decode_index_handles(
 
     while offset < entries_end {
         let mut input = &block[offset..entries_end];
-        let shared = usize::try_from(get_varint32(&mut input)?)
-            .map_err(|_| LevelDbError::corruption("native index shared key length overflow"))?;
-        let non_shared = usize::try_from(get_varint32(&mut input)?)
-            .map_err(|_| LevelDbError::corruption("native index key delta length overflow"))?;
-        let value_len = usize::try_from(get_varint32(&mut input)?)
-            .map_err(|_| LevelDbError::corruption("native index value length overflow"))?;
+        let (shared, non_shared, value_len) = get_block_entry_lengths(
+            &mut input,
+            [
+                "native index shared key length overflow",
+                "native index key delta length overflow",
+                "native index value length overflow",
+            ],
+        )?;
         if shared > decoder_key.len() || input.len() < non_shared.saturating_add(value_len) {
             return Err(LevelDbError::corruption(
                 "native index block entry is truncated",

@@ -21,6 +21,16 @@ pub(super) fn pack_colors(
         scalar_pack_colors(colors, pixels, pixel_format);
         return;
     }
+    // The palette's packed words already have native RGBA byte order on
+    // little-endian hosts. Keep scalar policy, BGRA and big-endian handling
+    // unchanged, and copy the whole slice without per-pixel staging.
+    #[cfg(target_endian = "little")]
+    if matches!(pixel_format, TilePixelFormat::Rgba8)
+        && colors.len().checked_mul(4) == Some(pixels.len())
+    {
+        pixels.copy_from_slice(bytemuck::cast_slice(colors));
+        return;
+    }
     let level = *SIMD_LEVEL;
     if level.is_fallback() {
         scalar_pack_colors(colors, pixels, pixel_format);
@@ -92,6 +102,33 @@ mod tests {
             let mut actual = vec![0; colors.len() * 4];
             pack_colors(&colors, &mut actual, pixel_format, RenderSimdPolicy::Auto);
             assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn packed_rows_preserve_unaligned_edges_and_both_channel_orders() {
+        let colors: Vec<u32> = (0..1031_u32).map(|i| i.wrapping_mul(0x9e37_79b1)).collect();
+        for pixel_format in [TilePixelFormat::Rgba8, TilePixelFormat::Bgra8] {
+            for width in [0, 1, 3, 15, 16, 17, 63, 64, 65, 255, 256, 257, 1024] {
+                for offset in 0..8 {
+                    let bytes = width * 4;
+                    let end = offset + bytes;
+                    let mut expected = vec![0xcd; end + 3];
+                    let mut actual = expected.clone();
+                    scalar_pack_colors(
+                        &colors[3..3 + width],
+                        &mut expected[offset..end],
+                        pixel_format,
+                    );
+                    pack_colors(
+                        &colors[3..3 + width],
+                        &mut actual[offset..end],
+                        pixel_format,
+                        RenderSimdPolicy::Auto,
+                    );
+                    assert_eq!(actual, expected);
+                }
+            }
         }
     }
 
