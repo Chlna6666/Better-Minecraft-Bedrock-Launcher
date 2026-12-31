@@ -471,15 +471,23 @@ async fn ensure_gdk_data_directories(
     request: &LaunchRequest,
     task_id: &str,
 ) -> Result<(), String> {
-    let edition_folder = if request_uses_preview_data(request) {
-        "Minecraft Bedrock Preview"
-    } else {
-        "Minecraft Bedrock"
+    use crate::core::minecraft::paths::{Edition, user_com_mojang_dir, wine_roaming_directory};
+    let prefix = wine_prefix.to_owned();
+    let roaming = crate::tasks::runtime::blocking::run_io(move || wine_roaming_directory(&prefix))
+        .await
+        .map_err(|e| format!("读取 Wine 用户数据目录失败：{e}"))?;
+    let Some(roaming) = roaming else {
+        // Wine can initialize its known folders on first launch. Guessing a username
+        // here creates a second, empty data tree that the game will never use.
+        append_task_log(task_id, "Wine 用户数据目录尚不可用，交由游戏初始化");
+        return Ok(());
     };
-    let com_mojang = wine_prefix
-        .join("drive_c/users/steamuser/AppData/Roaming")
-        .join(edition_folder)
-        .join("Users/Shared/games/com.mojang");
+    let edition = if request_uses_preview_data(request) {
+        Edition::Preview
+    } else {
+        Edition::Release
+    };
+    let com_mojang = user_com_mojang_dir(&roaming.join(edition.data_folder()), "Shared");
     for directory in [
         "minecraftWorlds",
         "resource_packs",
@@ -813,11 +821,18 @@ async fn launch_game(
         .map_err(|error| format!("无法创建兼容环境目录 {}：{error}", prefix_path.display()))?;
     append_task_log(task_id, format!("兼容环境目录：{}", prefix_path.display()));
 
+    let version_config =
+        crate::core::version::settings::read_version_config(request.folder_name.to_string())
+            .await?;
     match runner.kind {
         RunnerKind::Proton | RunnerKind::Umu => {
             initialize_proton_prefix(&runner, &prefix_path, task_id).await?;
             let wine_prefix = proton_wine_prefix_path(&prefix_path);
-            ensure_gdk_data_directories(&wine_prefix, request, task_id).await?;
+            // Isolated and custom data are prepared at their selected root below;
+            // do not create a shadow Shared tree in the system Windows profile.
+            if !version_config.enable_redirection {
+                ensure_gdk_data_directories(&wine_prefix, request, task_id).await?;
+            }
             if runner.kind == RunnerKind::Umu {
                 apply_roundmcdev_winegdk_prerequisites(&runner, &wine_prefix, task_id).await?;
                 install_roundmcdev_cryptbase(&runner, &wine_prefix, task_id).await?;
@@ -860,10 +875,21 @@ async fn launch_game(
     // The Linux launcher owns the real DLL paths and one-time IPC secret.
     // Wine/Proton only sees the authenticated descriptor path, never its contents
     // in command-line arguments, and no shared DLL is copied into game/mods.
-    let version_config =
-        crate::core::version::settings::read_version_config(request.folder_name.to_string())
-            .await
-            .unwrap_or_default();
+
+    // The launcher and BLoader must agree on the selected data location.
+    // Keep the host path in launcher settings, but pass a Wine path to BLoader.
+    let instance_directory =
+        crate::core::version::locations::directory(request.folder_name.as_ref());
+    let game_directory = game_executable
+        .parent()
+        .ok_or_else(|| "无法确定游戏可执行文件目录".to_string())?
+        .to_path_buf();
+    crate::tasks::runtime::blocking::run_io({
+        let settings = version_config.clone();
+        move || configure_bloader_data_directory(&instance_directory, &game_directory, &settings)
+    })
+    .await
+    .map_err(|error| format!("配置游戏数据目录任务失败：{error}"))??;
     let virtual_mod_session = if version_config.disable_mod_loading {
         None
     } else {
@@ -1875,6 +1901,54 @@ fn remove_legacy_roundmcdev_preload(game_directory: &Path) -> Result<(), String>
         .map_err(|error| format!("清理错误启动链路遗留的 preload GamePatch 失败：{error}"))
 }
 
+/// Apply the same data-location policy as Windows without changing the host
+/// path in the instance config. Only the loader's runtime path uses Wine syntax.
+fn configure_bloader_data_directory(
+    instance_directory: &Path,
+    game_directory: &Path,
+    settings: &crate::core::version::settings::VersionConfig,
+) -> Result<(), String> {
+    use crate::core::minecraft::paths::redirected_data_directory;
+    use crate::core::version::{game_info::write_json_atomically, settings::read_json_object};
+
+    let config_path = game_directory.join("config.json");
+    let original = read_json_object(&config_path)?;
+    let mut config = original.clone();
+    let runtime_root = if settings.enable_redirection {
+        let root =
+            redirected_data_directory(instance_directory, settings.game_data_directory.as_deref())
+                .ok_or_else(|| "游戏数据重定向目录必须为绝对路径".to_string())?;
+        // A Unix filename containing a backslash is not a Windows path
+        // component. Avoid redirecting to a different directory by accident.
+        if root.components().any(|component| match component {
+            Component::Normal(value) => value.to_str().is_none_or(|value| value.contains('\\')),
+            _ => false,
+        }) {
+            return Err(format!(
+                "游戏数据目录无法转换为 Wine 路径：{}",
+                root.display()
+            ));
+        }
+        let windows_root = wine_z_path(&root)?
+            .into_string()
+            .map_err(|_| format!("游戏数据目录无法转换为 Wine 路径：{}", root.display()))?;
+        std::fs::create_dir_all(&root)
+            .map_err(|error| format!("无法创建游戏数据目录 {}：{error}", root.display()))?;
+        windows_root
+    } else {
+        String::new()
+    };
+    config.insert(
+        "enable_redirection".into(),
+        settings.enable_redirection.into(),
+    );
+    config.insert("redirection_root".into(), runtime_root.into());
+    if config != original {
+        write_json_atomically(&config_path, &config)?;
+    }
+    Ok(())
+}
+
 /// Applies the launcher's custom cloud-save selection to this instance's
 /// BLoader config.json, mirroring the Windows launch. Folder locations are
 /// rewritten into the Wine `Z:` namespace; remote backends return their sealed
@@ -2500,6 +2574,9 @@ fn wine_z_path(path: &Path) -> Result<OsString, String> {
                 return Err(format!("无法转换当前平台路径：{}", path.display()));
             }
         }
+    }
+    if windows_path == "Z:" {
+        windows_path.push("\\");
     }
     Ok(windows_path)
 }

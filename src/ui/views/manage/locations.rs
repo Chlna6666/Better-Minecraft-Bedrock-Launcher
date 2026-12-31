@@ -1,13 +1,13 @@
 //! Read-only shortcuts to the instance's existing on-disk directories.
 use super::{InstanceMenu, ManagePageState, ManagePageView};
 use crate::core::minecraft::paths::{
-    BuildType, GameDataRoot, GamePathOptions, GameTargetDir, game_root_at,
+    BuildType, GameDataRoot, GamePathOptions, GameTargetDir, game_root_at, player_component,
 };
 use crate::ui::components::toast;
 use gpui::{Context, SharedString};
 use std::{
     cell::OnceCell,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
 };
@@ -113,15 +113,6 @@ impl Sheet {
         }
         rows
     }
-}
-
-// The directory picker supplies an actual component of Users/, not a display
-// name or a path. Never let a stale/invalid choice become an all-users query.
-fn player_component(id: &str) -> bool {
-    !id.contains(['/', '\\', ':'])
-        && !id.ends_with([' ', '.'])
-        && !id.eq_ignore_ascii_case("public")
-        && matches!(Path::new(id).components().next(), Some(Component::Normal(part)) if part == std::ffi::OsStr::new(id))
 }
 
 // Only read the data-location fields. The settings loader may migrate/write

@@ -2,6 +2,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::env;
+#[cfg(target_os = "linux")]
+mod wine;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -20,6 +22,27 @@ pub enum Edition {
     Preview,
     Education,        // 预留
     EducationPreview, // 预留
+}
+
+impl Edition {
+    pub(crate) fn data_folder(self) -> &'static str {
+        match self {
+            Self::Release => "Minecraft Bedrock",
+            Self::Preview => "Minecraft Bedrock Preview",
+            Self::Education => "Minecraft Education Edition",
+            Self::EducationPreview => "Minecraft Education Edition Preview",
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn prime_wine_folders(instance: &str) {
+    wine::folders(&compatibility_prefix_dir(instance).join("pfx"));
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn wine_roaming_directory(prefix: &Path) -> Option<PathBuf> {
+    wine::folders(prefix).roaming
 }
 
 /// 标准化的请求参数结构
@@ -81,6 +104,13 @@ impl GameTargetDir {
 
 pub fn com_mojang_dir(root: &Path) -> PathBuf {
     root.join("games").join("com.mojang")
+}
+
+pub(crate) fn player_component(id: &str) -> bool {
+    !id.contains(['/', '\\', ':'])
+        && !id.ends_with([' ', '.'])
+        && !id.eq_ignore_ascii_case("public")
+        && matches!(Path::new(id).components().next(), Some(std::path::Component::Normal(part)) if part == std::ffi::OsStr::new(id))
 }
 
 pub fn user_com_mojang_dir(root: &Path, user_id: &str) -> PathBuf {
@@ -287,11 +317,11 @@ pub fn normalize_game_path_options(options: &GamePathOptions) -> GamePathOptions
 /// 获取游戏的根目录，并以磁盘上的实例配置为准。
 ///
 /// 会在解析前重新读取实例 `config.json`，`options.enable_isolation` 可能被覆盖。
-/// 不能读取磁盘的调用方（渲染、输入）应使用 [`game_root`] 并自行提供已解析的隔离标记。
+/// 渲染、输入回调应使用在后台预读的实例根目录。
 ///
 /// UWP: .../LocalState
-/// GDK: .../Users/<uid> (如果不传uid，返回上一级 Users)
-/// Linux GDK: .../prefixes/<ver>/pfx/drive_c/users/steamuser/AppData/Roaming/...
+/// GDK: edition root (the parent of Users); select a player only when resolving content.
+/// Linux: use the instance prefix’s active Windows shell folders, not the Unix account or a fixed Proton username.
 /// Isolation: .../versions/<ver>/Minecraft Bedrock/...
 pub fn resolve_game_root(options: &GamePathOptions) -> Option<PathBuf> {
     let instance = crate::core::version::locations::directory(&options.version_name);
@@ -318,45 +348,42 @@ pub(crate) fn game_root_at(
         return redirected_data_directory(instance_directory, custom_directory);
     }
 
-    // === 系统模式 ===
-    match options.build_type {
-        BuildType::Uwp => {
-            let local_appdata = env::var("LOCALAPPDATA").ok()?;
-            let base = PathBuf::from(local_appdata).join("Packages");
-            let package_name = match options.edition {
+    #[cfg(target_os = "linux")]
+    let appdata = {
+        let prefix = compatibility_prefix_dir(&options.version_name).join("pfx");
+        let folders = wine::folders(&prefix);
+        match options.build_type {
+            BuildType::Gdk => folders.roaming,
+            BuildType::Uwp => folders.local,
+        }?
+    };
+    #[cfg(not(target_os = "linux"))]
+    let appdata = PathBuf::from(env::var_os(match options.build_type {
+        BuildType::Gdk => "APPDATA",
+        BuildType::Uwp => "LOCALAPPDATA",
+    })?);
+    Some(system_data_directory(
+        &appdata,
+        options.build_type,
+        options.edition,
+    ))
+}
+
+// Wine and native Windows only differ in how AppData is obtained.
+fn system_data_directory(appdata: &Path, build_type: BuildType, edition: Edition) -> PathBuf {
+    match build_type {
+        BuildType::Gdk => appdata.join(edition.data_folder()),
+        BuildType::Uwp => appdata
+            .join("Packages")
+            .join(match edition {
                 Edition::Release => "Microsoft.MinecraftUWP_8wekyb3d8bbwe",
                 Edition::Preview => "Microsoft.MinecraftWindowsBeta_8wekyb3d8bbwe",
                 Edition::Education => "Microsoft.MinecraftEducationEdition_8wekyb3d8bbwe",
                 Edition::EducationPreview => {
                     "Microsoft.MinecraftEducationEditionBeta_8wekyb3d8bbwe"
                 }
-            };
-            Some(base.join(package_name).join("LocalState"))
-        }
-        BuildType::Gdk => {
-            #[cfg(target_os = "linux")]
-            let base = compatibility_prefix_dir(&options.version_name)
-                .join("pfx")
-                .join("drive_c")
-                .join("users")
-                .join("steamuser")
-                .join("AppData")
-                .join("Roaming");
-
-            #[cfg(not(target_os = "linux"))]
-            let appdata = env::var("APPDATA").ok()?;
-
-            #[cfg(not(target_os = "linux"))]
-            let base = PathBuf::from(appdata);
-
-            let folder = match options.edition {
-                Edition::Release => "Minecraft Bedrock",
-                Edition::Preview => "Minecraft Bedrock Preview",
-                Edition::Education => "Minecraft Education Edition",
-                Edition::EducationPreview => "Minecraft Education Edition Preview",
-            };
-            Some(base.join(folder))
-        }
+            })
+            .join("LocalState"),
     }
 }
 
@@ -404,6 +431,9 @@ fn scan_target_dirs(
 
             // 1. 如果指定了 user_id，优先检查该用户
             if let Some(uid) = user {
+                if !player_component(uid) {
+                    return Vec::new();
+                }
                 let p = users_base
                     .join(uid)
                     .join("games")
@@ -427,6 +457,11 @@ fn scan_target_dirs(
                 // 2. 如果没指定 user_id，扫描所有用户 (包括 Shared)
                 if let Ok(entries) = std::fs::read_dir(&users_base) {
                     for entry in entries.flatten() {
+                        if !entry.file_type().is_ok_and(|t| t.is_dir())
+                            || !entry.file_name().to_str().is_some_and(player_component)
+                        {
+                            continue;
+                        }
                         let p = entry
                             .path()
                             .join("games")
@@ -452,61 +487,49 @@ pub fn resolve_target_parent(
 ) -> Option<PathBuf> {
     let root = resolve_game_root(options)?;
 
-    match options.build_type {
-        BuildType::Uwp => Some(com_mojang_dir(&root).join(target_dir_name)),
-        BuildType::Gdk => {
-            let users_base = root.join("Users");
+    target_parent_at(&root, options, target_dir_name, is_shared_preferred)
+}
 
-            // 优先检查 Shared
-            if is_shared_preferred {
-                let shared = users_base
-                    .join("Shared")
-                    .join("games")
-                    .join("com.mojang")
-                    .join(target_dir_name);
-                // 如果 Shared 存在或我们打算往里写，返回它
-                // 这里简单判断，如果是删除操作，外面会检查 exists
-                return Some(shared);
-            }
-            if options.allow_shared_fallback {
-                return Some(
-                    users_base
-                        .join("Shared")
-                        .join("games")
-                        .join("com.mojang")
-                        .join(target_dir_name),
-                );
-            }
-
-            // 指定用户
-            if let Some(uid) = &options.user_id {
-                return Some(
-                    users_base
-                        .join(uid)
-                        .join("games")
-                        .join("com.mojang")
-                        .join(target_dir_name),
-                );
-            }
-
-            // 没指定用户时，回退到第一个非 Shared 的用户目录（避免导入失败）
-            if let Ok(entries) = std::fs::read_dir(&users_base) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.is_dir() {
-                        let name = path.file_name().unwrap_or_default().to_string_lossy();
-                        if name != "Shared" {
-                            return Some(
-                                path.join("games").join("com.mojang").join(target_dir_name),
-                            );
-                        }
-                    }
-                }
-            }
-
-            None
-        }
+fn target_parent_at(
+    root: &Path,
+    options: &GamePathOptions,
+    target: &str,
+    prefer_shared: bool,
+) -> Option<PathBuf> {
+    if options.build_type == BuildType::Uwp {
+        return Some(com_mojang_dir(root).join(target));
     }
+    let user = options.user_id.as_deref();
+    if user.is_some_and(|uid| !player_component(uid)) {
+        return None;
+    }
+    let shared = || user_com_mojang_dir(root, "Shared").join(target);
+    if prefer_shared {
+        return Some(shared());
+    }
+    if let Some(uid) = user {
+        return Some(user_com_mojang_dir(root, uid).join(target));
+    }
+    if options.allow_shared_fallback {
+        return Some(shared());
+    }
+
+    // A single local player is unambiguous. When two players exist, directory
+    // enumeration order is not evidence of ownership for an import or deletion.
+    let mut players = fs::read_dir(root.join("Users"))
+        .ok()?
+        .flatten()
+        .filter(|e| {
+            e.file_type().is_ok_and(|t| t.is_dir())
+                && e.file_name()
+                    .to_str()
+                    .is_some_and(|id| player_component(id) && !id.eq_ignore_ascii_case("shared"))
+        });
+    let player = players.next()?;
+    if players.next().is_some() {
+        return None;
+    }
+    Some(com_mojang_dir(&player.path()).join(target))
 }
 
 #[cfg(test)]
@@ -521,6 +544,44 @@ mod tests {
         assert_eq!(GameTargetDir::SkinPacks.name(), "skin_packs");
         assert_eq!(GameTargetDir::Screenshots.name(), "Screenshots");
         assert_eq!(GameTargetDir::MinecraftPe.name(), "minecraftpe");
+    }
+
+    #[test]
+    fn gdk_private_writes_never_guess_between_accounts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let mut options = GamePathOptions {
+            build_type: BuildType::Gdk,
+            edition: Edition::Release,
+            version_name: "test".into(),
+            enable_isolation: true,
+            user_id: None,
+            allow_shared_fallback: false,
+        };
+        let target = GameTargetDir::MinecraftWorlds.name();
+        let player = |id| user_com_mojang_dir(root, id).join(target);
+        for id in ["Public", "Shared", "1001"] {
+            fs::create_dir_all(player(id)).unwrap();
+        }
+        assert_eq!(
+            target_parent_at(root, &options, target, false),
+            Some(player("1001"))
+        );
+        fs::create_dir_all(player("1002")).unwrap();
+        assert_eq!(target_parent_at(root, &options, target, false), None);
+        options.allow_shared_fallback = true;
+        assert_eq!(
+            target_parent_at(root, &options, target, false),
+            Some(player("Shared"))
+        );
+        options.user_id = Some("1002".into());
+        assert_eq!(
+            target_parent_at(root, &options, target, false),
+            Some(player("1002"))
+        );
+        options.user_id = Some("Public".into());
+        assert_eq!(target_parent_at(root, &options, target, true), None);
+        assert!(scan_target_dirs(root, BuildType::Gdk, Some("Public"), target).is_empty());
     }
 
     #[test]
@@ -597,28 +658,6 @@ mod tests {
         assert_eq!(
             compatibility_prefix_dir(".."),
             crate::utils::file_ops::prefixes_dir().join("default")
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn linux_gdk_root_uses_version_proton_prefix() {
-        let options = GamePathOptions {
-            build_type: BuildType::Gdk,
-            edition: Edition::Preview,
-            version_name: "26.50.20".to_string(),
-            enable_isolation: false,
-            user_id: None,
-            allow_shared_fallback: false,
-        };
-
-        assert_eq!(
-            resolve_game_root(&options),
-            Some(
-                crate::utils::file_ops::prefixes_dir()
-                    .join("26.50.20")
-                    .join("pfx/drive_c/users/steamuser/AppData/Roaming/Minecraft Bedrock Preview")
-            )
         );
     }
 

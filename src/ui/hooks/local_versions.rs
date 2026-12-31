@@ -545,6 +545,12 @@ fn version_options(version: &LaunchVersionEntry, enable_isolation: bool) -> Game
 fn build_version_runtime(version: &LaunchVersionEntry) -> VersionRuntime {
     let (isolated, custom) =
         read_data_redirection(Path::new(version.path.as_ref())).unwrap_or_default();
+    // The settings UI can switch an isolated instance to its system directory.
+    // Resolve Wine's Windows profile on this version-scan worker, never on click.
+    #[cfg(target_os = "linux")]
+    if isolated {
+        crate::core::minecraft::paths::prime_wine_folders(version.folder.as_ref());
+    }
     runtime_with_isolation(version, isolated, custom.as_deref())
 }
 

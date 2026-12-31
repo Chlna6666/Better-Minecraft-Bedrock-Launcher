@@ -2,11 +2,11 @@ use super::{
     BLOADER_LEGACY_ORIGINAL_DEBUG_CONSOLE_KEY, BLOADER_LEGACY_STDIO_WORKAROUND_KEY,
     BLOADER_PROCESS_CAPTURE_BLOCKER_MARKER, BLOADER_PROCESS_CAPTURE_DIRECTORY,
     BLOADER_PROCESS_STDOUT_CAPTURE_NAME, LaunchRequest, classify_runner_failure,
-    configure_stdout_capture_blocker, install_roundmcdev_bloader_mod, normalize_runner_output_line,
-    prefix_requires_backup, proton_game_input_is_ready, proton_wine_prefix_path,
-    remove_legacy_roundmcdev_preload, request_uses_preview_data, roundmcdev_prefix_is_ready,
-    runner_supports_managed_xuser, sanitize_instance_folder_name, wine_z_path,
-    winegdk_prerequisites_present,
+    configure_bloader_data_directory, configure_stdout_capture_blocker,
+    install_roundmcdev_bloader_mod, normalize_runner_output_line, prefix_requires_backup,
+    proton_game_input_is_ready, proton_wine_prefix_path, remove_legacy_roundmcdev_preload,
+    request_uses_preview_data, roundmcdev_prefix_is_ready, runner_supports_managed_xuser,
+    sanitize_instance_folder_name, wine_z_path, winegdk_prerequisites_present,
 };
 use crate::core::linux_runtime::RunnerKind;
 use std::path::{Path, PathBuf};
@@ -44,6 +44,113 @@ fn absolute_linux_path_is_converted_to_wine_z_drive() {
 #[test]
 fn relative_path_is_rejected_for_wine_z_drive() {
     assert!(wine_z_path(Path::new("GameInputRedist.msi")).is_err());
+}
+
+#[test]
+fn wine_z_drive_root_is_absolute() {
+    assert_eq!(wine_z_path(Path::new("/")).unwrap(), r"Z:\");
+}
+
+#[test]
+fn bloader_data_directory_tracks_instance_and_custom_settings() {
+    use crate::core::version::settings::{VersionConfig, read_json_object};
+    use serde_json::json;
+
+    let sandbox = tempfile::tempdir().unwrap();
+    let instance = sandbox.path().join("instance");
+    let game_directory = instance.join("Content");
+    std::fs::create_dir_all(&game_directory).unwrap();
+    let root = instance.join("Minecraft Bedrock");
+    let world = root.join("Users/123/games/com.mojang/minecraftWorlds/World");
+    std::fs::create_dir_all(&world).unwrap();
+    let level = world.join("level.dat");
+    std::fs::write(&level, b"world").unwrap();
+
+    let custom = sandbox.path().join("自定义 数据");
+    let config_path = game_directory.join("config.json");
+    std::fs::write(
+        &config_path,
+        json!({
+            "redirection_root": "stale",
+            "enable_redirection": true,
+            "game_data_directory": custom,
+            "other_setting": {"preserved": true}
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut settings = VersionConfig {
+        enable_redirection: true,
+        ..Default::default()
+    };
+    for (enabled, directory, expected) in [
+        (true, None, Some(root)),
+        (true, Some(custom.clone()), Some(custom.clone())),
+        (false, Some(custom.clone()), None),
+    ] {
+        settings.enable_redirection = enabled;
+        settings.game_data_directory = directory;
+        configure_bloader_data_directory(&instance, &game_directory, &settings).unwrap();
+        let config = read_json_object(&config_path).unwrap();
+        assert_eq!(config["enable_redirection"], json!(enabled));
+        let expected_path = expected
+            .as_deref()
+            .map(|path| wine_z_path(path).unwrap().into_string().unwrap())
+            .unwrap_or_default();
+        assert_eq!(config["redirection_root"], json!(expected_path));
+        assert_eq!(config["game_data_directory"], json!(custom));
+        assert_eq!(config["other_setting"], json!({"preserved": true}));
+        if let Some(path) = expected {
+            assert!(path.is_dir());
+        }
+        assert_eq!(std::fs::read(&level).unwrap(), b"world");
+    }
+}
+
+#[test]
+fn bloader_data_directory_rejects_unrepresentable_paths_without_config_changes() {
+    use crate::core::version::settings::VersionConfig;
+
+    let sandbox = tempfile::tempdir().unwrap();
+    let instance = sandbox.path();
+    let config_path = instance.join("config.json");
+    let original = br#"{"enable_redirection":true,"redirection_root":"old","other_setting":123}"#;
+    std::fs::write(&config_path, original).unwrap();
+    for invalid in [
+        PathBuf::from("relative"),
+        instance.join("../unsafe"),
+        instance.join(r"folder\name"),
+    ] {
+        let settings = VersionConfig {
+            enable_redirection: true,
+            game_data_directory: Some(invalid),
+            ..Default::default()
+        };
+        assert!(configure_bloader_data_directory(instance, instance, &settings).is_err());
+        assert_eq!(std::fs::read(&config_path).unwrap(), original);
+    }
+}
+
+#[test]
+fn bloader_data_directory_creates_loader_config_for_fresh_instance() {
+    use crate::core::version::settings::{VersionConfig, read_json_object};
+
+    let sandbox = tempfile::tempdir().unwrap();
+    let instance = sandbox.path();
+    let settings = VersionConfig {
+        enable_redirection: true,
+        ..Default::default()
+    };
+    configure_bloader_data_directory(instance, instance, &settings).unwrap();
+    let root = instance.join("Minecraft Bedrock");
+    assert!(root.is_dir());
+    let config = read_json_object(&instance.join("config.json")).unwrap();
+    assert_eq!(config["enable_redirection"], true);
+    assert_eq!(
+        config["redirection_root"],
+        wine_z_path(&root).unwrap().into_string().unwrap()
+    );
 }
 
 #[test]

@@ -63,7 +63,13 @@ struct ModManifest {
 pub async fn load_version_config(folder_name: String) -> Result<VersionConfig, String> {
     blocking::run(
         BlockingTaskOptions::hidden("读取版本配置"),
-        move || read_version_config(&folder_name),
+        move || {
+            // A user can open the library before the initial catalog prewarm finishes.
+            // Publish this prefix's known folders before the UI applies its config snapshot.
+            #[cfg(target_os = "linux")]
+            crate::core::minecraft::paths::prime_wine_folders(&folder_name);
+            read_version_config(&folder_name)
+        },
     )
     .await
 }
