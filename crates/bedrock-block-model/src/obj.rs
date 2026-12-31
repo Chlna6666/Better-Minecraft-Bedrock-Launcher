@@ -472,6 +472,25 @@ impl ObjTextureResolver {
         I: IntoIterator<Item = P>,
         P: AsRef<Path>,
     {
+        Self::open_pack_roots(pack_roots, texture_directory_name, true)
+    }
+
+    /// Opens the texture indexes without parsing block geometries or generating meshes.
+    /// For inventory grids, atlas lookups and simple block-face lookups are sufficient.
+    #[must_use]
+    pub fn for_item_icons<I, P>(pack_roots: I) -> Self
+    where
+        I: IntoIterator<Item = P>,
+        P: AsRef<Path>,
+    {
+        Self::open_pack_roots(pack_roots, "textures", false)
+    }
+
+    fn open_pack_roots<I, P>(pack_roots: I, texture_directory_name: &str, load_geometry: bool) -> Self
+    where
+        I: IntoIterator<Item = P>,
+        P: AsRef<Path>,
+    {
         let mut unique_pack_roots = Vec::new();
         for pack_root in pack_roots {
             let pack_root = pack_root.as_ref().to_path_buf();
@@ -496,9 +515,11 @@ impl ObjTextureResolver {
                 if is_base_vanilla_root(root) != base_pass {
                     continue;
                 }
-                match PackResources::open(root) {
+                let indexed = if load_geometry { PackResources::open(root) }
+                    else { PackResources::open_for_icons(root) };
+                match indexed {
                     Ok(resources) => {
-                        if let Err(error) = models.merge_resources(&resources) {
+                        if load_geometry && let Err(error) = models.merge_resources(&resources) {
                             model_errors.push(error.to_string());
                         }
                         match ObjResourcePack::load(root.clone(), resources) {
@@ -763,6 +784,17 @@ impl ObjTextureResolver {
         Some(pack.resolved_texture(&self.texture_directory_name, source_path))
     }
 
+    /// An explicit inventory-only face from blocks.json, if provided by the active pack.
+    /// World and export renderers must continue to use the ordinary block face.
+    #[must_use]
+    pub fn carried_texture(&self, name: &str, normal: [i32; 3]) -> Option<ObjResolvedTexture> {
+        let block = canonical_block_lookup_name(name.strip_prefix("minecraft:").unwrap_or(name));
+        self.pack_lookup_order.iter().find_map(|&idx| {
+            let key = self.packs[idx].carried_texture_key(&block, normal)?;
+            self.texture(&key)
+        })
+    }
+
     /// Resolves an inventory icon from the active resource-pack stack.
     ///
     /// The embedded item-id mapping is applied first because Bedrock item ids do not always equal
@@ -785,16 +817,12 @@ impl ObjTextureResolver {
     fn item_icon_texture(&self, name: &str) -> Option<ObjResolvedTexture> {
         // Item atlas entries and their PNG payloads can live in different packs, exactly like
         // block terrain textures.
-        let mapped = self
-            .pack_lookup_order
-            .iter()
+        for path in self.pack_lookup_order.iter()
             .filter_map(|&index| self.packs[index].item_texture_key_path(name))
-            .next()
-            .map(str::to_owned);
-        if let Some(path) = mapped
-            && let Some((texture_pack, source_path)) = self.texture_path(&path)
         {
-            return Some(texture_pack.resolved_texture(&self.texture_directory_name, source_path));
+            if let Some((texture_pack, source_path)) = self.texture_path(path) {
+                return Some(texture_pack.resolved_texture(&self.texture_directory_name, source_path));
+            }
         }
         // Bedrock renamed or dropped a few item icons; keep the canonical art reachable.
         for path in item_texture_alias_paths(name) {

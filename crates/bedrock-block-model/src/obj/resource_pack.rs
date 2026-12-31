@@ -154,11 +154,19 @@ impl ObjResourcePack {
             .get(&normalize_texture_key(&texture.relative_path))
     }
 
-    pub(super) fn block_texture_key_for(&self, block: &str, normal: [i32; 3]) -> Option<String> {
-        let object = block_definition(&self.blocks, block).or_else(|| {
+    fn block_entry(&self, block: &str) -> Option<&Value> {
+        block_definition(&self.blocks, block).or_else(|| {
             let key = self.block_lookup.get(&normalize_block_lookup_key(block))?;
             self.blocks.get(key)
-        })?;
+        })
+    }
+
+    pub(super) fn carried_texture_key(&self, block: &str, normal: [i32; 3]) -> Option<String> {
+        texture_key_from_value(self.block_entry(block)?.get("carried_textures")?, normal)
+    }
+
+    pub(super) fn block_texture_key_for(&self, block: &str, normal: [i32; 3]) -> Option<String> {
+        let object = self.block_entry(block)?;
         let textures = object
             .get("textures")
             .or_else(|| object.get("texture"))

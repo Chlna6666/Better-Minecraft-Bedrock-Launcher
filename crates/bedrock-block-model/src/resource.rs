@@ -39,6 +39,28 @@ impl ResourceFile {
         self.archive.is_some()
     }
 
+    /// Reads up to a caller-defined byte limit, including loose files that grow while open.
+    ///
+    /// # Errors
+    /// Returns an error for oversized, missing or unreadable resources.
+    pub fn read_limited(&self, limit: u64) -> Result<Vec<u8>> {
+        use std::io::Read as _;
+        let too_large = || BlockModelError::Message(format!("resource exceeds {limit} bytes"));
+        if let Some((_, archive, name)) = &self.archive {
+            if archive.index().get(name).is_some_and(|entry| u64::from(entry.len()) > limit) {
+                return Err(too_large());
+            }
+            return self.read();
+        }
+        let io_error = |source| BlockModelError::Read { path: self.path.clone(), source };
+        let file = std::fs::File::open(&self.path).map_err(io_error)?;
+        if file.metadata().map_err(io_error)?.len() > limit { return Err(too_large()); }
+        let mut bytes = Vec::new();
+        file.take(limit.saturating_add(1)).read_to_end(&mut bytes).map_err(io_error)?;
+        if bytes.len() as u64 > limit { return Err(too_large()); }
+        Ok(bytes)
+    }
+
     /// Reads the original raw bytes. PNG/TGA/JSON/MCB decoding belongs to the
     /// consumer. Archive reads allocate at most 256 MiB and only this payload.
     ///
@@ -101,6 +123,15 @@ pub(crate) struct PackResources {
 
 impl PackResources {
     pub(crate) fn open(root: &Path) -> Result<Self> {
+        Self::open_scoped(root, false)
+    }
+
+    /// Inventory art never reads model definitions or unrelated entity skins.
+    pub(crate) fn open_for_icons(root: &Path) -> Result<Self> {
+        Self::open_scoped(root, true)
+    }
+
+    fn open_scoped(root: &Path, inventory: bool) -> Result<Self> {
         let mut resources = Self {
             root: root.to_owned(),
             archived: BTreeMap::new(),
@@ -113,6 +144,12 @@ impl PackResources {
             let mut loose = BTreeMap::new();
             let mut complete = true;
             let entries = WalkDir::new(root).into_iter().filter_entry(|entry| {
+                if inventory && entry.file_type().is_dir() && entry.depth() > 0 {
+                    let path = entry.path().strip_prefix(root).unwrap_or(entry.path());
+                    if !path.starts_with("textures") { return false; }
+                    if path.starts_with("textures/entity") && path != Path::new("textures/entity")
+                        && !path.starts_with("textures/entity/shulker") { return false; }
+                }
                 if entry.depth() != 1 {
                     return true;
                 }
@@ -162,7 +199,13 @@ impl PackResources {
                     .map_err(|error| BlockModelError::Message(error.to_string()))?;
                 // This consumer only needs block models and textures; sounds,
                 // particles and UI archives are independent format consumers.
-                if relevant_archive(relative) {
+                let relevant = if inventory {
+                    (relative == Path::new("textures.brarchive") || relative.starts_with("textures"))
+                        && (!relative.starts_with("textures/entity")
+                            || relative == Path::new("textures/entity/shulker.brarchive")
+                            || relative.starts_with("textures/entity/shulker"))
+                } else { relevant_archive(relative) };
+                if relevant {
                     resources.add_archive(path, relative)?;
                 }
             }
