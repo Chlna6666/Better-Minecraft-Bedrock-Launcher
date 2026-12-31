@@ -277,11 +277,23 @@ struct PlayerItemDrag {
     texture: Option<Arc<Path>>,
     count: i32,
     position: Point<Pixels>,
+    label_width: Pixels,
 }
 
 impl PlayerItemDrag {
-    fn at(mut self, position: Point<Pixels>) -> Self {
+    fn at(mut self, position: Point<Pixels>, window: &Window) -> Self {
         self.position = position;
+        // The overlay is a min-content root. A max-width on an absolutely positioned
+        // child of the icon is not a width, and can shrink an identifier to one glyph.
+        // Imported/modded records can contain line breaks. Normalize the presentation
+        // only; the identifier used for the drop is never modified.
+        if self.label.contains(['\r', '\n']) {
+            self.label = self.label.replace(['\r', '\n'], " ").into();
+        }
+        let text = window.text_system().shape_line(
+            self.label.clone(), px(11.), &[window.text_style().to_run(self.label.len())], None,
+        );
+        self.label_width = (text.width.ceil() + px(16.)).clamp(px(40.), px(220.));
         self
     }
 }
@@ -290,12 +302,21 @@ impl Render for PlayerItemDrag {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = cx.global::<ThemeState>().colors(window.animation_time());
         let size = 48.0;
+        // Keep the ghost centered on the pointer. Signed offsets work even if the grab
+        // started at the edge of a slot; negative padding does not.
+        let left = self.position.x - px(size * 0.5);
+        let top = self.position.y - px(size * 0.5);
+        let label_on_left =
+            window.mouse_position().x + px(size * 0.5 + 6.) + self.label_width > window.viewport_size().width;
         div()
-            .pl(self.position.x - px(size * 0.5))
-            .pt(self.position.y - px(size * 0.5))
+            .relative()
+            .w(px(size))
+            .h(px(size))
             .child(
                 div()
-                    .relative()
+                    .absolute()
+                    .left(left)
+                    .top(top)
                     .w(px(size))
                     .h(px(size))
                     .flex()
@@ -326,18 +347,18 @@ impl Render for PlayerItemDrag {
                     .child(
                         div()
                             .absolute()
-                            .left(px(size + 6.0))
-                            .top(px(12.0))
-                            .max_w(px(180.0))
-                            .overflow_hidden()
-                            .px(px(6.0))
+                            .left(if label_on_left { -self.label_width - px(6.) } else { px(size + 6.) })
+                            .top(px(14.0))
+                            .w(self.label_width)
+                            .truncate()
+                            .px(px(8.0))
                             .py(px(3.0))
                             .rounded(px(4.0))
                             .bg(Hsla {
                                 a: 0.92,
                                 ..c.paper
                             })
-                            .text_size(px(10.0))
+                            .text_size(px(11.0))
                             .text_color(c.text_primary)
                             .child(self.label.clone()),
                     ),
@@ -899,6 +920,7 @@ impl View {
                 texture: texture.clone(),
                 count,
                 position: Point::default(),
+                label_width: Pixels::ZERO,
             }
         });
         let icon_size = (metrics.slot_size * 0.72).clamp(20.0, 38.0);
@@ -908,6 +930,8 @@ impl View {
             PlayerInventoryKind::Offhand => 2,
             PlayerInventoryKind::EnderChest => 3,
         };
+        let owner = cx.weak_entity();
+        let drop_accent = colors.accent;
         let slot_element_id = kind_index
             .saturating_mul(256)
             .saturating_add(usize::try_from(slot.max(0)).unwrap_or_default());
@@ -984,9 +1008,16 @@ impl View {
             })
             .when_some(drag_payload, |this, drag| {
                 this.cursor_move()
-                    .on_drag(drag, |info: &PlayerItemDrag, position, _window, cx| {
-                        cx.new(|_| info.clone().at(position))
+                    .on_drag(drag, move |info: &PlayerItemDrag, position, window, cx| {
+                        // Holding a stationary slot toggles multi-select; a drag is not a hold.
+                        if let Some(view) = owner.upgrade() {
+                            view.update(cx, |view, _| view.player_workspace.pressed_item = None);
+                        }
+                        cx.new(|_| info.clone().at(position, window))
                     })
+            })
+            .drag_over::<PlayerItemDrag>(move |style, _, _, _| {
+                style.border_color(drop_accent).bg(drop_accent.alpha(0.12))
             })
             .on_drop(cx.listener(
                 move |this, drag: &PlayerItemDrag, _window, cx| match &drag.origin {
@@ -1011,8 +1042,8 @@ impl View {
             )
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(move |this, _event, _window, cx| {
-                    this.end_player_item_press(selection, cx)
+                cx.listener(move |this, _event, _window, _cx| {
+                    this.end_player_item_press(selection)
                 }),
             )
             .on_mouse_down(
@@ -1074,6 +1105,7 @@ impl View {
                                 texture: Some(texture.clone()),
                                 count: 1,
                                 position: Point::default(),
+                                label_width: Pixels::ZERO,
                             };
                             div()
                                 .id(("player-quick-catalog", index))
@@ -1086,11 +1118,10 @@ impl View {
                                 .items_center()
                                 .justify_center()
                                 .child(img(texture).w(px(32.0)).h(px(32.0)))
-                                .on_drag(drag, |info: &PlayerItemDrag, position, _window, cx| {
-                                    cx.new(|_| info.clone().at(position))
+                                .on_drag(drag, |info: &PlayerItemDrag, position, window, cx| {
+                                    cx.new(|_| info.clone().at(position, window))
                                 })
-                                .on_mouse_up(
-                                    MouseButton::Left,
+                                .on_click(
                                     cx.listener(move |this, _event, _window, cx| {
                                         this.replace_selected_item(&click_id, cx)
                                     }),
@@ -1168,12 +1199,11 @@ impl View {
         .detach();
     }
 
-    fn end_player_item_press(&mut self, selection: PlayerItemSelection, cx: &mut Context<Self>) {
+    fn end_player_item_press(&mut self, selection: PlayerItemSelection) {
         if self.player_workspace.pressed_item == Some(selection) {
             self.player_workspace.pressed_item = None;
             self.player_workspace.press_generation =
                 self.player_workspace.press_generation.saturating_add(1);
-            cx.notify();
         }
     }
 
@@ -3078,7 +3108,27 @@ pub(super) fn stable_middle_ellipsis(value: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod responsive_inventory_layout_tests {
-    use super::metrics_for_width;
+    use super::{metrics_for_width, PlayerItemDrag, PlayerItemDragOrigin};
+    use gpui::{Point, Pixels, SharedString, px};
+
+    #[gpui::test]
+    fn drag_label_uses_real_single_line_width_and_caps_long_ids(cx: &mut gpui::TestAppContext) {
+        let visual = cx.add_empty_window();
+        visual.update(|window, _| {
+            let label = |text: &str| PlayerItemDrag {
+                origin: PlayerItemDragOrigin::Catalog(text.to_string()),
+                label: SharedString::from(text.to_string()), count: 1, texture: None,
+                position: Point::default(), label_width: Pixels::ZERO,
+            }.at(Point::default(), window);
+            let stone = label("minecraft:stone");
+            assert!(stone.label_width > px(48.), "text should not be constrained by the icon");
+            let long = label(&"example:长标识符".repeat(64));
+            assert_eq!(long.label_width, px(220.));
+            let imported = label("pack:a\nb");
+            assert_eq!(imported.label.as_ref(), "pack:a b");
+            assert!(matches!(imported.origin, PlayerItemDragOrigin::Catalog(id) if id == "pack:a\nb"));
+        });
+    }
 
     #[::core::prelude::v1::test]
     fn nine_slot_grid_never_exceeds_available_center_width() {
