@@ -84,7 +84,11 @@ impl Sheet {
                         first: rows.is_empty(),
                         label: label.clone(),
                         glyph,
-                        detail: dir.detail.clone().into(),
+                        detail: if dirs.len() == 1 {
+                            key.into()
+                        } else {
+                            dir.detail.clone().into()
+                        },
                         tooltip: dir.path.display().to_string().into(),
                         path: Some(dir.path.clone()),
                     });

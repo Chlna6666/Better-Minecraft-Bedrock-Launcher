@@ -227,7 +227,7 @@ fn clicking_each_location_requests_its_native_folder_without_changing_tabs(
         cx.default_global::<toast::ToastState>();
         cx.default_global::<DropdownOverlayState>();
     });
-    let (_, visual) = cx.add_window_view(|_, cx| {
+    let (probe, visual) = cx.add_window_view(|_, cx| {
         let view = cx.new(ManagePageView::new);
         view.update(cx, |v, cx| {
             v.last_selected_instance_revision =
@@ -242,6 +242,18 @@ fn clicking_each_location_requests_its_native_folder_without_changing_tabs(
     });
     visual.simulate_resize(size(px(1069.), px(660.)));
     visual.run_until_parked();
+    visual.update(|_, cx| {
+        let view = probe.read(cx).view.read(cx);
+        let Some(InstanceMenu::Locations(sheet)) = &view.instance_menu else {
+            panic!("expected the file locations sheet");
+        };
+        let rows = sheet.rows();
+        assert_eq!(rows.len(), names.len());
+        for ((row, name), destination) in rows.iter().zip(names).zip(&expected) {
+            assert_eq!(row.detail.as_ref(), name);
+            assert_eq!(row.tooltip.as_ref(), destination.as_str());
+        }
+    });
     for key in [
         "instance-location-minecraftWorlds-0",
         "instance-location-resource_packs-0",

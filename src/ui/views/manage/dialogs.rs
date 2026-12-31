@@ -1104,7 +1104,7 @@ fn instance_locations(
             .when(!enabled, |row| row.opacity(0.60))
             .when_some(row.path, |row, path| {
                 let owner = weak.clone();
-                row.child(themed_icon(lucide_gpui::icon!(external_link), 14., c.text_muted).flex_none())
+                row.child(themed_icon(lucide_gpui::icon!(chevron_right), 14., c.text_muted).flex_none())
                     .on_click(move |event, _, cx| {
                         if event.standard_click() {
                             cx.stop_propagation();
