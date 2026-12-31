@@ -41,6 +41,11 @@ pub(super) fn clamp_image_index(value: f32, size: u32) -> u32 {
     value.floor().clamp(0.0, size.saturating_sub(1) as f32) as u32
 }
 
+/// Applies one authored Bedrock rotation to a point around a pivot.
+///
+/// Authored angles use Bedrock's handedness, which is mirrored against this renderer's
+/// right-handed X/Y axes: a file's positive X pitches an up-pointing bone forward, and the
+/// sign flip matches Blockbench's exporter (`rotation[0] *= -1; rotation[1] *= -1`; Z is kept).
 pub(super) fn rotate_point_around(
     point: [f32; 3],
     pivot: [f32; 3],
@@ -51,8 +56,8 @@ pub(super) fn rotate_point_around(
 
 pub(super) fn rotate_vector(vector: [f32; 3], rotation: [f32; 3]) -> [f32; 3] {
     let [x, y, z] = rotation.map(f32::to_radians);
-    let vector = rotate_x(vector, x);
-    let vector = rotate_y(vector, y);
+    let vector = rotate_x(vector, -x);
+    let vector = rotate_y(vector, -y);
     rotate_z(vector, z)
 }
 
@@ -103,7 +108,7 @@ pub(super) fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 
-/// Axis-aligned bounds of authored geometry in its own player coordinates.
+/// Axis-aligned bounds in the preview basis, before fitting its size.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct GeometryBounds {
     pub(super) min: [f32; 3],
@@ -183,7 +188,7 @@ impl ModelSpace {
         }
     }
 
-    /// Keeps authored units and only moves the model so its feet rest on the preview ground.
+    /// Keeps authored units without adding fit translation.
     pub(super) const fn authored_units() -> Self {
         Self {
             scale: 1.0,
@@ -196,7 +201,12 @@ impl ModelSpace {
     }
 
     pub(super) fn point(self, point: [f32; 3]) -> [f32; 3] {
-        add3(scale3(point, self.scale), self.translation)
+        // Bedrock's authored X points opposite the preview scene's X. Convert both
+        // positions and pivots before applying the bone rotations.
+        add3(
+            scale3([-point[0], point[1], point[2]], self.scale),
+            self.translation,
+        )
     }
 
     pub(super) fn length(self, value: f32) -> f32 {

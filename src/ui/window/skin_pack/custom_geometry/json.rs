@@ -12,18 +12,6 @@ pub(super) fn point3_array(value: Option<&Value>) -> Vec<[f32; 3]> {
         .unwrap_or_default()
 }
 
-pub(super) fn point2_array(value: Option<&Value>) -> Vec<[f32; 2]> {
-    value
-        .and_then(Value::as_array)
-        .map(|values| {
-            values
-                .iter()
-                .filter_map(|value| array2(Some(value)))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 pub(super) fn index_triplet(value: &Value) -> Option<[usize; 3]> {
     let values = value.as_array()?;
     Some([

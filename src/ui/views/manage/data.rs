@@ -831,6 +831,7 @@ fn skin_previews_from_pack(pack: &McSkinPackInfo) -> Option<Arc<[ManageSkinPrevi
                 model_label: SharedString::from(skin.model_label.clone()),
                 geometry_path: skin.geometry_path.clone().map(SharedString::from),
                 geometry_identifier: skin.geometry_identifier.clone().map(SharedString::from),
+                base_pose_animation: skin.base_pose_animation.clone().map(SharedString::from),
             })
         })
         .collect::<Vec<_>>();

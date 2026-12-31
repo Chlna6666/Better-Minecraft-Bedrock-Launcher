@@ -39,6 +39,7 @@ impl ManagePageView {
                         preview_path: skin.preview_path.clone(),
                         geometry_path: skin.geometry_path.clone(),
                         geometry_identifier: skin.geometry_identifier.clone(),
+                        base_pose_animation: skin.base_pose_animation.clone(),
                         cape_texture_path: None,
                         cape_elytra_texture_path: None,
                     })
@@ -57,6 +58,7 @@ impl ManagePageView {
                             preview_path: asset.icon_path.clone(),
                             geometry_path: None,
                             geometry_identifier: None,
+                            base_pose_animation: None,
                             cape_texture_path: None,
                             cape_elytra_texture_path: None,
                         }]
@@ -69,6 +71,7 @@ impl ManagePageView {
 
         self.open_appearance_preview(
             crate::ui::window::skin_pack::SkinPreviewWindowInit {
+                instance_path: cx.global::<ManagePageState>().selected().map(|v| v.path.clone()),
                 title: asset.display_name,
                 skins: Arc::from(skins.into_boxed_slice()),
                 selected_index: 0,
@@ -98,12 +101,14 @@ impl ManagePageView {
                 preview_path: Some(cape.preview_path.clone()),
                 geometry_path: None,
                 geometry_identifier: None,
+                base_pose_animation: None,
                 cape_texture_path: Some(cape.texture_path.clone()),
                 cape_elytra_texture_path: cape.elytra_texture_path.clone(),
             })
             .collect::<Vec<_>>();
         self.open_appearance_preview(
             crate::ui::window::skin_pack::SkinPreviewWindowInit {
+                instance_path: cx.global::<ManagePageState>().selected().map(|v| v.path.clone()),
                 title: asset.display_name,
                 skins: Arc::from(skins),
                 selected_index: 0,

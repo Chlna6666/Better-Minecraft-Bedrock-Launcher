@@ -60,6 +60,7 @@ impl SkinLayerMode {
 pub(super) struct SkinPreviewGeometrySource {
     pub(super) path: String,
     pub(super) identifier: String,
+    pub(super) initial_pose: Option<crate::core::minecraft::skin_packs::pose::Rotations>,
 }
 
 /// Immutable preview resources: a retained scene view plus the skin atlas it samples.
@@ -136,7 +137,12 @@ pub(super) fn skin_player_mesh(
 
     let geometry_cache_key = geometry_source.as_ref().map_or_else(
         || "geometry=none".to_string(),
-        |geometry| format!("geometry={}|id={}", geometry.path, geometry.identifier),
+        |geometry| {
+            format!(
+                "geometry={}|id={}|pose={:?}",
+                geometry.path, geometry.identifier, geometry.initial_pose
+            )
+        },
     );
     let mannequin = cape_texture_path.and_then(|_| read_mannequin(texture_path));
     let dummy_key = mannequin.as_ref().map(|(key, _)| *key);
@@ -174,6 +180,7 @@ pub(super) fn skin_player_mesh(
             &image,
             Path::new(&geometry_source.path),
             &geometry_source.identifier,
+            geometry_source.initial_pose.as_ref(),
         )? {
         Arc::new(build_meshes(image, texture, custom_mesh)?)
     } else {
@@ -317,6 +324,7 @@ fn build_meshes(
         parts.push(CustomGeometryPartMesh {
             role: custom_part.role,
             pivot: custom_part.pivot,
+            double_sided: custom_part.double_sided,
             vertices: custom_part.vertices,
             indices: custom_part.indices,
         });
@@ -331,7 +339,17 @@ fn build_meshes(
     }
 
     let mut scene = Scene::new();
-    let material = baked_skin_material(AlphaMode::Opaque);
+    // Preserve authored alpha (translucent wings, slime, portals, etc.) rather
+    // than promoting every nonzero texel to an opaque surface. Keep opaque
+    // texels in the depth-writing pass, grouped by their culling policy.
+    let opaque = [
+        baked_skin_material(AlphaMode::Opaque, false),
+        baked_skin_material(AlphaMode::Opaque, true),
+    ];
+    let blended = [
+        baked_skin_material(AlphaMode::Blend, false),
+        baked_skin_material(AlphaMode::Blend, true),
+    ];
     let mut tracks = Vec::new();
     let mut run_tracks = Vec::new();
 
@@ -341,8 +359,24 @@ fn build_meshes(
                 role: part.role,
                 pivot: part.pivot,
             });
-        let mesh = Arc::new(build_skin_mesh(part.vertices, part.indices)?);
-        let node = insert_part_node(&mut scene, pivot, mesh_offset, mesh, &material)?;
+        let node = scene
+            .insert(
+                None,
+                Node::new().with_transform(Transform {
+                    translation: vec3(pivot),
+                    ..Transform::IDENTITY
+                }),
+            )
+            .map_err(|error| error.to_string())?;
+        let side = usize::from(part.double_sided);
+        for (alpha_mode, mesh) in split_custom_alpha(part.vertices, part.indices)? {
+            let material = if alpha_mode == AlphaMode::Blend {
+                &blended[side]
+            } else {
+                &opaque[side]
+            };
+            insert_mesh_node(&mut scene, node, mesh_offset, Arc::new(mesh), material)?;
+        }
         if swing_sign != 0.0 {
             tracks.push(skin_gait_track(node, swing_sign, 0.55)?);
             run_tracks.push(skin_gait_track(node, swing_sign, 1.0)?);
@@ -359,6 +393,56 @@ fn build_meshes(
         CUSTOM_GEOMETRY_PREVIEW_FRONT_YAW,
         true,
     )
+}
+
+fn split_custom_alpha(
+    vertices: Vec<SkinVertex>,
+    indices: Vec<u32>,
+) -> Result<Vec<(AlphaMode, Mesh)>, String> {
+    if vertices.iter().all(|v| v.color[3] >= 1.) {
+        return Ok(vec![(
+            AlphaMode::Opaque,
+            build_skin_mesh(vertices, indices)?,
+        )]);
+    }
+    if vertices.iter().all(|v| v.color[3] < 1.) {
+        return Ok(vec![(
+            AlphaMode::Blend,
+            build_skin_mesh(vertices, indices)?,
+        )]);
+    }
+    // The authored-geometry builder emits per-texel triangles whose three
+    // vertices have the same coverage. Do not copy the entire vertex stream
+    // into both materials when only a few pixels are translucent.
+    let mut solid = Vec::new();
+    let mut translucent = Vec::new();
+    for triangle in indices.chunks_exact(3) {
+        let lookup = |index: u32| {
+            vertices
+                .get(index as usize)
+                .copied()
+                .ok_or_else(|| t!("SkinPreview.error.index_out_of_range").to_string())
+        };
+        let triangle = [
+            lookup(triangle[0])?,
+            lookup(triangle[1])?,
+            lookup(triangle[2])?,
+        ];
+        let output = if triangle.iter().all(|v| v.color[3] >= 1.) {
+            &mut solid
+        } else {
+            &mut translucent
+        };
+        output.extend(triangle);
+    }
+    let mut meshes = Vec::new();
+    for (alpha, vertices) in [(AlphaMode::Opaque, solid), (AlphaMode::Blend, translucent)] {
+        if !vertices.is_empty() {
+            let count = u32::try_from(vertices.len()).map_err(|error| error.to_string())?;
+            meshes.push((alpha, build_skin_mesh(vertices, (0..count).collect())?));
+        }
+    }
+    Ok(meshes)
 }
 
 fn build_skin_player_meshes(
@@ -652,6 +736,7 @@ fn cape_motion_track(
 }
 
 /// Inserts one animated part: a pivot node plus one mesh node offset into place.
+#[cfg(test)]
 fn insert_part_node(
     scene: &mut Scene,
     pivot: [f32; 3],
@@ -763,11 +848,11 @@ fn textured_skin_material(texture: &Arc<TextureAsset>, alpha_mode: AlphaMode) ->
 }
 
 /// Material for parts whose colors were baked into the vertex stream.
-fn baked_skin_material(alpha_mode: AlphaMode) -> Arc<Material> {
+fn baked_skin_material(alpha_mode: AlphaMode, double_sided: bool) -> Arc<Material> {
     let mut material = Material::new();
     material.alpha_mode = alpha_mode;
     material.shading_model = ShadingModel::Unlit;
-    material.double_sided = true;
+    material.double_sided = double_sided;
     Arc::new(material)
 }
 

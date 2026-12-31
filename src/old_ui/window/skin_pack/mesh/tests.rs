@@ -183,6 +183,14 @@ fn cuboid_face_uvs_address_the_authored_atlas_region() {
     );
 }
 
+// These assertions inspect the whole unscaled scene. The initial placeholder camera
+// only sees the origin; the UI fits its orbit camera before preparing any draws.
+fn prepared_whole_skin(preview: &SkinPreviewMeshes) -> PreparedScene {
+    let camera =
+        skin_preview_orbit_camera(preview.bounds.unwrap(), preview.front_yaw, 0., 1.).unwrap();
+    PreparedScene::new(preview.scene_view.scene(), camera, 1.).unwrap()
+}
+
 #[test]
 fn prepared_skin_preview_binds_the_skin_texture_to_every_part() {
     let image = patterned_skin();
@@ -196,8 +204,7 @@ fn prepared_skin_preview_binds_the_skin_texture_to_every_part() {
         CapePreviewMode::Cape,
     )
     .expect("extruded skin preview should build");
-    let prepared = PreparedScene::new(preview.scene_view.scene(), preview.scene_view.camera(), 1.0)
-        .expect("preview scene should prepare");
+    let prepared = prepared_whole_skin(&preview);
 
     assert_eq!(prepared.draws.len(), 12);
     let mut opaque = 0;
@@ -245,18 +252,8 @@ fn layered_and_flat_modes_use_the_authored_layer_alpha() {
     )
     .expect("extruded skin preview should build");
 
-    let flat_draws = PreparedScene::new(flat.scene_view.scene(), flat.scene_view.camera(), 1.0)
-        .expect("flat scene should prepare")
-        .draws
-        .len();
-    let extruded_draws = PreparedScene::new(
-        extruded.scene_view.scene(),
-        extruded.scene_view.camera(),
-        1.0,
-    )
-    .expect("extruded scene should prepare")
-    .draws
-    .len();
+    let flat_draws = prepared_whole_skin(&flat).draws.len();
+    let extruded_draws = prepared_whole_skin(&extruded).draws.len();
 
     // Six parts: one pivot node each. The overlay shares its part's pivot, so extruded mode adds
     // one mesh node per part instead of another pivot.
@@ -279,8 +276,7 @@ fn prepared_skin_preview_geometry_stays_small() {
         CapePreviewMode::Cape,
     )
     .expect("extruded skin preview should build");
-    let prepared = PreparedScene::new(preview.scene_view.scene(), preview.scene_view.camera(), 1.0)
-        .expect("preview scene should prepare");
+    let prepared = prepared_whole_skin(&preview);
 
     let triangles = prepared
         .draws
@@ -289,8 +285,8 @@ fn prepared_skin_preview_geometry_stays_small() {
         .sum::<usize>();
     assert_eq!(
         triangles,
-        12 * 6,
-        "a textured preview must stay at one cuboid per part",
+        12 * (6 + 6),
+        "six base cuboids and six overlay cuboids, each with twelve triangles",
     );
 }
 

@@ -6,12 +6,12 @@ mod triangle;
 use self::triangle::tessellate;
 use super::super::color::shade_layer_edge_color;
 use super::super::geometry::{FaceGrid, QuadEdgeMask, push_quad_with_edges};
-use super::json::{index_triplet, point2_array, point3_array};
+use super::json::{array2, array3, index_triplet};
 use super::math::normalize;
 use super::uv::texture_grid_count;
 use super::{
     BonePoses, CustomGeometryPartBuilder, TextureSpace, ensure_capacity, sample_uv_color,
-    transform_normal_for_bone, transform_point_for_bone,
+    transform_geometry_point_for_bone, transform_normal_for_bone,
 };
 
 const MAX_POLYGONS: usize = 100_000;
@@ -34,27 +34,87 @@ pub(super) fn push_poly_mesh(
     poly_mesh: &Value,
     builder: &mut CustomGeometryPartBuilder,
 ) -> Result<(), String> {
-    let Some(polys) = poly_mesh.get("polys").and_then(Value::as_array) else {
+    let Some(polys) = poly_mesh.get("polys") else {
         return Ok(());
     };
-    let positions = point3_array(poly_mesh.get("positions"));
-    let normals = point3_array(poly_mesh.get("normals"));
-    let uvs = point2_array(poly_mesh.get("uvs"));
+    let read3 = |key: &str| {
+        poly_mesh
+            .get(key)?
+            .as_array()?
+            .iter()
+            .map(|value| array3(Some(value)))
+            .collect::<Option<Vec<_>>>()
+    };
+    let Some(positions) = read3("positions") else {
+        return Ok(());
+    };
+    let normals = if poly_mesh.get("normals").is_some() {
+        let Some(normals) = read3("normals") else {
+            return Ok(());
+        };
+        normals
+    } else {
+        Vec::new()
+    };
+    let Some(uvs) = poly_mesh["uvs"].as_array().and_then(|values| {
+        values
+            .iter()
+            .map(|value| array2(Some(value)))
+            .collect::<Option<Vec<_>>>()
+    }) else {
+        return Ok(());
+    };
     let normalized_uvs = poly_mesh
         .get("normalized_uvs")
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
+    let stride = match polys.as_str() {
+        Some("tri_list") => Some(3),
+        Some("quad_list") => Some(4),
+        _ => None,
+    };
+    let count = if let Some(stride) = stride {
+        if positions.len() % stride != 0
+            || positions.len() != uvs.len()
+            || (!normals.is_empty() && positions.len() != normals.len())
+        {
+            return Ok(());
+        }
+        positions.len() / stride
+    } else if let Some(polys) = polys.as_array() {
+        polys.len()
+    } else {
+        return Ok(());
+    };
+    let polygon = |index: usize| -> Option<Vec<PolyMeshVertex>> {
+        if index >= count {
+            return None;
+        }
+        let refs = if let Some(stride) = stride {
+            (index * stride..(index + 1) * stride)
+                .map(|i| [i, i, i])
+                .collect::<Vec<_>>()
+        } else {
+            let values = polys.as_array()?.get(index)?.as_array()?;
+            if !(3..=4).contains(&values.len()) {
+                return None;
+            }
+            values
+                .iter()
+                .map(index_triplet)
+                .collect::<Option<Vec<_>>>()?
+        };
+        parse_polygon_vertices(&refs, &positions, &normals, &uvs, bone_name, poses)
+    };
     let mut index = 0;
-    while index < polys.len() {
+    while index < count {
         builder.polygon_count = builder.polygon_count.saturating_add(1);
         if builder.polygon_count > MAX_POLYGONS {
             return Err(t!("SkinPreview.error.geometry_too_many_faces").to_string());
         }
 
-        let Some(polygon_vertices) =
-            parse_polygon_vertices(&polys[index], &positions, &normals, &uvs, bone_name, poses)
-        else {
+        let Some(polygon_vertices) = polygon(index) else {
             index += 1;
             continue;
         };
@@ -69,9 +129,7 @@ pub(super) fn push_poly_mesh(
             continue;
         }
 
-        if let Some(next_poly) = polys.get(index + 1)
-            && let Some(next_vertices) =
-                parse_polygon_vertices(next_poly, &positions, &normals, &uvs, bone_name, poses)
+        if let Some(next_vertices) = polygon(index + 1)
             && let Some(quad) = quad_from_triangle_pair(&polygon_vertices, &next_vertices)
         {
             builder.polygon_count = builder.polygon_count.saturating_add(1);
@@ -97,33 +155,25 @@ pub(super) fn push_poly_mesh(
 }
 
 fn parse_polygon_vertices(
-    poly: &Value,
+    vertex_refs: &[[usize; 3]],
     positions: &[[f32; 3]],
     normals: &[[f32; 3]],
     uvs: &[[f32; 2]],
     bone_name: Option<&str>,
     poses: BonePoses<'_>,
 ) -> Option<Vec<PolyMeshVertex>> {
-    let vertex_refs = poly.as_array()?;
-    let mut polygon_vertices = Vec::with_capacity(vertex_refs.len().min(8));
+    let mut polygon_vertices = Vec::with_capacity(vertex_refs.len());
+    for &[position_index, normal_index, uv_index] in vertex_refs {
+        let position = positions.get(position_index).copied()?;
+        let uv = uvs.get(uv_index).copied()?;
 
-    for vertex_ref in vertex_refs.iter().take(8) {
-        let Some([position_index, normal_index, uv_index]) = index_triplet(vertex_ref) else {
-            continue;
+        let position =
+            transform_geometry_point_for_bone(poses.space.point(position), bone_name, poses);
+        let normal = if normals.is_empty() {
+            [0., 1., 0.]
+        } else {
+            transform_normal_for_bone(*normals.get(normal_index)?, bone_name, poses)
         };
-        let Some(position) = positions.get(position_index).copied() else {
-            continue;
-        };
-        let Some(uv) = uvs.get(uv_index).copied() else {
-            continue;
-        };
-
-        let position = transform_point_for_bone(position, bone_name, poses);
-        let normal = normals
-            .get(normal_index)
-            .copied()
-            .map(|normal| transform_normal_for_bone(normal, bone_name, poses))
-            .unwrap_or([0.0, 1.0, 0.0]);
         polygon_vertices.push(PolyMeshVertex {
             position,
             normal,
@@ -195,7 +245,7 @@ fn push_quad(
                 interpolate_scalar(uv_min[1], uv_max[1], (v0 + v1) * 0.5),
             ];
             let color = sample_uv_color(image, texture_space, uv, normalized_uvs);
-            if color[3] <= 0.04 {
+            if color[3] == 0.0 {
                 continue;
             }
 
@@ -283,6 +333,19 @@ fn quad_from_triangle_pair(
         return None;
     }
 
+    // Adjacent triangles can only replace one texture rectangle if their
+    // common edge is the UV diagonal, not a shared boundary or overlapping
+    // triangles. Retain the authored triangles otherwise.
+    let shared: Vec<_> = first
+        .iter()
+        .filter(|a| second.iter().any(|b| vertices_match(a, b)))
+        .collect();
+    if shared.len() != 2
+        || (shared[0].uv[0] - shared[1].uv[0]).abs() <= UV_EPSILON
+        || (shared[0].uv[1] - shared[1].uv[1]).abs() <= UV_EPSILON
+    {
+        return None;
+    }
     let mut vertices = Vec::with_capacity(6);
     vertices.extend_from_slice(first);
     vertices.extend_from_slice(second);
@@ -296,12 +359,26 @@ fn quad_from_unique_vertices(vertices: &[PolyMeshVertex]) -> Option<[PolyMeshVer
     }
 
     let (uv_min, uv_max) = uv_bounds(vertices)?;
-    Some([
+    let quad = [
         vertex_for_uv(vertices, [uv_min[0], uv_min[1]])?,
         vertex_for_uv(vertices, [uv_max[0], uv_min[1]])?,
         vertex_for_uv(vertices, [uv_max[0], uv_max[1]])?,
         vertex_for_uv(vertices, [uv_min[0], uv_max[1]])?,
-    ])
+    ];
+    // A rectangular UV region does not prove the corresponding geometry
+    // is affine. Bilinear interpolation would bend a trapezoid or a folded
+    // wing away from its authored triangle surface. The fast quad path is
+    // valid only when opposite corner sums match.
+    if (0..3).any(|axis| {
+        (quad[0].position[axis] + quad[2].position[axis]
+            - quad[1].position[axis]
+            - quad[3].position[axis])
+            .abs()
+            > POSITION_EPSILON
+    }) {
+        return None;
+    }
+    Some(quad)
 }
 
 fn unique_vertices(vertices: &[PolyMeshVertex]) -> Vec<PolyMeshVertex> {

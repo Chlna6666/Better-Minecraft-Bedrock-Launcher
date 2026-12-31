@@ -57,6 +57,7 @@ fn skin_bytes(skin: &ManageSkinPreviewEntry) -> usize {
             skin.preview_path.as_ref(),
             skin.geometry_path.as_ref(),
             skin.geometry_identifier.as_ref(),
+            skin.base_pose_animation.as_ref(),
         ])
 }
 

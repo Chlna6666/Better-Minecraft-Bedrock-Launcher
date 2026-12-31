@@ -110,6 +110,7 @@ pub struct ManageSkinPreviewEntry {
     pub model_label: SharedString,
     pub geometry_path: Option<SharedString>,
     pub geometry_identifier: Option<SharedString>,
+    pub base_pose_animation: Option<SharedString>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

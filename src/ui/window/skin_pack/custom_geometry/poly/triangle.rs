@@ -52,7 +52,7 @@ fn push_sampled_triangle(
         sample_uv_color(image, texture_space, uv, normalized_uvs),
         normal,
     );
-    if color[3] <= 0.04 {
+    if color[3] == 0.0 {
         return Ok(());
     }
 

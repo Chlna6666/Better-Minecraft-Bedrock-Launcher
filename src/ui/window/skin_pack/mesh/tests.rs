@@ -254,6 +254,14 @@ fn cape_preview_gaits_and_wing_poses() -> Result<(), Box<dyn std::error::Error>>
     Ok(())
 }
 
+// These assertions inspect the whole unscaled scene. The initial placeholder camera
+// only sees the origin; the UI fits its orbit camera before preparing any draws.
+fn prepared_whole_skin(preview: &SkinPreviewMeshes) -> PreparedScene {
+    let camera =
+        skin_preview_orbit_camera(preview.bounds.unwrap(), preview.front_yaw, 0., 1.).unwrap();
+    PreparedScene::new(preview.scene_view.scene(), camera, 1.).unwrap()
+}
+
 #[test]
 fn prepared_skin_preview_binds_the_skin_texture_to_every_part() {
     let image = patterned_skin();
@@ -267,8 +275,7 @@ fn prepared_skin_preview_binds_the_skin_texture_to_every_part() {
         CapePreviewMode::Cape,
     )
     .expect("extruded skin preview should build");
-    let prepared = PreparedScene::new(preview.scene_view.scene(), preview.scene_view.camera(), 1.0)
-        .expect("preview scene should prepare");
+    let prepared = prepared_whole_skin(&preview);
 
     assert_eq!(prepared.draws.len(), 12);
     let mut opaque = 0;
@@ -316,18 +323,8 @@ fn layered_and_flat_modes_use_the_authored_layer_alpha() {
     )
     .expect("extruded skin preview should build");
 
-    let flat_draws = PreparedScene::new(flat.scene_view.scene(), flat.scene_view.camera(), 1.0)
-        .expect("flat scene should prepare")
-        .draws
-        .len();
-    let extruded_draws = PreparedScene::new(
-        extruded.scene_view.scene(),
-        extruded.scene_view.camera(),
-        1.0,
-    )
-    .expect("extruded scene should prepare")
-    .draws
-    .len();
+    let flat_draws = prepared_whole_skin(&flat).draws.len();
+    let extruded_draws = prepared_whole_skin(&extruded).draws.len();
 
     // Six parts: one pivot node each. The overlay shares its part's pivot, so extruded mode adds
     // one mesh node per part instead of another pivot.
@@ -350,8 +347,7 @@ fn prepared_skin_preview_geometry_stays_small() {
         CapePreviewMode::Cape,
     )
     .expect("extruded skin preview should build");
-    let prepared = PreparedScene::new(preview.scene_view.scene(), preview.scene_view.camera(), 1.0)
-        .expect("preview scene should prepare");
+    let prepared = prepared_whole_skin(&preview);
 
     let triangles = prepared
         .draws
@@ -360,8 +356,8 @@ fn prepared_skin_preview_geometry_stays_small() {
         .sum::<usize>();
     assert_eq!(
         triangles,
-        12 * 6,
-        "a textured preview must stay at one cuboid per part",
+        12 * (6 + 6),
+        "six base cuboids and six overlay cuboids, each with twelve triangles",
     );
 }
 
@@ -424,7 +420,7 @@ fn skin_view_changes_reuse_scene_and_renderer_identity() -> Result<(), String> {
     );
     let texture = skin_texture_asset(&patterned_skin())?;
     let mut scene = Scene::new();
-    let material = baked_skin_material(AlphaMode::Opaque);
+    let material = baked_skin_material(AlphaMode::Opaque, true);
     insert_part_node(
         &mut scene,
         [0.0, 0.0, 0.0],
@@ -533,6 +529,7 @@ fn custom_geometry_limb_builds_walk_animation() -> Result<(), String> {
             CustomGeometryPartMesh {
                 role: CustomGeometryBoneRole::Body,
                 pivot: [0.0, 2.0, 0.0],
+                double_sided: true,
                 vertices: vec![
                     SkinVertex {
                         position: [-1.0, 0.0, 0.0],
@@ -555,6 +552,7 @@ fn custom_geometry_limb_builds_walk_animation() -> Result<(), String> {
             CustomGeometryPartMesh {
                 role: CustomGeometryBoneRole::LeftArm,
                 pivot: [4.0, 8.0, 0.0],
+                double_sided: true,
                 vertices: vec![
                     SkinVertex {
                         position: [4.0, 8.0, 0.0],
@@ -602,6 +600,7 @@ fn custom_geometry_without_limb_roles_stays_static() -> Result<(), String> {
         parts: vec![CustomGeometryPartMesh {
             role: CustomGeometryBoneRole::Body,
             pivot: [0.0, 2.0, 0.0],
+            double_sided: true,
             vertices: vec![
                 SkinVertex {
                     position: [-1.0, 0.0, 0.0],
@@ -686,4 +685,435 @@ fn quad_normal(corners: [[f32; 3]; 4]) -> [f32; 3] {
         a[2] * b[0] - a[0] * b[2],
         a[0] * b[1] - a[1] * b[0],
     ]
+}
+
+/// Validate the coplanar side selection on the same DX11 renderer as the
+/// native preview, including the legacy single-painted-side case.
+#[cfg(windows)]
+fn render_native_preview(
+    device: &mut gfx_dx11::Dx11Device,
+    view: &SceneView,
+    size: u32,
+    clear: [f32; 4],
+) -> Vec<u8> {
+    use gfx_core::*;
+    use gpui::{RendererExtension, RendererExtensionContext};
+    let extent = Extent2d::new(size, size).unwrap();
+    let format = Format::Rgba8Unorm;
+    let texture = ResourceDevice::create_texture(
+        device,
+        &TextureDescriptor {
+            label: Some("skin preview QA".into()),
+            size: extent,
+            mip_level_count: 1,
+            format,
+            usage: TextureUsage::COLOR_ATTACHMENT | TextureUsage::COPY_SRC,
+            memory_location: MemoryLocation::GpuOnly,
+            dimension: TextureDimension::D2,
+            sample_count: 1,
+        },
+    )
+    .unwrap();
+    let target = ResourceDevice::create_texture_view(
+        device,
+        &TextureViewDescriptor {
+            label: None,
+            texture,
+            base_mip_level: 0,
+            mip_level_count: 1,
+            format,
+        },
+    )
+    .unwrap();
+    let pass = PipelineDevice::create_render_pass(
+        device,
+        &RenderPassDescriptor {
+            label: None,
+            color_attachments: vec![ColorAttachmentDescriptor { format }],
+            depth_attachment: None,
+            sample_count: 1,
+            resolve_target: None,
+        },
+    )
+    .unwrap();
+    let context = RendererExtensionContext::for_target(BackendKind::Dx11, pass, format, extent);
+    let mut renderer = view.create_renderer(device, context.clone()).unwrap();
+    let mut steps = Vec::new();
+    renderer.render(view, device, context, &mut steps).unwrap();
+    assert!(
+        renderer.has_native_offscreen_work(),
+        "must use the production SceneView sidecar"
+    );
+    renderer.submit_native_offscreen(device).unwrap();
+    PresentationDevice::render_to_textures(
+        device,
+        &[RenderPassCommands {
+            color_attachments: &[target],
+            render_pass: pass,
+            commands: &steps,
+            color_load_op: LoadOp::Clear(ClearColor {
+                red: clear[0],
+                green: clear[1],
+                blue: clear[2],
+                alpha: clear[3],
+            }),
+            depth_attachment: None,
+            clear_region: None,
+            viewport: None,
+            resolve_target: None,
+        }],
+    )
+    .unwrap();
+    let pixels = TextureTransferDevice::read_texture(device, texture)
+        .unwrap()
+        .bytes;
+    // Synchronous texture readback has completed the ordered producer and
+    // consumer GPU work; retirement is safe only after this point.
+    renderer.gpu_work_completed();
+    renderer.destroy(device).unwrap();
+    PipelineDevice::destroy_render_pass(device, pass).unwrap();
+    ResourceDevice::destroy_texture_view(device, target).unwrap();
+    ResourceDevice::destroy_texture(device, texture).unwrap();
+    pixels
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires native DX11"]
+fn dx11_tail_plane_preserves_distinct_faces_and_visible_single_side() {
+    let temp = tempfile::tempdir().unwrap();
+    let geometry_path = temp.path().join("geometry.json");
+    std::fs::write(&geometry_path, r#"{"geometry.tail":{"texturewidth":64,"textureheight":64,"bones":[{"name":"tail","cubes":[{"origin":[0,0,0],"size":[0,5,12],"uv":[2,19]}]}]}}"#).unwrap();
+    let mut device = gfx_dx11::Dx11Device::new(&gfx_core::DeviceDescriptor::default()).unwrap();
+    for both in [true, false] {
+        let texture_path = temp.path().join(format!("tail-{both}.png"));
+        let mut atlas = ImageBuffer::from_pixel(64, 64, Rgba([0u8, 0, 0, 0]));
+        for y in 19..24 {
+            for x in 2..14 {
+                atlas.put_pixel(x, y, Rgba([0, 0, 255, 255]));
+            }
+        }
+        for y in 31..36 {
+            for x in 2..14 {
+                atlas.put_pixel(x, y, Rgba([255, 0, 0, 255]));
+                if both {
+                    atlas.put_pixel(x + 12, y, Rgba([0, 255, 0, 255]));
+                }
+            }
+        }
+        atlas.save(&texture_path).unwrap();
+        let preview = skin_player_mesh(
+            &texture_path,
+            false,
+            SkinLayerMode::Extruded,
+            Some(SkinPreviewGeometrySource {
+                path: geometry_path.to_string_lossy().into_owned(),
+                identifier: "geometry.tail".into(),
+                initial_pose: None,
+            }),
+            None,
+            None,
+            CapePreviewMode::Cape,
+        )
+        .unwrap();
+        let view = skin_preview_scene_view(&preview, 0., 0., 1., Duration::ZERO).unwrap();
+        let bounds = preview.bounds.unwrap();
+        let center = (bounds.min + bounds.max) * 0.5;
+        for direction in [1., -1.] {
+            let camera = Camera::orthographic(
+                center + Vec3::new(direction * 100., 0., 0.),
+                center,
+                Vec3::Y,
+                60.,
+                0.1,
+                200.,
+            );
+            let view = view
+                .with_camera(camera)
+                .with_scene_transform(gpui_3d::Mat4::IDENTITY)
+                .unwrap();
+            let image = render_native_preview(&mut device, &view, 128, [0., 0., 0., 1.]);
+            let mut counts = [0; 3];
+            for rgba in image.chunks_exact(4) {
+                for c in 0..3 {
+                    if rgba[c] > 200 && rgba[(c + 1) % 3] < 10 && rgba[(c + 2) % 3] < 10 {
+                        counts[c] += 1;
+                    }
+                }
+            }
+            let expected = usize::from(both && direction < 0.);
+            assert!(
+                counts[expected] > 300,
+                "tail side {direction} both={both}: {counts:?}"
+            );
+            assert_eq!(
+                counts[(expected + 1) % 3] + counts[(expected + 2) % 3],
+                0,
+                "incorrectly painted tail side"
+            );
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires native DX11"]
+fn dx11_translucent_wing_is_not_promoted_to_opaque() {
+    let temp = tempfile::tempdir().unwrap();
+    let texture_path = temp.path().join("wing.png");
+    let geometry_path = temp.path().join("geometry.json");
+    std::fs::write(&geometry_path,r#"{"geometry.wing":{"texturewidth":64,"textureheight":64,"bones":[{"name":"wing","cubes":[{"origin":[0,0,0],"size":[0,4,8],"uv":[0,0]}]}]}}"#).unwrap();
+    let mut atlas = ImageBuffer::from_pixel(64, 64, Rgba([0u8, 0, 0, 0]));
+    for y in 8..12 {
+        for x in 0..8 {
+            let color = if x < 4 {
+                Rgba([255, 0, 0, 255])
+            } else {
+                Rgba([0, 255, 0, 128])
+            };
+            atlas.put_pixel(x, y, color);
+        }
+    }
+    atlas.save(&texture_path).unwrap();
+    let preview = skin_player_mesh(
+        &texture_path,
+        false,
+        SkinLayerMode::Extruded,
+        Some(SkinPreviewGeometrySource {
+            path: geometry_path.to_string_lossy().into_owned(),
+            identifier: "geometry.wing".into(),
+            initial_pose: None,
+        }),
+        None,
+        None,
+        CapePreviewMode::Cape,
+    )
+    .unwrap();
+    let view = skin_preview_scene_view(&preview, 0., 0., 1., Duration::ZERO).unwrap();
+    let bounds = preview.bounds.unwrap();
+    let center = (bounds.min + bounds.max) * 0.5;
+    let mut device = gfx_dx11::Dx11Device::new(&gfx_core::DeviceDescriptor::default()).unwrap();
+    for direction in [1., -1.] {
+        let camera = Camera::orthographic(
+            center + Vec3::new(direction * 100., 0., 0.),
+            center,
+            Vec3::Y,
+            60.,
+            0.1,
+            200.,
+        );
+        let view = view
+            .with_camera(camera)
+            .with_scene_transform(gpui_3d::Mat4::IDENTITY)
+            .unwrap();
+        let pixels = render_native_preview(&mut device, &view, 128, [0., 0., 0., 1.]);
+        let red = pixels
+            .chunks_exact(4)
+            .filter(|p| p[0] > 240 && p[1] < 10 && p[2] < 10)
+            .count();
+        let blended = pixels
+            .chunks_exact(4)
+            .filter(|p| p[0] < 10 && (96..=160).contains(&p[1]) && p[2] < 10)
+            .count();
+        let opaque_green = pixels
+            .chunks_exact(4)
+            .filter(|p| p[0] < 10 && p[1] > 240 && p[2] < 10)
+            .count();
+        assert!(
+            red > 300 && blended > 300,
+            "wing direction={direction}: opaque red={red}, blended green={blended}"
+        );
+        assert_eq!(opaque_green, 0);
+    }
+}
+
+/// Local pack audit; no game/client/account is needed. Keep third-party packs out of git.
+#[cfg(windows)]
+#[test]
+#[ignore = "requires a local BMCBL_SKIN_QA_PACK and native DX11"]
+fn real_pack_geometry_and_dx11_preview() {
+    use crate::core::minecraft::skin_packs::parse_geometry;
+    use gpui_3d::{OffscreenRenderer, RenderOptions};
+    let path =
+        std::path::PathBuf::from(std::env::var_os("BMCBL_SKIN_QA_PACK").expect("pack directory"));
+    let skins = parse_geometry(&std::fs::read_to_string(path.join("skins.json")).unwrap()).unwrap();
+    let geometry_path = path.join("geometry.json");
+    let selections =
+        std::env::var("BMCBL_SKIN_QA_NAMES").expect("comma-separated localization names");
+    let wanted: std::collections::BTreeSet<_> = selections.split(',').collect();
+    let mut drawn = std::collections::BTreeSet::new();
+    let mut device = gfx_dx11::Dx11Device::new(&gfx_core::DeviceDescriptor::default()).unwrap();
+    let mut renderer = OffscreenRenderer::new(&mut device, 320, 320).unwrap();
+    let mut counts = [0usize; 4]; // authored, built-in, missing input, empty geometry
+    for skin in skins["skins"].as_array().unwrap() {
+        let id = skin["geometry"].as_str().unwrap_or_default();
+        let name = skin["localization_name"].as_str().unwrap_or_default();
+        let Some(file) = skin["texture"].as_str() else {
+            counts[2] += 1;
+            continue;
+        };
+        let file = std::path::Path::new(file);
+        assert!(
+            file.components()
+                .all(|p| matches!(p, std::path::Component::Normal(_)))
+        );
+        let texture_path = path.join(file);
+        if !texture_path.is_file() {
+            counts[2] += 1;
+            continue;
+        }
+        let image = open_skin_texture(&texture_path).unwrap_or_else(|e| panic!("{name}: {e}"));
+        if id == "geometry.humanoid.custom" || id == "geometry.humanoid.customSlim" {
+            counts[1] += 1;
+            continue;
+        }
+        let mesh = build_mesh(&image, &geometry_path, id, None)
+            .unwrap_or_else(|e| panic!("{name} ({id}): {e}"));
+        let Some(mesh) = mesh else {
+            counts[3] += 1;
+            eprintln!("empty: {name} ({id})");
+            continue;
+        };
+        assert!(
+            mesh.parts.iter().all(|part| part.indices.len() % 3 == 0
+                && part
+                    .indices
+                    .iter()
+                    .all(|&i| (i as usize) < part.vertices.len())
+                && part
+                    .vertices
+                    .iter()
+                    .all(|v| v.position.iter().all(|x| x.is_finite()))),
+            "{name}"
+        );
+        counts[0] += 1;
+        if !wanted.contains(name) {
+            continue;
+        }
+        // Go through the real profile-independent preview entry, including its file decoder.
+        let preview = skin_player_mesh(
+            &texture_path,
+            false,
+            SkinLayerMode::Extruded,
+            Some(SkinPreviewGeometrySource {
+                path: geometry_path.to_string_lossy().into_owned(),
+                identifier: id.into(),
+                initial_pose: skin
+                    .pointer("/animations/humanoid_base_pose")
+                    .and_then(|v| v.as_str())
+                    .and_then(|id| {
+                        crate::core::minecraft::skin_packs::pose::rotations(
+                            &path,
+                            std::env::var_os("BMCBL_SKIN_QA_INSTANCE")
+                                .as_deref()
+                                .map(Path::new),
+                            id,
+                        )
+                    }),
+            }),
+            None,
+            None,
+            CapePreviewMode::Cape,
+        )
+        .unwrap();
+        assert!(preview.uses_authored_rig());
+        let yaw = std::env::var("BMCBL_SKIN_QA_YAW")
+            .ok()
+            .map(|value| value.parse::<f32>().unwrap().to_radians())
+            .unwrap_or(0.);
+        let pitch = std::env::var("BMCBL_SKIN_QA_PITCH")
+            .ok()
+            .map(|value| value.parse::<f32>().unwrap().to_radians())
+            .unwrap_or(0.);
+        let view = skin_preview_scene_view(&preview, yaw, pitch, 1., Duration::ZERO).unwrap();
+        if let Some(dir) = std::env::var_os("BMCBL_SKIN_QA_NATIVE_OUTPUT") {
+            let safe_name = name
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect::<String>();
+            let rgba = render_native_preview(&mut device, &view, 320, [0.88, 0.89, 0.91, 1.]);
+            assert!(
+                rgba.chunks_exact(4)
+                    .map(|p| [p[0], p[1], p[2]])
+                    .collect::<std::collections::HashSet<_>>()
+                    .len()
+                    > 3
+            );
+            // The production SceneView already emits display-referred
+            // color. Unlike the legacy offscreen capture below, write its
+            // RGBA8 readback directly without applying sRGB a second time.
+            image::save_buffer(
+                Path::new(&dir).join(format!("{safe_name}.png")),
+                &rgba,
+                320,
+                320,
+                image::ColorType::Rgba8,
+            )
+            .unwrap();
+        }
+        // Render directly in scene units, equivalent to the SceneView's uniform presentation scale.
+        let camera =
+            skin_preview_orbit_camera(preview.bounds.unwrap(), preview.front_yaw + yaw, pitch, 1.)
+                .unwrap();
+        let image = renderer
+            .render_to_image(
+                &mut device,
+                view.scene(),
+                &HashMap::new(),
+                camera,
+                &RenderOptions {
+                    clear_color: [0.88, 0.89, 0.91, 1.],
+                    post_process: false,
+                    ..RenderOptions::default()
+                },
+            )
+            .unwrap();
+        let colors = image
+            .rgba()
+            .chunks_exact(4)
+            .map(|p| [p[0], p[1], p[2]])
+            .collect::<std::collections::HashSet<_>>();
+        assert!(colors.len() > 3, "empty or flat screenshot: {name}");
+        if let Some(dir) = std::env::var_os("BMCBL_SKIN_QA_OUTPUT") {
+            let safe_name = name
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect::<String>();
+            // With post-processing off the RGBA8 capture contains linear color. PNG
+            // viewers expect display-referred RGB. Never apply the transfer to alpha.
+            let mut srgb = image.rgba().to_vec();
+            for pixel in srgb.chunks_exact_mut(4) {
+                for c in &mut pixel[..3] {
+                    let x = f32::from(*c) / 255.;
+                    let encoded = if x <= 0.0031308 {
+                        12.92 * x
+                    } else {
+                        1.055 * x.powf(1. / 2.4) - 0.055
+                    };
+                    *c = (encoded * 255.).round() as u8;
+                }
+            }
+            image::save_buffer(
+                Path::new(&dir).join(format!("{safe_name}.png")),
+                &srgb,
+                image.width(),
+                image.height(),
+                image::ColorType::Rgba8,
+            )
+            .unwrap();
+        }
+        println!("DX11 {name}: {} colors", colors.len());
+        drawn.insert(name);
+    }
+    assert_eq!(drawn, wanted);
+    println!(
+        "skin entries: authored={}, built-in={}, missing source={}, empty={}",
+        counts[0], counts[1], counts[2], counts[3]
+    );
+    assert!(counts[0] > 0);
+    assert_eq!(
+        counts[3], 0,
+        "an authored model with a texture produced no mesh"
+    );
+    renderer.destroy(&mut device).unwrap();
 }

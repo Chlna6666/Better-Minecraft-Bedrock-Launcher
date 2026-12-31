@@ -64,18 +64,22 @@ pub struct SkinPreviewWindowSkin {
     pub preview_path: Option<SharedString>,
     pub geometry_path: Option<SharedString>,
     pub geometry_identifier: Option<SharedString>,
+    pub base_pose_animation: Option<SharedString>,
     pub cape_texture_path: Option<SharedString>,
     pub cape_elytra_texture_path: Option<SharedString>,
 }
 
 #[derive(Clone)]
 pub struct SkinPreviewWindowInit {
+    pub instance_path: Option<SharedString>,
     pub title: SharedString,
     pub skins: Arc<[SkinPreviewWindowSkin]>,
     pub selected_index: usize,
 }
 
 pub struct SkinPreviewWindowView {
+    instance_path: Option<SharedString>,
+    missing_base_pose: bool,
     title: SharedString,
     skins: Arc<[SkinPreviewWindowSkin]>,
     embedded: bool,
@@ -97,10 +101,20 @@ pub struct SkinPreviewWindowView {
     _subscriptions: Vec<Subscription>,
 }
 
-fn default_view_angles(cape: bool) -> (f32, f32) {
+fn default_view_angles(skin: Option<&SkinPreviewWindowSkin>) -> (f32, f32) {
+    let cape = skin.is_some_and(|s| s.cape_texture_path.is_some());
     if cape {
         // Bedrock shows the mannequin from above its left shoulder.
         (215_f32.to_radians(), 13_f32.to_radians())
+    } else if skin.is_some_and(|s| {
+        s.base_pose_animation.is_some()
+            && s.geometry_identifier
+                .as_deref()
+                .is_some_and(|id| !super::custom_geometry::is_stock_geometry(id))
+    }) {
+        // A straight-on view completely hides sagittal fins and turns horizontal
+        // wings edge-on. Orbit only the camera; do not invent an animation pose.
+        (32_f32.to_radians(), 19_f32.to_radians())
     } else {
         (0.0, 0.0)
     }
@@ -136,13 +150,11 @@ impl SkinPreviewWindowView {
         ];
         let selected_index = init.selected_index.min(init.skins.len().saturating_sub(1));
         let selector_page = page_for_index(selected_index);
-        let cape = init
-            .skins
-            .get(selected_index)
-            .is_some_and(|skin| skin.cape_texture_path.is_some());
-        let (view_yaw, view_pitch) = default_view_angles(cape);
+        let (view_yaw, view_pitch) = default_view_angles(init.skins.get(selected_index));
         let mut this = Self {
             title: init.title,
+            instance_path: init.instance_path,
+            missing_base_pose: false,
             skins: init.skins,
             embedded,
             slim_override: None,
@@ -186,30 +198,63 @@ impl SkinPreviewWindowView {
             .filter(|_| cape_texture_path.is_some())
             .map(|path| path.to_string());
         let pack_default = self.slim_override.is_none();
+        if pack_default
+            && skin.geometry_path.is_none()
+            && let Some(identifier) = skin.geometry_identifier.as_ref()
+            && !super::custom_geometry::is_stock_geometry(identifier.as_ref())
+        {
+            self.pack_rig_available = Some(false);
+            self.mesh = Some(Err(t!(
+                "SkinPreview.error.geometry_missing",
+                name = identifier
+            )));
+            cx.notify();
+            return;
+        }
         let geometry_source = pack_default
             .then_some(skin.geometry_path.as_ref())
             .flatten()
             .zip(skin.geometry_identifier.as_ref())
-            .map(|(path, identifier)| SkinPreviewGeometrySource {
-                path: path.to_string(),
-                identifier: identifier.to_string(),
-            });
+            .map(|(path, identifier)| (path.to_string(), identifier.to_string()));
+        let base_pose = skin.base_pose_animation;
+        let instance = self.instance_path.clone();
+        self.missing_base_pose = false;
         cx.notify();
         cx.spawn(async move |handle, cx| {
-            let result = cx
+            let (result, unavailable) = cx
                 .background_spawn(async move {
-                    skin_player_mesh(
-                        Path::new(&texture_path),
-                        slim_arms,
-                        layer_mode,
-                        geometry_source,
-                        cape_texture_path.as_deref().map(Path::new),
-                        cape_elytra_texture_path.as_deref().map(Path::new),
-                        cape_mode,
+                    let mut unavailable = false;
+                    let geometry_source = geometry_source.map(|(path, identifier)| {
+                        let initial_pose = base_pose.as_ref().and_then(|id| {
+                            let rotation = crate::core::minecraft::skin_packs::pose::rotations(
+                                Path::new(&path).parent()?,
+                                instance.as_ref().map(|p| Path::new(p.as_ref())),
+                                id.as_ref(),
+                            );
+                            unavailable = rotation.is_none();
+                            rotation
+                        });
+                        SkinPreviewGeometrySource {
+                            path,
+                            identifier,
+                            initial_pose,
+                        }
+                    });
+                    (
+                        skin_player_mesh(
+                            Path::new(&texture_path),
+                            slim_arms,
+                            layer_mode,
+                            geometry_source,
+                            cape_texture_path.as_deref().map(Path::new),
+                            cape_elytra_texture_path.as_deref().map(Path::new),
+                            cape_mode,
+                        )
+                        .map_err(SharedString::from),
+                        unavailable,
                     )
                 })
-                .await
-                .map_err(SharedString::from);
+                .await;
 
             if let Err(error) = handle.update(cx, |this, cx| {
                 if this.mesh_request_id == request_id {
@@ -219,6 +264,7 @@ impl SkinPreviewWindowView {
                     if pack_default && let Ok(mesh) = &result {
                         this.pack_rig_available = Some(mesh.uses_authored_rig());
                     }
+                    this.missing_base_pose = unavailable;
                     this.mesh = Some(result);
                     cx.notify();
                 }
@@ -246,7 +292,8 @@ impl SkinPreviewWindowView {
     }
 
     fn slim_arms(&self) -> bool {
-        self.slim_override.unwrap_or_else(|| self.detected_slim_arms())
+        self.slim_override
+            .unwrap_or_else(|| self.detected_slim_arms())
     }
 
     fn automatic_model_label(&self) -> SharedString {
@@ -271,8 +318,13 @@ impl SkinPreviewWindowView {
             return;
         }
         let previous = (self.uses_pack_geometry(), self.slim_arms());
+        let custom_model_mode_changed = self.slim_override.is_none() != next.is_none()
+            && self
+                .current_skin()
+                .and_then(|skin| skin.geometry_identifier.as_ref())
+                .is_some_and(|id| !super::custom_geometry::is_stock_geometry(id.as_ref()));
         self.slim_override = next;
-        if previous == (self.uses_pack_geometry(), self.slim_arms()) {
+        if !custom_model_mode_changed && previous == (self.uses_pack_geometry(), self.slim_arms()) {
             // Pinning the detected stock model changes only the menu. Avoid a
             // loading frame or an unnecessary trip through the mesh worker.
             cx.notify();
@@ -293,7 +345,12 @@ impl SkinPreviewWindowView {
             return;
         }
 
+        let untouched =
+            (self.view_yaw, self.view_pitch) == default_view_angles(self.current_skin());
         self.selected_index = index;
+        if untouched {
+            (self.view_yaw, self.view_pitch) = default_view_angles(self.current_skin());
+        }
         self.slim_override = None;
         self.pack_rig_available = None;
         self.selector_page = page_for_index(index);
@@ -385,8 +442,8 @@ impl SkinPreviewWindowView {
         self.load_mesh(cx);
     }
 
-    fn reset_view(&mut self, cape: bool, cx: &mut Context<Self>) {
-        (self.view_yaw, self.view_pitch) = default_view_angles(cape);
+    fn reset_view(&mut self, cx: &mut Context<Self>) {
+        (self.view_yaw, self.view_pitch) = default_view_angles(self.current_skin());
         self.view_zoom = SKIN_PREVIEW_DEFAULT_ZOOM;
         cx.notify();
     }
@@ -786,12 +843,12 @@ impl SkinPreviewWindowView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |view, _, _, cx| {
-                    view.reset_view(cape, cx);
+                    view.reset_view(cx);
                 }),
             )
             .on_click(cx.listener(move |view, event: &ClickEvent, _, cx| {
                 if event.is_keyboard() {
-                    view.reset_view(cape, cx);
+                    view.reset_view(cx);
                 }
             })),
         );
@@ -852,7 +909,11 @@ impl SkinPreviewWindowView {
                                 .min_w(px(0.))
                                 .text_size(px(12.))
                                 .text_color(c.text_secondary)
-                                .child(t!("SkinPreview.viewport_hint")),
+                                .child(if self.missing_base_pose {
+                                    t!("SkinPreview.static_pose_hint")
+                                } else {
+                                    t!("SkinPreview.viewport_hint")
+                                }),
                         )
                         .child(
                             h_stack()
