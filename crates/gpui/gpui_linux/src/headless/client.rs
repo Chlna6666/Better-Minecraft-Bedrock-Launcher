@@ -105,7 +105,9 @@ impl LinuxClient for HeadlessClient {
 
     fn write_to_primary(&self, _item: gpui::ClipboardItem) {}
 
-    fn write_to_clipboard(&self, _item: gpui::ClipboardItem) {}
+    fn try_write_to_clipboard(&self, _item: gpui::ClipboardItem) -> anyhow::Result<()> {
+        anyhow::bail!("No system clipboard is available in headless mode")
+    }
 
     fn read_from_primary(&self) -> Option<gpui::ClipboardItem> {
         None

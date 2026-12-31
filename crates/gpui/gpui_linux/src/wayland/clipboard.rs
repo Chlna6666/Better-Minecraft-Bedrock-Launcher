@@ -7,6 +7,7 @@ use std::{
     fs::File,
     io::{self, ErrorKind, Read, Write},
     os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
+    sync::{Arc, Weak},
     time::{Duration, Instant},
 };
 
@@ -15,19 +16,10 @@ use filedescriptor::{FileDescriptor, Pipe};
 use wayland_client::{Connection, protocol::wl_data_offer::WlDataOffer};
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1;
 
-use gpui::{
-    ClipboardEntry,
-    ClipboardImage,
-    ClipboardItem,
-    ImageFormat,
-};
-use crate::{
-    WaylandClientStatePtr,
-};
+use gpui::{ClipboardEntry, ClipboardImage, ClipboardItem, ImageFormat};
 
 /// Text mime types that we'll offer to other programs.
-pub(crate) const TEXT_MIME_TYPES: [&str; 3] =
-    ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
+const TEXT_MIME_TYPES: [&str; 3] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
 pub(crate) const FILE_LIST_MIME_TYPE: &str = "text/uri-list";
 
 /// Text mime types that we'll accept from other programs.
@@ -78,14 +70,115 @@ fn read_clipboard_fd(mut fd: FileDescriptor) -> io::Result<Vec<u8>> {
     }
 }
 
+/// Immutable user data on each protocol source. An in-flight paste must never
+/// return bytes from a subsequent copy, even after ownership has changed.
+pub(crate) struct SelectionSource {
+    item: ClipboardItem,
+    text: Option<String>,
+}
+
+impl SelectionSource {
+    pub(super) fn new(item: ClipboardItem) -> Arc<Self> {
+        let text = item.text();
+        Arc::new(Self { item, text })
+    }
+
+    pub(super) fn mime_types(&self) -> impl Iterator<Item = &'static str> + '_ {
+        TEXT_MIME_TYPES
+            .into_iter()
+            .filter(|_| self.text.is_some())
+            .chain(
+                ImageFormat::formats().filter_map(|format| {
+                    self.bytes(format.mime_type()).map(|_| format.mime_type())
+                }),
+            )
+    }
+
+    fn bytes(&self, mime: &str) -> Option<&[u8]> {
+        if TEXT_MIME_TYPES.contains(&mime) {
+            return self.text.as_deref().map(str::as_bytes);
+        }
+        self.item.entries().iter().find_map(|entry| match entry {
+            ClipboardEntry::Image(image)
+                if image.format.mime_type() == mime && !image.bytes.is_empty() =>
+            {
+                Some(image.bytes.as_slice())
+            }
+            _ => None,
+        })
+    }
+
+    pub(super) fn send<T: 'static>(
+        self: &Arc<Self>,
+        event_loop: &LoopHandle<'static, T>,
+        mime: String,
+        fd: OwnedFd,
+    ) -> anyhow::Result<()> {
+        if self.bytes(&mime).is_none_or(<[u8]>::is_empty) {
+            return Ok(()); // Also closes the fd for the private ownership marker.
+        }
+        let source = Arc::clone(self);
+        let file = File::from(fd);
+        // Some consumers supply an open output file instead of a pipe. Regular
+        // files can't be registered with epoll; don't block the UI on disk I/O.
+        if file.metadata()?.is_file() {
+            smol::spawn(async move {
+                let result = smol::unblock(move || {
+                    let mut file = file;
+                    file.write_all(source.bytes(&mime).unwrap_or_default())
+                })
+                .await;
+                if let Err(error) = result {
+                    log::debug!("Wayland clipboard output: {error}");
+                }
+            })
+            .detach();
+            return Ok(());
+        }
+        let mut fd = FileDescriptor::new(file);
+        fd.set_non_blocking(true)?;
+        let mut written = 0;
+        event_loop
+            .insert_source(
+                calloop::generic::Generic::new(fd, calloop::Interest::WRITE, calloop::Mode::Level),
+                move |_, file, _| {
+                    let bytes = source.bytes(&mime).unwrap_or_default();
+                    // A slow receiver must not suspend the compositor event loop.
+                    let end = bytes.len().min(written + 64 * 1024);
+                    match unsafe { file.get_mut() }.write(&bytes[written..end]) {
+                        Ok(0) => Ok(PostAction::Remove),
+                        Ok(n) => {
+                            written += n;
+                            Ok(if written == bytes.len() {
+                                PostAction::Remove
+                            } else {
+                                PostAction::Continue
+                            })
+                        }
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                ErrorKind::WouldBlock | ErrorKind::Interrupted
+                            ) =>
+                        {
+                            Ok(PostAction::Continue)
+                        }
+                        Err(_) => Ok(PostAction::Remove),
+                    }
+                },
+            )
+            .map_err(|error| anyhow::anyhow!("could not register clipboard transfer: {error}"))?;
+        Ok(())
+    }
+}
+
 pub(crate) struct Clipboard {
     connection: Connection,
-    loop_handle: LoopHandle<'static, WaylandClientStatePtr>,
     self_mime: String,
 
     // Internal clipboard
-    contents: Option<ClipboardItem>,
-    primary_contents: Option<ClipboardItem>,
+    contents: Weak<SelectionSource>,
+    primary_contents: Weak<SelectionSource>,
 
     // External clipboard
     cached_read: Option<ClipboardItem>,
@@ -181,7 +274,9 @@ impl<T: ReceiveData> DataOffer<T> {
             }
 
             if let Some(bytes) = self.read_bytes(connection, mime_type) {
-                return Some(ClipboardItem::from_entries(vec![ClipboardEntry::Image(ClipboardImage::from_bytes(format, bytes))]));
+                return Some(ClipboardItem::from_entries(vec![ClipboardEntry::Image(
+                    ClipboardImage::from_bytes(format, bytes),
+                )]));
             }
         }
         None
@@ -189,17 +284,13 @@ impl<T: ReceiveData> DataOffer<T> {
 }
 
 impl Clipboard {
-    pub fn new(
-        connection: Connection,
-        loop_handle: LoopHandle<'static, WaylandClientStatePtr>,
-    ) -> Self {
+    pub fn new(connection: Connection) -> Self {
         Self {
             connection,
-            loop_handle,
             self_mime: format!("pid/{}", std::process::id()),
 
-            contents: None,
-            primary_contents: None,
+            contents: Weak::new(),
+            primary_contents: Weak::new(),
 
             cached_read: None,
             current_offer: None,
@@ -208,12 +299,14 @@ impl Clipboard {
         }
     }
 
-    pub fn set(&mut self, item: ClipboardItem) {
-        self.contents = Some(item);
+    pub fn set(&mut self, source: &Arc<SelectionSource>) {
+        self.contents = Arc::downgrade(source);
+        self.cached_read = None;
     }
 
-    pub fn set_primary(&mut self, item: ClipboardItem) {
-        self.primary_contents = Some(item);
+    pub fn set_primary(&mut self, source: &Arc<SelectionSource>) {
+        self.primary_contents = Arc::downgrade(source);
+        self.cached_primary_read = None;
     }
 
     pub fn set_offer(&mut self, data_offer: Option<DataOffer<WlDataOffer>>) {
@@ -230,22 +323,6 @@ impl Clipboard {
         self.self_mime.clone()
     }
 
-    pub fn send(&self, _mime_type: String, fd: OwnedFd) {
-        if let Some(text) = self.contents.as_ref().and_then(|contents| contents.text()) {
-            self.send_internal(fd, text.as_bytes().to_owned());
-        }
-    }
-
-    pub fn send_primary(&self, _mime_type: String, fd: OwnedFd) {
-        if let Some(text) = self
-            .primary_contents
-            .as_ref()
-            .and_then(|contents| contents.text())
-        {
-            self.send_internal(fd, text.as_bytes().to_owned());
-        }
-    }
-
     pub fn read(&mut self) -> Option<ClipboardItem> {
         let offer = self.current_offer.as_ref()?;
         if let Some(cached) = self.cached_read.clone() {
@@ -253,7 +330,7 @@ impl Clipboard {
         }
 
         if offer.has_mime_type(&self.self_mime) {
-            return self.contents.clone();
+            return self.contents.upgrade().map(|source| source.item.clone());
         }
 
         let item = offer
@@ -271,7 +348,10 @@ impl Clipboard {
         }
 
         if offer.has_mime_type(&self.self_mime) {
-            return self.primary_contents.clone();
+            return self
+                .primary_contents
+                .upgrade()
+                .map(|source| source.item.clone());
         }
 
         let item = offer
@@ -281,40 +361,84 @@ impl Clipboard {
         self.cached_primary_read = Some(item.clone());
         Some(item)
     }
-
-    fn send_internal(&self, fd: OwnedFd, bytes: Vec<u8>) {
-        let mut written = 0;
-        self.loop_handle
-            .insert_source(
-                calloop::generic::Generic::new(
-                    File::from(fd),
-                    calloop::Interest::WRITE,
-                    calloop::Mode::Level,
-                ),
-                move |_, file, _| {
-                    let file = unsafe { file.get_mut() };
-                    loop {
-                        match file.write(&bytes[written..]) {
-                            Ok(n) if written + n == bytes.len() => {
-                                written += n;
-                                break Ok(PostAction::Remove);
-                            }
-                            Ok(n) => written += n,
-                            Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                                break Ok(PostAction::Continue);
-                            }
-                            Err(_) => break Ok(PostAction::Remove),
-                        }
-                    }
-                },
-            )
-            .unwrap();
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_offer_never_advertises_a_text_fallback() {
+        let source =
+            SelectionSource::new(ClipboardImage::from_bytes(ImageFormat::Png, vec![1, 2]).into());
+        assert_eq!(source.mime_types().collect::<Vec<_>>(), ["image/png"]);
+        assert_eq!(source.bytes("text/plain"), None);
+        assert_eq!(source.bytes("image/jpeg"), None);
+        assert_eq!(source.bytes("image/png"), Some(&[1, 2][..]));
+    }
+
+    #[test]
+    fn mixed_offer_serves_requested_representation_only() {
+        let source = SelectionSource::new(ClipboardItem::from_entries(vec![
+            String::from("猫").into(),
+            ClipboardImage::from_bytes(ImageFormat::Jpeg, vec![0xff, 0xd8]).into(),
+            String::from("🐈").into(),
+        ]));
+        assert_eq!(
+            source.mime_types().collect::<Vec<_>>(),
+            [
+                "text/plain;charset=utf-8",
+                "UTF8_STRING",
+                "text/plain",
+                "image/jpeg"
+            ]
+        );
+        assert_eq!(source.bytes("text/plain"), Some("猫🐈".as_bytes()));
+        assert_eq!(source.bytes("image/jpeg"), Some(&[0xff, 0xd8][..]));
+        assert_eq!(source.bytes("image/png"), None);
+    }
+
+    #[test]
+    fn slow_receiver_keeps_the_original_copy_without_blocking_the_event_loop() {
+        use std::{os::fd::OwnedFd, os::unix::net::UnixStream, sync::mpsc, thread};
+        let mut event_loop = calloop::EventLoop::<'static, ()>::try_new().unwrap();
+        let (input, output) = UnixStream::pair().unwrap();
+        let expected = vec![0x51; 2 * 1024 * 1024];
+        let source = SelectionSource::new(
+            ClipboardImage::from_bytes(ImageFormat::Png, expected.clone()).into(),
+        );
+        source
+            .send(
+                &event_loop.handle(),
+                "image/png".into(),
+                OwnedFd::from(output),
+            )
+            .unwrap();
+        drop(source);
+        // No consumer yet. Dispatch must return instead of filling the socket and blocking.
+        event_loop
+            .dispatch(Duration::from_millis(1), &mut ())
+            .unwrap();
+        let (tx, rx) = mpsc::channel();
+        let consumer = thread::spawn(move || {
+            let mut input = input;
+            let mut bytes = Vec::new();
+            input.read_to_end(&mut bytes).unwrap();
+            tx.send(bytes).unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            event_loop
+                .dispatch(Duration::from_millis(5), &mut ())
+                .unwrap();
+            if let Ok(bytes) = rx.try_recv() {
+                assert_eq!(bytes, expected);
+                break;
+            }
+            assert!(Instant::now() < deadline);
+        }
+        consumer.join().unwrap();
+    }
 
     #[test]
     fn clipboard_pipe_read_returns_available_data() {

@@ -1750,30 +1750,20 @@ impl LinuxClient for X11Client {
     }
 
     fn write_to_primary(&self, item: gpui::ClipboardItem) {
-        let state = self.0.borrow_mut();
-        state
-            .clipboard
-            .set_text(
-                std::borrow::Cow::Owned(item.text().unwrap_or_default()),
-                clipboard::ClipboardKind::Primary,
-                clipboard::WaitConfig::None,
-            )
-            .context("X11 Failed to write to clipboard (primary)")
+        self.0.borrow().clipboard
+            .set_item(item, clipboard::ClipboardKind::Primary)
+            .context("X11: Failed to write primary selection")
             .log_with_level(log::Level::Debug);
     }
 
-    fn write_to_clipboard(&self, item: gpui::ClipboardItem) {
+    fn try_write_to_clipboard(&self, item: gpui::ClipboardItem) -> anyhow::Result<()> {
         let mut state = self.0.borrow_mut();
-        state
-            .clipboard
-            .set_text(
-                std::borrow::Cow::Owned(item.text().unwrap_or_default()),
-                clipboard::ClipboardKind::Clipboard,
-                clipboard::WaitConfig::None,
-            )
-            .context("X11: Failed to write to clipboard (clipboard)")
-            .log_with_level(log::Level::Debug);
-        state.clipboard_item.replace(item);
+        // The native selection already retains a single encoded image. Cache
+        // only compound items or private string metadata not restored by X11.
+        let cached = (item.entries().len() > 1 || item.metadata().is_some()).then(|| item.clone());
+        state.clipboard.set_item(item, clipboard::ClipboardKind::Clipboard)?;
+        state.clipboard_item = cached;
+        Ok(())
     }
 
     fn read_from_primary(&self) -> Option<gpui::ClipboardItem> {
@@ -1792,8 +1782,9 @@ impl LinuxClient for X11Client {
         if state
             .clipboard
             .is_owner(clipboard::ClipboardKind::Clipboard)
+            && let Some(item) = &state.clipboard_item
         {
-            return state.clipboard_item.clone();
+            return Some(item.clone());
         }
         state
             .clipboard

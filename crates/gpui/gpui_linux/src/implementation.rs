@@ -86,7 +86,7 @@ pub trait LinuxClient {
     fn open_uri(&self, uri: &str);
     fn reveal_path(&self, path: PathBuf);
     fn write_to_primary(&self, item: ClipboardItem);
-    fn write_to_clipboard(&self, item: ClipboardItem);
+    fn try_write_to_clipboard(&self, item: ClipboardItem) -> anyhow::Result<()>;
     fn read_from_primary(&self) -> Option<ClipboardItem>;
     fn read_from_clipboard(&self) -> Option<ClipboardItem>;
     fn active_window(&self) -> Option<AnyWindowHandle>;
@@ -644,7 +644,13 @@ macro_rules! impl_linux_platform {
             }
 
             fn write_to_clipboard(&self, item: ClipboardItem) {
-                LinuxClient::write_to_clipboard(self, item)
+                if let Err(error) = LinuxClient::try_write_to_clipboard(self, item) {
+                    log::debug!("Failed to write clipboard: {error}");
+                }
+            }
+
+            fn try_write_to_clipboard(&self, item: ClipboardItem) -> anyhow::Result<()> {
+                LinuxClient::try_write_to_clipboard(self, item)
             }
 
             fn read_from_primary(&self) -> Option<ClipboardItem> {

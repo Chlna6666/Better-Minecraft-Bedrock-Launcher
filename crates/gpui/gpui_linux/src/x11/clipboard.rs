@@ -19,7 +19,6 @@
 // https://freedesktop.org/wiki/ClipboardManager/
 
 use std::{
-    borrow::Cow,
     cell::RefCell,
     collections::{HashMap, hash_map::Entry},
     sync::{
@@ -34,7 +33,7 @@ use std::{
 use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
 use x11rb::{
     COPY_DEPTH_FROM_PARENT, COPY_FROM_PARENT, NONE,
-    connection::Connection,
+    connection::{Connection, RequestConnection},
     protocol::{
         Event,
         xproto::{
@@ -245,16 +244,16 @@ impl Inner {
 
         // ICCCM version 2, section 2.6.1.3 states that we should re-assert ownership whenever data
         // changes.
+        let mut data_guard = self.selection_of(selection).data.write();
         self.server
             .conn
             .set_selection_owner(server_win, self.atom_of(selection), Time::CURRENT_TIME)
-            .map_err(|_| Error::ClipboardOccupied)?;
+            .map_err(|_| Error::ClipboardOccupied)?.check().map_err(into_unknown)?;
 
         self.server.conn.flush().map_err(into_unknown)?;
 
         // Just setting the data, and the `serve_requests` will take care of the rest.
         let selection = self.selection_of(selection);
-        let mut data_guard = selection.data.write();
         *data_guard = Some(data);
 
         // Lock the mutex to both ensure that no wakers of `data_changed` can wake us between
@@ -717,20 +716,25 @@ impl Inner {
             log::trace!("Handling request for (probably) the clipboard contents.");
             let data = self.selection_of(selection).data.read();
             if let Some(data_list) = &*data {
-                success = match data_list.iter().find(|d| d.format == event.target) {
+                let target = if [self.atoms.UTF8_MIME_0, self.atoms.UTF8_MIME_1].contains(&event.target) {
+                    self.atoms.UTF8_STRING
+                } else {
+                    event.target
+                };
+                success = match data_list.iter().find(|d| d.format == target) {
                     Some(data) => {
-                        self.server
-                            .conn
-                            .change_property8(
-                                PropMode::REPLACE,
-                                event.requestor,
-                                event.property,
-                                event.target,
-                                &data.bytes,
-                            )
-                            .map_err(into_unknown)?;
-                        self.server.conn.flush().map_err(into_unknown)?;
-                        true
+                        // Stage large images in bounded ChangeProperty requests. Only
+                        // signal completion after the entire property is available.
+                        let conn = &self.server.conn;
+                        let max = conn.maximum_request_bytes().saturating_sub(28).max(1);
+                        let mut chunks = data.bytes.chunks(max);
+                        let first = chunks.next().unwrap_or_default();
+                        let write = |mode, bytes: &[u8]| -> Result<()> {
+                            conn.change_property8(mode, event.requestor, event.property, event.target, bytes)
+                                .map_err(into_unknown)?.check().map_err(into_unknown)
+                        };
+                        write(PropMode::REPLACE, first).is_ok()
+                            && chunks.all(|chunk| write(PropMode::APPEND, chunk).is_ok())
                     }
                     None => false,
                 };
@@ -979,40 +983,33 @@ impl Clipboard {
         Ok(Self { inner: ctx })
     }
 
-    pub(crate) fn set_text(
-        &self,
-        message: Cow<'_, str>,
-        selection: ClipboardKind,
-        wait: WaitConfig,
-    ) -> Result<()> {
-        let data = vec![ClipboardData {
-            bytes: message.into_owned().into_bytes(),
-            format: self.inner.atoms.UTF8_STRING,
-        }];
-        self.inner.write(data, selection, wait)
-    }
-
-    #[allow(unused)]
-    pub(crate) fn set_image(
-        &self,
-        image: ClipboardImage,
-        selection: ClipboardKind,
-        wait: WaitConfig,
-    ) -> Result<()> {
-        let format = match image.format {
-            ImageFormat::Png => self.inner.atoms.PNG__MIME,
-            ImageFormat::Jpeg => self.inner.atoms.JPEG_MIME,
-            ImageFormat::Webp => self.inner.atoms.WEBP_MIME,
-            ImageFormat::Gif => self.inner.atoms.GIF__MIME,
-            ImageFormat::Svg => self.inner.atoms.SVG__MIME,
-            ImageFormat::Bmp => self.inner.atoms.BMP__MIME,
-            ImageFormat::Tiff => self.inner.atoms.TIFF_MIME,
-        };
-        let data = vec![ClipboardData {
-            bytes: image.bytes,
-            format: self.inner.atoms.PNG__MIME,
-        }];
-        self.inner.write(data, selection, wait)
+    pub(crate) fn set_item(&self, item: ClipboardItem, selection: ClipboardKind) -> Result<()> {
+        let mut data = Vec::new();
+        if let Some(text) = item.text() {
+            data.push(ClipboardData {
+                format: self.inner.atoms.UTF8_STRING,
+                bytes: text.into_bytes(),
+            });
+        }
+        for entry in item.into_entries() {
+            let gpui::ClipboardEntry::Image(image) = entry else { continue };
+            let format = match image.format {
+                ImageFormat::Png => self.inner.atoms.PNG__MIME,
+                ImageFormat::Jpeg => self.inner.atoms.JPEG_MIME,
+                ImageFormat::Webp => self.inner.atoms.WEBP_MIME,
+                ImageFormat::Gif => self.inner.atoms.GIF__MIME,
+                ImageFormat::Svg => self.inner.atoms.SVG__MIME,
+                ImageFormat::Bmp => self.inner.atoms.BMP__MIME,
+                ImageFormat::Tiff => self.inner.atoms.TIFF_MIME,
+            };
+            if !image.bytes.is_empty() && !data.iter().any(|entry| entry.format == format) {
+                data.push(ClipboardData { format, bytes: image.bytes });
+            }
+        }
+        if data.is_empty() {
+            return Err(Error::ContentNotAvailable);
+        }
+        self.inner.write(data, selection, WaitConfig::None)
     }
 
     pub(crate) fn read_any(&self, selection: ClipboardKind) -> Result<ClipboardItem> {

@@ -148,7 +148,7 @@ use crate::{
     read_fd,
     reveal_path_internal,
     wayland::{
-            clipboard::{Clipboard, DataOffer, FILE_LIST_MIME_TYPE, TEXT_MIME_TYPES},
+            clipboard::{Clipboard, DataOffer, FILE_LIST_MIME_TYPE, SelectionSource},
             cursor::Cursor,
             serial::{SerialKind, SerialTracker},
             window::WaylandWindow,
@@ -816,7 +816,7 @@ impl WaylandClient {
             loop_handle: handle.clone(),
             enter_token: None,
             cursor_style: None,
-            clipboard: Clipboard::new(conn.clone(), handle.clone()),
+            clipboard: Clipboard::new(conn.clone()),
             data_offers: Vec::new(),
             primary_data_offer: None,
             cursor,
@@ -999,35 +999,36 @@ impl LinuxClient for WaylandClient {
             return;
         };
         if state.mouse_focused_window.is_some() || state.keyboard_focused_window.is_some() {
-            state.clipboard.set_primary(item);
+            let source = SelectionSource::new(item);
             let serial = state.serial_tracker.get(SerialKind::Input);
-            let data_source = primary_selection_manager.create_source(&state.globals.qh, ());
-            for mime_type in TEXT_MIME_TYPES {
-                data_source.offer(mime_type.to_string());
+            let data_source = primary_selection_manager.create_source(&state.globals.qh, source.clone());
+            for mime_type in source.mime_types() {
+                data_source.offer(mime_type.to_owned());
             }
             data_source.offer(state.clipboard.self_mime());
             primary_selection.set_selection(Some(&data_source), serial);
+            state.clipboard.set_primary(&source);
         }
     }
 
-    fn write_to_clipboard(&self, item: gpui::ClipboardItem) {
+    fn try_write_to_clipboard(&self, item: gpui::ClipboardItem) -> anyhow::Result<()> {
         let mut state = self.0.borrow_mut();
-        let (Some(data_device_manager), Some(data_device)) = (
-            state.globals.data_device_manager.clone(),
-            state.data_device.clone(),
-        ) else {
-            return;
+        let (Some(manager), Some(device)) = (&state.globals.data_device_manager, &state.data_device) else {
+            anyhow::bail!("Wayland clipboard is unavailable");
         };
-        if state.mouse_focused_window.is_some() || state.keyboard_focused_window.is_some() {
-            state.clipboard.set(item);
-            let serial = state.serial_tracker.get(SerialKind::Input);
-            let data_source = data_device_manager.create_data_source(&state.globals.qh, ());
-            for mime_type in TEXT_MIME_TYPES {
-                data_source.offer(mime_type.to_string());
-            }
-            data_source.offer(state.clipboard.self_mime());
-            data_device.set_selection(Some(&data_source), serial);
+        let serial = state.serial_tracker.get(SerialKind::Input);
+        anyhow::ensure!(serial != 0 && (state.mouse_focused_window.is_some() || state.keyboard_focused_window.is_some()),
+            "Wayland requires a focused window and an input event to copy");
+        let source = SelectionSource::new(item);
+        anyhow::ensure!(source.mime_types().next().is_some(), "no clipboard data to offer");
+        let data_source = manager.create_data_source(&state.globals.qh, source.clone());
+        for mime_type in source.mime_types() {
+            data_source.offer(mime_type.to_owned());
         }
+        data_source.offer(state.clipboard.self_mime());
+        device.set_selection(Some(&data_source), serial);
+        state.clipboard.set(&source);
+        Ok(())
     }
 
     fn read_from_primary(&self) -> Option<gpui::ClipboardItem> {
@@ -2459,12 +2460,12 @@ impl Dispatch<wl_data_offer::WlDataOffer, ()> for WaylandClientStatePtr {
     }
 }
 
-impl Dispatch<wl_data_source::WlDataSource, ()> for WaylandClientStatePtr {
+impl Dispatch<wl_data_source::WlDataSource, Arc<SelectionSource>> for WaylandClientStatePtr {
     fn event(
         this: &mut Self,
         data_source: &wl_data_source::WlDataSource,
         event: wl_data_source::Event,
-        _: &(),
+        source: &Arc<SelectionSource>,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
@@ -2473,7 +2474,7 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for WaylandClientStatePtr {
 
         match event {
             wl_data_source::Event::Send { mime_type, fd } => {
-                state.clipboard.send(mime_type, fd);
+                source.send(&state.loop_handle, mime_type, fd).log_err();
             }
             wl_data_source::Event::Cancelled => {
                 data_source.destroy();
@@ -2543,14 +2544,14 @@ impl Dispatch<zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1, ()>
     }
 }
 
-impl Dispatch<zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1, ()>
+impl Dispatch<zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1, Arc<SelectionSource>>
     for WaylandClientStatePtr
 {
     fn event(
         this: &mut Self,
         selection_source: &zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1,
         event: zwp_primary_selection_source_v1::Event,
-        _: &(),
+        source: &Arc<SelectionSource>,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
@@ -2559,7 +2560,7 @@ impl Dispatch<zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1, ()>
 
         match event {
             zwp_primary_selection_source_v1::Event::Send { mime_type, fd } => {
-                state.clipboard.send_primary(mime_type, fd);
+                source.send(&state.loop_handle, mime_type, fd).log_err();
             }
             zwp_primary_selection_source_v1::Event::Cancelled => {
                 selection_source.destroy();
