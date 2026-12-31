@@ -68,7 +68,7 @@ target 专属 gpui_3d 依赖负责各平台的基础后端，并将同一选择�
 `--no-default-features` 只保留 target 专属后端（Windows：DX11；Linux：Vulkan），
 正式版与 Nightly 使用同一组发布参数，和开发默认值分开：
 
-- Windows：`cargo build --release --bin BMCBL --locked --no-default-features`，只发布一个 DX11 EXE。
+- Windows：`cargo build --release --bin BMCBL --locked --no-default-features`，仅编译 DX11。正式与 Nightly 均从同一 EXE 构建自动更新包 `BMCBL-x86_64-<tag>.windows.zst`、便携 ZIP 和可选目录的当前用户安装程序。
 - Linux：`cargo build --release --bin BMCBL --locked --no-default-features --features gpui-opengl`，同一个二进制内置 Vulkan 和 OpenGL；DEB、RPM、AppImage、Flatpak 只在包装方式上不同。
 
 打包前 CI 检查本次构建的渲染 crate 以及 GPUI、GPUI 3D 和地图编辑器实际引用的着色器。
@@ -97,6 +97,12 @@ Linux 的 COLRv1 彩色字体使用可选的系统 Cairo（1.18 或更高、启�
 
 后端实现状态：`gfx-webgl` 为 stub；`gfx-metal` 的离屏渲染尚未实现；DX11/DX12/Vulkan/OpenGL
 为当前主要维护后端。
+
+Windows 打包使用 Python 3.14+ 和 NSIS 3（旧 Python 可安装 `zstd` 命令）。例如：
+```powershell
+python scripts/package_windows.py --binary target/release/BMCBL.exe --output-dir dist/windows --tag v0.3.0 --channel stable --makensis "${env:ProgramFiles(x86)}/NSIS/makensis.exe"
+```
+输出目录必须为空。更新包是带校验和、明确解压长度的单个 Zstandard 帧；压缩后逐字节内容通过 SHA-256 回读校验。客户端按 GitHub API 的 asset 大小和 SHA-256 验证镜像下载，不接受 ZIP 或安装程序。手动下载放在 `windows-downloads-v0_3_0` 这类非语义化标签的配套 Release；主 Release 正文提供直接链接。只在正式版 `v0.3.0` 的主 Release 上传旧更新器需要的裸 EXE。不要把安装器或 ZIP 上传到主 Release。
 
 ## 4. 测试分级
 

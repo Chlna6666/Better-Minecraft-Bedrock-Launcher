@@ -92,16 +92,24 @@ jobs:
         shell: pwsh
         run: Add-Content -Path $env:GITHUB_ENV -Value "CACHE_ON_FAILURE=true"
 
-      - name: Prepare Windows artifact
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+
+      - name: Build Windows update, portable and per-user installer
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          RELEASE_CHANNEL: ${{ inputs.channel }}
         run: |
-          $source = "target\release\BMCBL.exe"
-          if (-not (Test-Path $source)) { throw "Missing executable: $source" }
-          New-Item -ItemType Directory -Force -Path dist\windows | Out-Null
-          $asset = "dist\windows\BMCBL-windows-x86_64-${{ inputs.tag }}.exe"
-          Copy-Item $source $asset -Force
-          $hash = (Get-FileHash -Algorithm SHA256 $asset).Hash.ToLowerInvariant()
-          "$hash  $(Split-Path $asset -Leaf)" | Set-Content -Encoding ascii "$asset.sha256"
+          $nsis = Join-Path ${env:ProgramFiles(x86)} 'NSIS/makensis.exe'
+          if (-not (Test-Path -LiteralPath $nsis)) {
+            choco install nsis --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          python scripts/package_windows.py --binary target/release/BMCBL.exe --output-dir dist/windows --tag $env:RELEASE_TAG --channel $env:RELEASE_CHANNEL --makensis $nsis
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./scripts/tests/windows_installer_smoke.ps1 -ArtifactDir dist/windows -Tag $env:RELEASE_TAG -Channel $env:RELEASE_CHANNEL -Binary target/release/BMCBL.exe
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4

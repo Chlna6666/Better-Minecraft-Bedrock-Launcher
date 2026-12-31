@@ -41,8 +41,10 @@ Examples:
 BMCBL.exe --launch "1.21.0 stable" --silent
 BMCBL.exe --launch "1.21.0 stable" --gui
 BMCBL.exe --import "C:\Downloads\pack.mcpack"
-BMCBL.exe --updater "C:\temp\updater.exe" "C:\Games\BMCBL.exe" 60
+BMCBL.exe --updater "C:\Games\.bmcbl-update-EXAMPLE.tmp" "C:\Games\BMCBL.exe" 60
 ```
+
+Windows automatic updates verify and decompress the update before passing a dedicated same-directory staging file to this internal helper. It is not a manual installer for ZIPs, setup programs or arbitrary EXEs.
 
 ## 2. Compatibility arguments (deprecated from 0.3.0)
 

@@ -62,6 +62,9 @@ are no longer part of the main UI path.
 - Runtime i18n (Simplified/Traditional Chinese, English, Japanese, Korean), themes, fonts,
   renderer/adapter selection and diagnostics.
 
+## Windows downloads
+Use the **Portable ZIP** (extract and run `BMCBL.exe`) or the **Installer** link in the stable or nightly release notes. The installer runs per user and lets you choose the directory. The standalone `.windows.zst` is for the launcher's automatic updates, not a game download. Only stable `v0.3.0` also provides a raw EXE to migrate old launchers. Older launchers that skip it, including old nightlies, can update manually using the ZIP.
+
 ## Accounts and online services
 
 - Windows system accounts continue to use Microsoft's official sign-in. BMCBL-managed accounts

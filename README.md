@@ -79,7 +79,9 @@ Minecraft Bedrock Edition 桌面启动器。当前版本已经从 Tauri / WebVie
 
 - 稳定版本使用 `v<major>.<minor>.<patch>` tag，并由 GitHub Actions 自动构建
   Windows x86_64 发布附件。
-- 每周有新提交时会生成 nightly 预发布版本，适合测试，不代表稳定版本。
+- Windows 手动下载：在正式版或 Nightly 发布说明中选择便携 ZIP（解压后运行 `BMCBL.exe`）或安装版（可选目录，不要求管理员权限）。`.windows.zst` 仅供启动器自动更新，不含游戏、实例和存档。
+- 仅正式版 `v0.3.0` 为旧启动器提供裸 EXE 过渡入口。错过过渡的旧版和旧 Nightly 请用便携 ZIP 手动更新。
+- Nightly 用于测试，不代表稳定版本。
 - GitHub Release 的说明会根据提交记录自动生成；主分支推送后也会自动更新
   `CHANGELOG.md` 的提交摘要。
 - [查看 GitHub Releases](https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher/releases)

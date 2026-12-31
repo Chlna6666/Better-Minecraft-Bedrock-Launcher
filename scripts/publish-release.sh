@@ -2,11 +2,23 @@
 set -euo pipefail
 
 asset_dir="${1:?asset directory is required}"
-mapfile -t assets < <(find "$asset_dir" -maxdepth 1 -type f -print | sort)
-if ((${#assets[@]} == 0)); then
-  echo "No release assets were downloaded" >&2
-  exit 1
+source "$(dirname "$0")/windows_release_assets.sh"
+partition_windows_assets "$asset_dir" "$RELEASE_TAG" "$RELEASE_CHANNEL"
+
+# Refuse to update a release containing unrelated or unsafe legacy assets.
+if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' > "$RUNNER_TEMP/existing-release-assets"; then
+  ensure_legacy_safe_assets < "$RUNNER_TEMP/existing-release-assets"
 fi
+target_commit="$(git rev-parse "${RELEASE_REF}^{commit}")"
+companion_notes="Windows manual downloads for [$RELEASE_TAG](https://github.com/$GITHUB_REPOSITORY/releases/tag/$RELEASE_TAG). The portable ZIP contains BMCBL.exe; Setup installs for the current user and lets you choose a folder."
+if gh release view "$companion" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+  gh release upload "$companion" "${manual[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+  gh release edit "$companion" --repo "$GITHUB_REPOSITORY" --prerelease --latest=false --notes "$companion_notes"
+else
+  gh release create "$companion" "${manual[@]}" --repo "$GITHUB_REPOSITORY" --target "$target_commit" \
+    --title "Windows downloads · $RELEASE_TAG" --prerelease --latest=false --notes "$companion_notes"
+fi
+manual_base="https://github.com/$GITHUB_REPOSITORY/releases/download/$companion"
 
 notes="$RUNNER_TEMP/release-notes.md"
 if [[ "$RELEASE_CHANNEL" == "nightly" ]]; then
@@ -15,7 +27,6 @@ This is an automated nightly pre-release build for Windows and Linux.
 
 Linux artifacts include DEB, RPM, AppImage and Flatpak packages. Nightly builds may be unstable and are intended for testing.
 
-## Changes
 EOF
 else
   cat > "$notes" <<'EOF'
@@ -23,9 +34,14 @@ Stable BMCBL release for Windows and Linux.
 
 Linux artifacts include DEB, RPM, AppImage and Flatpak packages.
 
-## Changes
 EOF
 fi
+
+{
+  printf '\n**Windows:** [Portable ZIP](%s/%s) · [Installer (choose a folder)](%s/%s)\n' "$manual_base" "$portable" "$manual_base" "$installer"
+  printf 'The .windows.zst file is for the built-in updater. Older launchers without zstd support can upgrade manually with the ZIP.\n'
+  printf '\n## Changes\n'
+} >> "$notes"
 
 stable_base="$(git tag --list 'v*' --sort=-version:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | grep -Fxv "$RELEASE_TAG" | head -n 1 || true)"
 previous="$stable_base"
@@ -82,6 +98,11 @@ if [[ "$CLEANUP_OLD_NIGHTLIES" == "true" ]]; then
       | grep -- '-nightly\.' | grep -Fxv "$RELEASE_TAG" || true
   )
   for tag in "${old_tags[@]}"; do
+    [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\.[0-9]+$ ]] || continue
+    old_companion="windows-downloads-${tag//./_}"
+    if gh release view "$old_companion" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+      gh release delete "$old_companion" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
+    fi
     gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag || \
       git push origin --delete "$tag" || true
   done

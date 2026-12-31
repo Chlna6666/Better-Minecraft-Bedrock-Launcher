@@ -217,6 +217,8 @@ mod tests {
             asset_name: None,
             asset_url: None,
             asset_size: None,
+            windows_update: None,
+            release_url: None,
             body: None,
         }
     }

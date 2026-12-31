@@ -70,7 +70,7 @@ technical specification phase and is not yet available).
 `--no-default-features` keeps only the target-specific backend (Windows: DX11; Linux: Vulkan);
 stable and nightly both use explicit release flags independent of the development defaults:
 
-- Windows: `cargo build --release --bin BMCBL --locked --no-default-features` ships a single DX11 executable.
+- Windows: `cargo build --release --bin BMCBL --locked --no-default-features` builds only DX11. Stable and nightly both package this single executable as a `BMCBL-x86_64-<tag>.windows.zst` update, a portable ZIP and a directory-selectable per-user installer.
 - Linux: `cargo build --release --bin BMCBL --locked --no-default-features --features gpui-opengl` ships one Vulkan + OpenGL executable in DEB, RPM, AppImage and Flatpak packages.
 
 Before packaging, CI checks the renderer crates and the shader payloads actually referenced by GPUI, GPUI 3D and the map editor in this build.
@@ -97,6 +97,12 @@ cargo check -p gpui --no-default-features --features nova-gfx-dx12
 
 `gfx-webgl` is a stub and `gfx-metal` still lacks offscreen rendering; DX11/DX12/Vulkan/OpenGL
 are the actively maintained backends.
+
+Windows packaging requires Python 3.14+ and NSIS 3 (older Python can use the `zstd` CLI):
+```powershell
+python scripts/package_windows.py --binary target/release/BMCBL.exe --output-dir dist/windows --tag v0.3.0 --channel stable --makensis "${env:ProgramFiles(x86)}/NSIS/makensis.exe"
+```
+Use an empty output directory. The updater is one checksummed Zstandard frame with a declared size and a SHA-256 round-trip check. Clients verify mirror downloads against the asset size and SHA-256 from GitHub's API; they never install a ZIP or Setup as an update. The canonical release links directly to manual downloads in a non-semver companion release such as `windows-downloads-v0_3_0`. Stable `v0.3.0` alone also publishes the raw EXE on the canonical release for old updaters. Never attach Setup or the portable ZIP to a canonical release.
 
 ## 4. Test tiers
 

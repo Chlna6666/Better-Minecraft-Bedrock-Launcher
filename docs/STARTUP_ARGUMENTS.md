@@ -39,8 +39,10 @@ BMCBL.exe
 BMCBL.exe --launch "1.21.0 stable" --silent
 BMCBL.exe --launch "1.21.0 stable" --gui
 BMCBL.exe --import "C:\Downloads\pack.mcpack"
-BMCBL.exe --updater "C:\temp\updater.exe" "C:\Games\BMCBL.exe" 60
+BMCBL.exe --updater "C:\Games\.bmcbl-update-EXAMPLE.tmp" "C:\Games\BMCBL.exe" 60
 ```
+
+Windows 自动更新先验证并解压更新包，再把目标目录中的专用临时文件交给子进程；不是手动安装 ZIP、安装器或任意 EXE 的接口。
 
 ## 2. 兼容参数（0.3.0 起标记弃用）
 

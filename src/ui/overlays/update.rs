@@ -261,6 +261,7 @@ pub fn render_modal(
     };
     let asset_url = release.asset_url.clone();
     let asset_name = release.asset_name.clone();
+    let manual_url = release.release_url.clone();
 
     // ========== Header 区域 ==========
     let header = div()
@@ -595,7 +596,7 @@ pub fn render_modal(
             .font_weight(FontWeight::MEDIUM)
             .text_color(colors.accent)
             .hover(|this| this.text_color(colors.accent_hover));
-        if let Some(url) = asset_url.clone() {
+        if let Some(url) = manual_url {
             el = el.tab_index(0).focus_visible(|style| style.underline()).on_click(move |_, _window, cx| {
                 cx.open_url(&url);
             });
@@ -647,9 +648,11 @@ pub fn render_modal(
             .active(|this| this.scale(crate::ui::theme::tokens::motion::PRESS_SCALE));
         if let Some(url) = asset_url.clone() {
             let filename_hint = asset_name.clone();
+            let windows_update = release.windows_update.clone();
             el = el.tab_index(0).focus_visible(|style| style.underline()).on_click(move |_, _window, cx| {
                 let url = url.clone();
                 let filename_hint = filename_hint.clone();
+                let windows_update = windows_update.clone();
                 let task_id = format!("update-task-{}", uuid::Uuid::new_v4().to_string());
                 cx.update_global(|u: &mut UpdateState, _cx| {
                     u.begin_download(task_id.clone(), task_manager::subscribe_task_updates());
@@ -658,6 +661,7 @@ pub fn render_modal(
                     let args = crate::utils::updater::UpdateArgs {
                         url,
                         filename_hint,
+                        windows_update,
                         target_exe_path: None,
                         timeout_secs: Some(120),
                         auto_quit: Some(true),
@@ -701,7 +705,7 @@ pub fn render_modal(
                 .detach();
             });
         } else {
-            el = el.opacity(0.6);
+            el = el.opacity(0.45).cursor(CursorStyle::OperationNotAllowed);
         }
         el.child(t!("UpdateModal.update_now"))
     };
@@ -829,7 +833,7 @@ mod keyboard_tests {
                     ReleaseSummary {
                         tag: "v0.0.0-test".into(), name: None, prerelease: false,
                         published_at: None, asset_name: None, asset_url: None,
-                        asset_size: None, body: None,
+                        asset_size: None, body: None, windows_update: None, release_url: None,
                     },
                     None, ScrollHandle::new(), metrics.width, metrics.height, true,
                     state.downloading, None, None, None, 0., Duration::ZERO, None,

@@ -1,124 +1,110 @@
+#[cfg(any(windows, test))]
+use anyhow::Context;
 use anyhow::Result;
+#[cfg(windows)]
+use anyhow::ensure;
 use std::fs;
-use std::path::{Path, PathBuf};
+#[cfg(any(windows, test))]
+use std::io;
+use std::path::Path;
+#[cfg(windows)]
 use std::process::Command;
-use std::time::{Duration, Instant};
-use tracing::{error, info};
+use std::time::Duration;
+#[cfg(any(windows, test))]
+use std::time::Instant;
+use tracing::info;
 
+/// The parent has already verified and staged the new image on the target
+/// volume. Never unlink the installed file to make space for its replacement.
+#[cfg(windows)]
 pub fn run_updater_child(src: &Path, dst: &Path, timeout: Duration) -> Result<()> {
-    info!(
-        "run_updater_child start src='{}' dst='{}' timeout={}s",
-        src.display(),
-        dst.display(),
-        timeout.as_secs()
-    );
+    let dir = dst.parent().context("missing target directory")?;
+    ensure!(src.parent() == Some(dir) && src != dst && src.file_name()
+        .and_then(|n|n.to_str()).is_some_and(|n|n.starts_with(super::updater::STAGE_PREFIX) && n.ends_with(".tmp")),
+        "expected a verified local update staging file");
+    let staged = tempfile::TempPath::try_from_path(src.to_path_buf())?;
+    replace_and_launch(&staged, dst, timeout, |path| {
+        Command::new(path).current_dir(dir).spawn().map(|_| ())
+    })
+}
 
-    if !src.exists() {
-        error!("source file does not exist: {}", src.display());
-        return Err(anyhow::anyhow!(
-            "source file does not exist: {}",
-            src.display()
-        ));
+#[cfg(not(windows))]
+pub fn run_updater_child(_src: &Path, _dst: &Path, _timeout: Duration) -> Result<()> {
+    anyhow::bail!("The in-place launcher updater is Windows-only")
+}
+
+#[cfg(any(windows, test))]
+fn replace_and_launch(
+    staged: &Path,
+    dst: &Path,
+    timeout: Duration,
+    launch: impl FnOnce(&Path) -> io::Result<()>,
+) -> Result<()> {
+    let dir = dst.parent().context("missing target directory")?;
+    let backup_dir = tempfile::Builder::new()
+        .prefix(".bmcbl-rollback-")
+        .tempdir_in(dir)?;
+    let backup = backup_dir.path().join("original.exe");
+    if fs::hard_link(dst, &backup).is_err() {
+        fs::copy(dst, &backup).context("back up original executable")?;
     }
-
-    let staged_update = stage_update_file(src, dst)?;
     let start = Instant::now();
     loop {
-        match std::fs::remove_file(dst) {
-            Ok(_) => info!("deleted old target: {}", dst.display()),
-            Err(e) => {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    info!("target missing, ready to replace");
-                } else {
-                    error!("cannot delete target: {} ; err={}", dst.display(), e);
-                    if start.elapsed() > timeout {
-                        return Err(anyhow::anyhow!(
-                            "timeout waiting for target to release: {}",
-                            e
-                        ));
-                    }
-                    std::thread::sleep(Duration::from_millis(500));
-                    continue;
-                }
+        // On Windows Rust uses MoveFileExW(REPLACE_EXISTING); a sharing
+        // violation leaves the original directory entry intact.
+        match fs::rename(staged, dst) {
+            Ok(()) => break,
+            Err(e)
+                if start.elapsed() < timeout
+                    && (e.kind() == io::ErrorKind::PermissionDenied
+                        || matches!(e.raw_os_error(), Some(32 | 33))) =>
+            {
+                std::thread::sleep(Duration::from_millis(200))
             }
+            Err(e) => return Err(e).context("replace update without removing original"),
         }
-
-        if let Err(error) = std::fs::rename(&staged_update, dst) {
-            error!("rename staged update failed: {}", error);
-            if start.elapsed() > timeout {
-                return Err(anyhow::anyhow!("timeout replacing executable: {}", error));
-            }
-            std::thread::sleep(Duration::from_millis(500));
-            continue;
-        } else {
-            info!(
-                "rename replace ok: {} -> {}",
-                staged_update.display(),
-                dst.display()
+    }
+    if let Err(error) = launch(dst) {
+        if let Err(rollback) = fs::rename(&backup, dst) {
+            let saved = backup_dir.keep();
+            anyhow::bail!(
+                "failed to start new executable: {error}; could not restore original: {rollback}; backup: {}",
+                saved.display()
             );
         }
-
-        info!("spawning new exe: {}", dst.display());
-        let mut command = Command::new(dst);
-        if let Some(parent) = dst.parent() {
-            command.current_dir(parent);
-        }
-        match command.spawn() {
-            Ok(_) => info!("spawned new program"),
-            Err(e) => return Err(anyhow::anyhow!("failed to spawn new exe: {}", e)),
-        }
-
-        info!("updater child done");
-        return Ok(());
+        return Err(error).context("failed to launch update; original restored");
     }
+    Ok(())
 }
 
-fn stage_update_file(src: &Path, dst: &Path) -> Result<PathBuf> {
-    let target_dir = dst
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("target executable has no parent: {}", dst.display()))?;
-    fs::create_dir_all(target_dir)?;
-
-    let target_name = dst
-        .file_name()
-        .ok_or_else(|| anyhow::anyhow!("target executable has no file name: {}", dst.display()))?
-        .to_string_lossy();
-    let staged_update = target_dir.join(format!(
-        ".{}.update-{}.tmp",
-        target_name,
-        std::process::id()
-    ));
-
-    match fs::remove_file(&staged_update) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(anyhow::anyhow!(
-                "remove stale staged update {} failed: {}",
-                staged_update.display(),
-                error
-            ));
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn failed_replace_or_launch_preserves_installed_bytes() {
+        let d = tempfile::tempdir().unwrap();
+        let dst = d.path().join("app");
+        let next = d.path().join("stage");
+        fs::write(&dst, b"old").unwrap();
+        assert!(replace_and_launch(&next, &dst, Duration::ZERO, |_| Ok(())).is_err());
+        assert_eq!(fs::read(&dst).unwrap(), b"old");
+        fs::write(&next, b"new").unwrap();
+        assert!(
+            replace_and_launch(&next, &dst, Duration::ZERO, |_| Err(io::Error::other(
+                "spawn failed"
+            )))
+            .is_err()
+        );
+        assert_eq!(fs::read(&dst).unwrap(), b"old");
+        fs::write(&next, b"new").unwrap();
+        replace_and_launch(&next, &dst, Duration::ZERO, |p| {
+            assert_eq!(fs::read(p)?, b"new");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(fs::read_dir(d.path()).unwrap().count(), 1);
     }
-
-    let bytes = fs::copy(src, &staged_update).map_err(|error| {
-        anyhow::anyhow!(
-            "stage update copy failed: {} -> {}: {}",
-            src.display(),
-            staged_update.display(),
-            error
-        )
-    })?;
-    info!(
-        "staged update file: {} -> {} ({} bytes)",
-        src.display(),
-        staged_update.display(),
-        bytes
-    );
-
-    Ok(staged_update)
 }
-
 pub fn clean_old_versions() {
     let downloads_dir = crate::utils::file_ops::update_downloads_dir();
     if !downloads_dir.exists() {
