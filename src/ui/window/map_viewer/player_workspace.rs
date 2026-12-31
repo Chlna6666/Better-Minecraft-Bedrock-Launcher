@@ -274,7 +274,7 @@ enum PlayerItemDragOrigin {
 struct PlayerItemDrag {
     origin: PlayerItemDragOrigin,
     label: SharedString,
-    texture: Option<Arc<Path>>,
+    texture: Option<ItemIcon>,
     count: i32,
     position: Point<Pixels>,
     label_width: Pixels,
@@ -323,7 +323,7 @@ impl Render for PlayerItemDrag {
                     .items_center()
                     .justify_center()
                     .when_some(self.texture.clone(), |this, texture| {
-                        this.child(img(texture).size_full())
+                        this.child(texture.element(c.text_muted).size_full())
                     })
                     .when(self.texture.is_none(), |this| {
                         this.child(themed_icon(
@@ -884,7 +884,7 @@ impl View {
                 .player_workspace
                 .multi_selected_items
                 .contains(&selection);
-        let texture = entry.and_then(|entry| self.player_item_texture(entry.item.name.as_deref()));
+        let texture = entry.and_then(|entry| self.player_item_texture(entry.item.name.as_deref()).map(|icon| icon.with_damage(entry.item.damage)));
         let count = entry.and_then(|entry| entry.item.count).unwrap_or(0);
         let enchanted =
             entry.is_some_and(|entry| !player_item_enchantments(&entry.item.nbt).is_empty());
@@ -951,7 +951,7 @@ impl View {
             .items_center()
             .justify_center()
             .when_some(texture.clone(), |this, texture| {
-                this.child(img(texture).w(px(icon_size)).h(px(icon_size)))
+                this.child(texture.element(colors.text_muted).w(px(icon_size)).h(px(icon_size)))
             })
             .when(entry.is_some() && texture.is_none(), |this| {
                 this.child(themed_icon(
@@ -1098,7 +1098,7 @@ impl View {
                         .map(|(index, entry)| {
                             let id = entry.id.to_string();
                             let click_id = id.clone();
-                            let texture = entry.path.clone();
+                            let texture = entry.clone();
                             let drag = PlayerItemDrag {
                                 origin: PlayerItemDragOrigin::Catalog(id),
                                 label: entry.id.clone(),
@@ -1117,7 +1117,7 @@ impl View {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .child(img(texture).w(px(32.0)).h(px(32.0)))
+                                .child(texture.element(colors.text_muted).w(px(32.0)).h(px(32.0)))
                                 .on_drag(drag, |info: &PlayerItemDrag, position, window, cx| {
                                     cx.new(|_| info.clone().at(position, window))
                                 })
@@ -1439,7 +1439,7 @@ impl View {
             .unwrap_or_else(|| t!("MapViewer.empty_slot").to_string());
         let texture = entry
             .as_ref()
-            .and_then(|entry| self.player_item_texture(entry.item.name.as_deref()));
+            .and_then(|entry| self.player_item_texture(entry.item.name.as_deref()).map(|icon| icon.with_damage(entry.item.damage)));
         let unknown = entry
             .as_ref()
             .map(|entry| unknown_item_field_count(&entry.item.nbt))
@@ -1481,7 +1481,7 @@ impl View {
                             .items_center()
                             .justify_center()
                             .when_some(texture.clone(), |this, texture| {
-                                this.child(img(texture).w(px(34.0)).h(px(34.0)))
+                                this.child(texture.element(colors.text_muted).w(px(34.0)).h(px(34.0)))
                             })
                             .when(texture.is_none(), |this| {
                                 this.child(themed_icon(

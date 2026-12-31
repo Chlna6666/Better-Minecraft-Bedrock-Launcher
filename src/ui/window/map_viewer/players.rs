@@ -4,9 +4,8 @@ use super::model::*;
 use super::panels::*;
 use super::prelude::*;
 use std::collections::HashMap;
-use std::fs;
-
-const PLAYER_ITEM_CATALOG_LIMIT: usize = 20;
+pub(super) use super::player_item_icons::{ItemIcon, PlayerCatalog};
+use super::player_item_icons::load_item_catalog;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum PlayerRecordHealth {
@@ -165,13 +164,6 @@ pub(super) struct PlayerEnchantEntry {
     pub(super) list_index: usize,
     pub(super) id: i16,
     pub(super) level: i16,
-}
-
-#[derive(Clone, Debug)]
-pub(super) struct PlayerItemTexture {
-    pub(super) id: SharedString,
-    pub(super) label: SharedString,
-    pub(super) path: Arc<Path>,
 }
 
 #[derive(Clone, Debug)]
@@ -604,7 +596,10 @@ impl View {
         self.player_item_catalog_loading = true;
         cx.spawn(async move |handle, cx| {
             let loaded = crate::tasks::runtime::blocking::run_io(move || {
-                Arc::clone(slot.get_or_init(|| Arc::new(load_item_catalog(&instance_root))))
+                let catalog = Arc::clone(slot.get_or_init(|| Arc::new(load_item_catalog(&instance_root))));
+                catalog_references().lock().unwrap_or_else(|e| e.into_inner())
+                    .entry(instance_root).or_default().ready = Arc::downgrade(&catalog);
+                catalog
             })
             .await;
 
@@ -626,74 +621,8 @@ impl View {
         .detach();
     }
 
-    pub(super) fn player_item_texture(&self, item_name: Option<&str>) -> Option<Arc<Path>> {
-        let name = item_name?.trim();
-        if name.is_empty() { return None; }
-        let id = normalize_item_id(name);
-        self.player_item_catalog.textures.get(&id).cloned()
-    }
-}
-
-/// Build once per instance in the existing background loader. The render path
-/// uses a borrowed inventory snapshot and constant-time texture lookups.
-#[derive(Default)]
-pub(super) struct PlayerCatalog {
-    textures: HashMap<String, Arc<Path>>,
-    pub(super) quick: Vec<PlayerItemTexture>,
-}
-
-impl PlayerCatalog {
-    fn build(catalog: BTreeMap<String, PlayerItemTexture>) -> Self {
-        let common = [
-            "minecraft:stone",
-            "minecraft:dirt",
-            "minecraft:torch",
-            "minecraft:diamond",
-            "minecraft:iron_ingot",
-            "minecraft:gold_ingot",
-            "minecraft:diamond_sword",
-            "minecraft:diamond_pickaxe",
-            "minecraft:bow",
-            "minecraft:arrow",
-            "minecraft:shield",
-            "minecraft:elytra",
-            "minecraft:firework_rocket",
-            "minecraft:totem",
-            "minecraft:enchanted_golden_apple",
-            "minecraft:ender_pearl",
-            "minecraft:shulker_box",
-            "minecraft:water_bucket",
-            "minecraft:lava_bucket",
-            "minecraft:barrier",
-            "minecraft:command_block",
-            "minecraft:structure_block",
-        ];
-
-        let mut output = Vec::with_capacity(PLAYER_ITEM_CATALOG_LIMIT);
-        let mut used = BTreeSet::new();
-        for id in common {
-            if let Some(entry) = catalog.get(id) {
-                used.insert(entry.id.to_string());
-                output.push(entry.clone());
-            }
-        }
-        for entry in catalog.values() {
-            if output.len() >= PLAYER_ITEM_CATALOG_LIMIT {
-                break;
-            }
-            if used.insert(entry.id.to_string()) {
-                output.push(entry.clone());
-            }
-        }
-
-        let mut textures = HashMap::with_capacity(catalog.len());
-        for (id, entry) in catalog {
-            if let Some(stem) = entry.path.file_stem().and_then(|s| s.to_str()) {
-                textures.entry(normalize_item_id(stem)).or_insert_with(|| entry.path.clone());
-            }
-            textures.entry(id).or_insert(entry.path);
-        }
-        Self { textures, quick: output }
+    pub(super) fn player_item_texture(&self, item_name: Option<&str>) -> Option<ItemIcon> {
+        self.player_item_catalog.icon(item_name?)
     }
 }
 
@@ -1070,151 +999,32 @@ fn player_root_mut(tag: &mut NbtTag) -> Result<&mut indexmap::IndexMap<String, N
     }
 }
 
-fn normalize_item_id(value: &str) -> String {
-    let value = value.trim().to_ascii_lowercase();
-    if value.contains(':') {
-        value
-    } else {
-        format!("minecraft:{value}")
-    }
+type CatalogCell = OnceLock<Arc<PlayerCatalog>>;
+#[derive(Default)]
+struct CatalogReferences {
+    loading: std::sync::Weak<CatalogCell>,
+    ready: std::sync::Weak<PlayerCatalog>,
 }
 
-type PlayerItemCatalogSlot = Arc<OnceLock<Arc<PlayerCatalog>>>;
-
-fn player_item_catalog_slot(instance_root: &Path) -> PlayerItemCatalogSlot {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, PlayerItemCatalogSlot>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut cache = cache
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    Arc::clone(
-        cache
-            .entry(instance_root.to_path_buf())
-            .or_insert_with(|| Arc::new(OnceLock::new())),
-    )
+fn catalog_references() -> &'static Mutex<HashMap<PathBuf, CatalogReferences>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CatalogReferences>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-pub(super) fn cached_item_catalog_snapshot(
-    instance_root: &Path,
-) -> Option<Arc<PlayerCatalog>> {
-    player_item_catalog_slot(instance_root).get().cloned()
+fn player_item_catalog_slot(instance_root: &Path) -> Arc<CatalogCell> {
+    let mut cache = catalog_references().lock().unwrap_or_else(|e| e.into_inner());
+    // Do not keep archive handles alive after the last map window releases them.
+    cache.retain(|_, refs| refs.loading.strong_count() != 0 || refs.ready.strong_count() != 0);
+    let refs = cache.entry(instance_root.to_owned()).or_default();
+    if let Some(slot) = refs.loading.upgrade() { return slot; }
+    let slot = Arc::new(refs.ready.upgrade().map(OnceLock::from).unwrap_or_default());
+    refs.loading = Arc::downgrade(&slot);
+    slot
 }
 
-fn player_resource_pack_roots(instance_root: &Path) -> Vec<PathBuf> {
-    let root = instance_root.join("data").join("resource_packs");
-    let mut out = Vec::new();
-    for name in ["vanilla", "chemistry"] {
-        let p = root.join(name);
-        if p.is_dir() {
-            out.push(p);
-        }
-    }
-    let mut versioned = Vec::<(String, PathBuf)>::new();
-    if let Ok(entries) = fs::read_dir(&root) {
-        for e in entries.flatten() {
-            let p = e.path();
-            if !p.is_dir() {
-                continue;
-            }
-            let Some(name) = p.file_name().and_then(|v| v.to_str()) else {
-                continue;
-            };
-            if name.starts_with("vanilla_") || name.starts_with("chemistry_") {
-                versioned.push((name.to_ascii_lowercase(), p));
-            }
-        }
-    }
-    versioned.sort_by(|a, b| {
-        let af = if a.0.starts_with("vanilla_") { 0 } else { 1 };
-        let bf = if b.0.starts_with("vanilla_") { 0 } else { 1 };
-        af.cmp(&bf).then_with(|| b.0.cmp(&a.0))
-    });
-    out.extend(versioned.into_iter().map(|(_, p)| p));
-    out
-}
-fn add_texture(
-    by_id: &mut BTreeMap<String, PlayerItemTexture>,
-    pack: &Path,
-    key: &str,
-    texture: &str,
-) {
-    let path = pack.join(format!("{texture}.png"));
-    if !path.is_file() {
-        return;
-    }
-    let id = normalize_item_id(key);
-    by_id
-        .entry(id.clone())
-        .or_insert_with(|| PlayerItemTexture {
-            id: SharedString::from(id),
-            label: SharedString::from(key.replace('_', " ")),
-            path: Arc::<Path>::from(path.into_boxed_path()),
-        });
-}
-fn scan_flat_textures(by_id: &mut BTreeMap<String, PlayerItemTexture>, dir: &Path) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for e in entries.flatten() {
-        let path = e.path();
-        if !path
-            .extension()
-            .and_then(|v| v.to_str())
-            .is_some_and(|v| v.eq_ignore_ascii_case("png"))
-        {
-            continue;
-        }
-        let Some(stem) = path.file_stem().and_then(|v| v.to_str()).map(str::to_owned) else {
-            continue;
-        };
-        if stem.ends_with("_0") || stem.ends_with("_1") {
-            continue;
-        }
-        let id = normalize_item_id(&stem);
-        by_id
-            .entry(id.clone())
-            .or_insert_with(|| PlayerItemTexture {
-                id: SharedString::from(id),
-                label: SharedString::from(stem.replace('_', " ")),
-                path: Arc::<Path>::from(path.into_boxed_path()),
-            });
-    }
-}
-fn load_item_catalog(instance_root: &Path) -> PlayerCatalog {
-    let mut by_id = BTreeMap::<String, PlayerItemTexture>::new();
-    for pack in player_resource_pack_roots(instance_root) {
-        let textures = pack.join("textures");
-        for atlas in ["item_texture.json", "terrain_texture.json"] {
-            let file = textures.join(atlas);
-            if let Ok(bytes) = fs::read(file)
-                && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes)
-                && let Some(data) = value.get("texture_data").and_then(|v| v.as_object())
-            {
-                for (key, entry) in data {
-                    if let Some(texture) = texture_reference(entry) {
-                        add_texture(&mut by_id, &pack, key, texture);
-                    }
-                }
-            }
-        }
-        scan_flat_textures(&mut by_id, &textures.join("items"));
-        scan_flat_textures(&mut by_id, &textures.join("blocks"));
-    }
-    PlayerCatalog::build(by_id)
-}
-
-fn texture_reference(value: &serde_json::Value) -> Option<&str> {
-    if let Some(value) = value.as_str() {
-        return Some(value);
-    }
-    let textures = value.get("textures")?;
-    if let Some(value) = textures.as_str() {
-        return Some(value);
-    }
-    textures
-        .as_array()?
-        .first()
-        .and_then(serde_json::Value::as_str)
+pub(super) fn cached_item_catalog_snapshot(instance_root: &Path) -> Option<Arc<PlayerCatalog>> {
+    catalog_references().lock().unwrap_or_else(|e| e.into_inner())
+        .get(instance_root).and_then(|refs| refs.ready.upgrade())
 }
 
 pub(super) fn nbt_compound(tag: &NbtTag) -> Option<&indexmap::IndexMap<String, NbtTag>> {

@@ -34,6 +34,7 @@ mod panels;
 mod player_item_menu;
 mod player_map_preview;
 mod player_panel;
+mod player_item_icons;
 mod player_workspace;
 mod players;
 mod prelude;
