@@ -186,9 +186,9 @@ Removing unused compatibility APIs alone is not a measured performance improveme
 
 ## 5. Backend selection
 
-- Windows default build: DX11 (target dependency) + DX12 + Vulkan + OpenGL; the application
-  default backend is `dx11` and can be changed in settings.
-- Linux: Vulkan (default) + OpenGL 4.5; Wayland/X11 is selected by the gpui platform layer.
+- Windows releases ship only DX11. Default local builds also enable DX12, Vulkan and OpenGL,
+  which can be selected in settings.
+- Linux releases ship both Vulkan (default) and OpenGL 4.5. The GPUI platform layer selects Wayland or X11.
 - macOS: application support is in the planning and technical specification phase and is not
   yet available; GPUI maintains its Metal target implementation, which does not imply that
   the launcher or GDK game launch is available.

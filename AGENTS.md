@@ -4,7 +4,7 @@
 
 ## 1. 项目概况
 
-BMCBL 是基于 Rust + GPUI 的 Minecraft Bedrock 原生桌面启动器。Windows 为主平台，Linux 处于测试阶段，macOS 支持处于规划与技术规范设计阶段，尚未提供应用支持。
+BMCBL 是基于 Rust + GPUI 的 Minecraft Bedrock 原生桌面启动器。Windows 和 Linux 均为正式支持平台；macOS 尚在规划中，未提供应用支持。各功能的平台限制见[项目说明](README.md)。
 
 ## 2. 按任务读取
 

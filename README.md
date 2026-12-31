@@ -6,12 +6,11 @@
 
 Better Minecraft Bedrock Launcher（BMCBL）是一个使用 Rust + GPUI 构建的
 Minecraft Bedrock Edition 桌面启动器。当前版本已经从 Tauri / WebView / React
-架构完全迁移到 GPUI 原生界面，核心目标是在 Windows 上提供可下载、可管理、
-可编辑地图的单体桌面启动器。
+架构完全迁移到 GPUI 原生界面，可在 Windows 和 Linux 上下载和管理游戏、编辑地图。
 
-> 当前状态：Windows 是主要支持平台；Linux 的 GDK 游戏启动链路处于测试阶段，已经可以
-> 通过 Proton / Wine 正常运行 GDK 游戏，并通过托管 Xbox 会话与 Rust 运行时提供个人资料、
-> 头像、在线状态、好友和成就等在线能力（Realms 等能力仍取决于账号订阅、游戏版本与微软服务）。
+> Windows 10/11 和 Linux 均为正式支持平台。Linux 通过 Proton / Wine 运行 GDK 游戏，
+> 使用 RoundMCDev GDK-Proton / UMU 登录托管 Xbox 账号时，可读取个人资料、
+> 头像、在线状态、好友列表和成就。Realms 的可用性仍取决于账号订阅、游戏版本与微软服务。
 > macOS 支持处于规划与技术规范设计阶段，目前尚未提供应用支持。
 
 ## 项目状态
@@ -19,24 +18,23 @@ Minecraft Bedrock Edition 桌面启动器。当前版本已经从 Tauri / WebVie
 | 项目 | 状态 |
 | --- | --- |
 | UI 框架 | GPUI 原生界面，非 WebView |
-| 主要平台 | Windows 10 / Windows 11（主要支持平台） |
-| Linux | 测试阶段：支持通过 Proton / Wine 运行 GDK 游戏；托管 Xbox 个人资料、在线状态、好友与成就可用 |
+| Windows 10 / 11 | 正式支持 UWP 和 GDK 游戏启动 |
+| Linux | 正式支持通过 Proton / Wine 运行 GDK 游戏；托管 Xbox 登录使用 RoundMCDev GDK-Proton / UMU |
 | macOS | 规划与技术规范设计阶段，尚未提供应用支持 |
 | Minecraft 版本类型 | UWP、GDK，含正式版 / 预览版 / 教育版相关分支 |
-| 渲染后端 | GPUI nova-gfx 路径，Windows 提供 DX11、DX12、Vulkan、OpenGL 4.5，默认 DX11；Linux 提供 Vulkan、OpenGL 4.5，默认 Vulkan |
+| 正式版渲染后端 | Windows：DX11；Linux：Vulkan（默认）和 OpenGL 4.5 |
 | 插件系统 | WASM 沙箱插件，API 版本 `1.0.0` |
 | 许可证 | GPL-3.0 |
 | 变更记录 | [CHANGELOG.md](CHANGELOG.md) |
 
 ## 功能支持图表
 
-下表按当前代码中的实际模块和启动路径整理；“测试阶段”表示功能已经接入，但仍需要更多
-真实环境验证，不等同于稳定发布承诺。
+下表按功能标注支持状态。“测试阶段”仅指对应功能，不代表整个平台处于测试阶段。
 
 | 功能 | 状态 | 说明 |
 | --- | --- | --- |
 | Windows UWP / GDK 启动 | ✅ 支持 | 支持正式版、预览版、教育版等版本分支 |
-| Linux GDK 游戏启动 | 🧪 测试阶段 | 通过 Proton / Wine 运行；基本游戏运行与托管 Xbox 个人资料、在线状态、好友和成就可用，目前仅 RoundMCDev / UMU 登录路径有明确支持 |
+| Linux GDK 游戏启动 | ✅ 支持 | 通过 Proton / Wine 运行；基本游戏运行与托管 Xbox 个人资料、在线状态、好友和成就可用，目前仅 RoundMCDev / UMU 登录路径有明确支持 |
 | 游戏版本下载与安装 | ✅ 支持 | 版本搜索、筛选、本地包识别、重新下载和完整性检查 |
 | CurseForge 资源 | ✅ 支持 | 浏览、筛选、分页、详情、分享导入和 Bedrock 资源安装 |
 | 资源与存档管理 | ✅ 支持 | Mod、资源包、行为包、地图、截图、服务器和备份操作 |
