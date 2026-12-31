@@ -757,6 +757,7 @@ impl ManagePageView {
                         Kind::Config | Kind::Users => {}
                         Kind::Screenshot => {
                             self.visible_screenshots_key = None;
+                            self.close_screenshot_details(cx);
                             self.thumbnails.update_screenshots(&Arc::from([]), &[], cx);
                         }
                         Kind::Server => self.visible_servers_key = None,
@@ -974,6 +975,7 @@ impl ManagePageView {
                 let changed_paths = self.asset_images.apply_screenshots(entries, cx);
                 self.thumbnails
                     .update_screenshots(entries, &changed_paths, cx);
+                self.update_screenshot_details(entries, same_scope, screenshot_layout_changed, cx);
                 if same_scope && ready && change != Presentation::Layout {
                     return;
                 }

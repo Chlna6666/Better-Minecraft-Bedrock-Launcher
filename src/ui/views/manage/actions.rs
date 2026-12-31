@@ -262,6 +262,9 @@ impl ManagePageView {
             return;
         }
         self.asset_watch.clear();
+        if tab != ManageTab::Screenshot {
+            self.close_screenshot_details(cx);
+        }
         if tab != ManageTab::VersionSettings {
             self.loader_dialog_path = None;
         }

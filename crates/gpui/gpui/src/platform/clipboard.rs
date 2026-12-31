@@ -70,6 +70,29 @@ impl ClipboardItem {
         }
     }
 
+    /// Prepares interoperable lossless clipboard representations of raster pixels.
+    /// Run this off the UI thread: both encoders can process a full-resolution image.
+    pub fn from_bitmap(bitmap: &image::DynamicImage) -> Result<Self> {
+        let mut png = Vec::new();
+        bitmap.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)?;
+        let png = ClipboardImage::from_bytes(ImageFormat::Png, png);
+        #[cfg(windows)]
+        {
+            // A registered PNG retains alpha; CF_DIB also reaches bitmap-only consumers.
+            let rgb = bitmap.to_rgb8();
+            let mut bmp = Vec::new();
+            image::codecs::bmp::BmpEncoder::new(&mut bmp).encode(
+                &rgb, rgb.width(), rgb.height(), image::ExtendedColorType::Rgb8,
+            )?;
+            let bmp = ClipboardImage::from_bytes(ImageFormat::Bmp, bmp);
+            Ok(Self::from_entries(vec![png.into(), bmp.into()]))
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(png.into())
+        }
+    }
+
     /// Concatenates together all the ClipboardString entries in the item.
     /// Returns None if there were no ClipboardString entries.
     pub fn text(&self) -> Option<String> {

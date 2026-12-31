@@ -37,7 +37,8 @@ pub struct ManagePageView {
     pub(super) pending_mod_import_dialogs: VecDeque<ModTypeDialogState>,
     pub(super) pending_mod_import_items: Vec<crate::core::native_mods::NativeModImportItem>,
     pub(super) server_editor_dialog: Option<ServerEditorDialogState>,
-    pub(super) screenshot_preview: Option<ScreenshotPreview>,
+    pub(super) screenshot_copy: Option<Task<()>>,
+    pub(super) screenshot_details: Option<Entity<ScreenshotDetailsView>>,
     pub(super) appearance_source: Option<ManageAssetEntry>,
     pub(super) appearance_preview: Option<(
         SharedString,
@@ -99,8 +100,12 @@ impl ManagePageView {
                 if !this.active {
                     return;
                 }
-                let signature =
-                    ManagePageRenderSignature::from_state(cx.global::<ManagePageState>());
+                let state = cx.global::<ManagePageState>();
+                let close_details = state.tab != ManageTab::Screenshot || state.asset_selection_mode;
+                let signature = ManagePageRenderSignature::from_state(state);
+                if close_details {
+                    this.close_screenshot_details(cx);
+                }
                 if this.last_global_render_signature != signature {
                     this.last_global_render_signature = signature;
                     cx.notify();
@@ -176,7 +181,8 @@ impl ManagePageView {
             pending_mod_import_dialogs: VecDeque::new(),
             pending_mod_import_items: Vec::new(),
             server_editor_dialog: None,
-            screenshot_preview: None,
+            screenshot_copy: None,
+            screenshot_details: None,
             appearance_source: None,
             appearance_preview: None,
             level_dat_editor: None,
@@ -209,8 +215,8 @@ impl ManagePageView {
         }
         self.active = active;
         if !active {
+            self.screenshot_details = None;
             self.world_account = None;
-            self.screenshot_preview = None;
             self.appearance_preview = None;
             self.appearance_source = None;
         }

@@ -17,7 +17,7 @@ use windows::Win32::{
             RegisterClipboardFormatW, SetClipboardData,
         },
         Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
-        Ole::{CF_HDROP, CF_UNICODETEXT},
+        Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT},
     },
     UI::{
         Input::KeyboardAndMouse::GetActiveWindow,
@@ -181,8 +181,14 @@ fn format_to_type(item_format: u32) -> &'static ClipboardFormatType {
     FORMATS_MAP.get(&item_format).unwrap()
 }
 
-// Currently, we only write the first item.
+// The first entry is the primary representation. A prepared bitmap can include
+// a BMP alternative for Windows applications that only request CF_DIB.
 fn write_clipboard_item(item: ClipboardItem) -> Result<()> {
+    let dib = match item.entries() {
+        [ClipboardEntry::Image(_), ClipboardEntry::Image(bmp), ..]
+            if bmp.format == ImageFormat::Bmp => Some(packed_dib(bmp.bytes())?),
+        _ => None,
+    };
     unsafe {
         EmptyClipboard()?;
     }
@@ -193,6 +199,9 @@ fn write_clipboard_item(item: ClipboardItem) -> Result<()> {
             }
             ClipboardEntry::Image(image) => {
                 write_image_to_clipboard(image)?;
+                if let Some(dib) = dib {
+                    set_data_to_clipboard(dib, CF_DIB.0 as u32)?;
+                }
             }
         },
         None => {
@@ -200,6 +209,15 @@ fn write_clipboard_item(item: ClipboardItem) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn packed_dib(bmp: &[u8]) -> Result<&[u8]> {
+    // An uncompressed Windows BMP has a 14-byte BITMAPFILEHEADER that is
+    // not part of a packed DIB; the DIB header, color table and pixels remain.
+    anyhow::ensure!(bmp.len() >= 54 && bmp.starts_with(b"BM"), "Invalid clipboard bitmap");
+    let offset = u32::from_le_bytes(bmp[10..14].try_into()?) as usize;
+    anyhow::ensure!((54..bmp.len()).contains(&offset), "Invalid clipboard bitmap offset");
+    Ok(&bmp[14..])
 }
 
 fn write_string_to_clipboard(item: &ClipboardString) -> Result<()> {
@@ -262,8 +280,6 @@ fn write_image_to_clipboard(item: &ClipboardImage) -> Result<()> {
         }
         ImageFormat::Png => {
             set_data_to_clipboard(item.bytes(), *CLIPBOARD_PNG_FORMAT)?;
-            let png_bytes = convert_image_to_png_format(item.bytes(), ImageFormat::Png)?;
-            set_data_to_clipboard(&png_bytes, *CLIPBOARD_PNG_FORMAT)?;
         }
         ImageFormat::Jpeg => {
             set_data_to_clipboard(item.bytes(), *CLIPBOARD_JPG_FORMAT)?;

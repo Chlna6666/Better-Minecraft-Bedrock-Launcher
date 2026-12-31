@@ -1551,6 +1551,11 @@ pub fn render_manage_overlay(
     if let Some(menu) = view.read(cx).instance_menu.clone() {
         return Some(instance_menu(menu, colors, view, cx));
     }
+    if cx.global::<ManagePageState>().tab == ManageTab::Screenshot
+        && let Some(details) = view.read(cx).screenshot_details.clone()
+    {
+        return Some(screenshots_tab::render_screenshot_details(&details, colors, view.downgrade(), cx));
+    }
     if let Some((title, preview, handle)) = view.read(cx).appearance_preview.clone() {
         let close = handle.clone();
         let owner = view.downgrade();
@@ -1589,11 +1594,6 @@ pub fn render_manage_overlay(
             }),
             modal::DismissOptions::default().with_handle(handle),
         ));
-    }
-    if cx.global::<ManagePageState>().tab == ManageTab::Screenshot
-        && let Some(photo) = view.read(cx).screenshot_preview.as_ref()
-    {
-        return Some(render_screenshot_preview(photo, colors, view.downgrade()));
     }
     let (confirm_dialog, value_prompt, mod_type_dialog, server_editor_dialog, mod_updates_dialog) =
         view.read_with(cx, |this, cx| {
