@@ -240,3 +240,6 @@ WelcomeGuide.lesson.account.privacy.step2.label=실행 시 처리
 WelcomeGuide.lesson.account.privacy.step2.body=Windows GDK는 일회용 비공개 통로로 세션을 전달합니다. Linux UMU에서는 실행기가 익명 표준 입력 파이프로 동일한 세션을 BLoader에 단방향 전달하고, BLoader가 프로세스 내에서 Rust xgameruntime.dll로 전달합니다. 레지스트리, 디스크, 환경 변수, 명령줄에는 기록하지 않습니다.
 WelcomeGuide.lesson.account.privacy.step3.label=로그아웃 범위
 WelcomeGuide.lesson.account.privacy.step3.body=BMCBL에서 저장한 해당 계정과 새로 고침 토큰을 삭제합니다. Windows Xbox나 다른 기기에서는 로그아웃되지 않습니다. 이름과 ID, 프로필 사진 캐시가 남을 수 있습니다.
+
+@linux.VersionSettingsModal.data_system=게임 기본 위치(호환 환경)
+@linux.VersionSettingsModal.data_system_desc=현재 인스턴스의 Wine/Proton 데이터 폴더를 사용하며 다른 인스턴스와 자동으로 공유하지 않습니다.

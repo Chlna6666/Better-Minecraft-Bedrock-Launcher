@@ -27,7 +27,7 @@ pub(super) fn render_cards(
         )
         .into_any_element(),
     ];
-    if cfg!(windows) {
+    if cfg!(any(windows, target_os = "linux")) {
         cards.push(render_data_location(state, colors, view_handle).into_any_element());
     }
     cards

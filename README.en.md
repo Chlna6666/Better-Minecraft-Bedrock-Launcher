@@ -39,6 +39,8 @@ are no longer part of the main UI path.
   incremental world backups using HTTPS WebDAV, S3-compatible storage or a sync folder.
 - CurseForge browsing/import and management of mods, resource packs, behavior packs, maps,
   screenshots and servers.
+- Windows and Linux GDK instances can use the game default, an isolated instance folder, or a registered custom data directory. On Linux, the default follows the active Windows profile in the instance’s Wine/Proton prefix, not a fixed `steamuser` folder.
+- Worlds, screenshots, and game options stay scoped to the player. Resource, behavior, skin, and cape packs also include `Shared` within the same data root. Instances may explicitly use the same custom directory; switching locations does not migrate existing saves.
 - Skin management and previews, including 4D/custom geometry skins.
 - Map editing is in testing; back up your world before using the editor.
 - Advanced map editor: streaming 2D tiles and an independent 3D editor with multiple selection

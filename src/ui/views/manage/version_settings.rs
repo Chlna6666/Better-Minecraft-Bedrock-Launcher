@@ -168,13 +168,15 @@ pub(super) fn render_page(
         .into_any_element(),
     );
     let mut launch = Vec::new();
-    if cfg!(windows) && is_gdk {
+    if cfg!(any(windows, target_os = "linux")) && is_gdk {
         launch.extend(compatibility::data_rows(
             state,
             colors,
             view_handle.clone(),
             !busy,
         ));
+    }
+    if cfg!(windows) && is_gdk {
         launch.push(
             toggle_row(
                 "settings-debug-console",
@@ -439,8 +441,11 @@ pub(super) fn render_loading(
             ))
         });
     let mut launch = Vec::new();
+    if cfg!(any(windows, target_os = "linux")) && platform {
+        launch.extend([140., 164.]);
+    }
     if cfg!(windows) && platform {
-        launch.extend([140., 164., 42.]);
+        launch.push(42.);
     }
     if cfg!(windows) && supports_editor_mode(version) {
         launch.push(42.);

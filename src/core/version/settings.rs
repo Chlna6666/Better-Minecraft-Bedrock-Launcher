@@ -384,7 +384,7 @@ fn save_version_config_to_directory(
     write_json_atomically(&root_path, &serde_json::Value::Object(root))
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) fn initialize_gdk_data_location(
     directory: &Path,
     location: crate::core::minecraft::paths::GameDataLocation,
@@ -434,7 +434,7 @@ pub async fn save_version_config(folder_name: String, config: VersionConfig) -> 
 mod tests {
     use super::*;
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn changing_gdk_data_location_keeps_existing_worlds_and_round_trips() {
         use crate::core::minecraft::paths::{GameDataLocation, read_data_redirection};

@@ -1506,7 +1506,8 @@ pub(super) fn render_game_dialog(
 
     use crate::ui::components::game_install;
     let is_install = matches!(dialog.kind, GameDialogKind::ConfirmDownload);
-    let has_data_location = cfg!(windows) && dialog.is_gdk && is_install;
+    let has_data_location =
+        cfg!(any(windows, target_os = "linux")) && dialog.is_gdk && is_install;
     let layout = game_install::Layout::new(viewport, is_install, is_local_install_confirm, has_data_location);
     let layout = if is_install && !dialog.is_gdk && !is_local_install_confirm {
         layout.without_nodes()

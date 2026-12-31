@@ -28,7 +28,7 @@ pub(super) fn render(colors: &ThemeColors) -> Div {
         .unwrap_or_default();
     let entries = super::overview::surface(colors)
         .child(section(colors, &config, DirectoryKind::Install))
-        .when(cfg!(windows), |view| {
+        .when(cfg!(any(windows, target_os = "linux")), |view| {
             view.child(section(colors, &config, DirectoryKind::Data))
         });
     super::overview::group(t!("Settings.directories"), entries)

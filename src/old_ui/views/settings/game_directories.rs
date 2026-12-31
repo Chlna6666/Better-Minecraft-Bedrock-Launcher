@@ -30,7 +30,7 @@ pub(super) fn render(colors: &ThemeColors) -> Div {
         .flex_col()
         .gap(px(10.))
         .child(section(colors, &config, DirectoryKind::Install))
-        .when(cfg!(windows), |view| {
+        .when(cfg!(any(windows, target_os = "linux")), |view| {
             view.child(section(colors, &config, DirectoryKind::Data))
         })
 }

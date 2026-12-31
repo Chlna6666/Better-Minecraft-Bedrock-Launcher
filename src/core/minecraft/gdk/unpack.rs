@@ -66,7 +66,7 @@ fn run_unpack_gdk_task(
     version_dir: PathBuf,
     data_location: GameDataLocation,
 ) {
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     let _ = data_location;
     update_progress(
         &task_id,
@@ -99,7 +99,7 @@ fn run_unpack_gdk_task(
 
     match stream.extract_to(&version_dir, task_id.clone()) {
         Ok(()) => {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             if let Err(error) = crate::core::version::settings::initialize_gdk_data_location(
                 &version_dir,
                 data_location,

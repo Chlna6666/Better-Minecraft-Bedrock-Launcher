@@ -240,3 +240,6 @@ WelcomeGuide.lesson.account.privacy.step2.label=啟動時如何使用
 WelcomeGuide.lesson.account.privacy.step2.body=Windows GDK 使用一次性私有通道傳送工作階段。Linux UMU 由啟動器透過匿名引導管道（一次性金鑰）與本機抽象套接字把同一份工作階段單向交給 BLoader，再由 BLoader 在行程內轉送給 Rust xgameruntime.dll；不寫入登錄檔、磁碟、環境變數或命令列。
 WelcomeGuide.lesson.account.privacy.step3.label=登出的範圍
 WelcomeGuide.lesson.account.privacy.step3.body=確認登出會移除 BMCBL 儲存的該帳號與重新整理權杖，不會登出系統 Xbox 或其他裝置。頭像、玩家名稱及編號等快取仍可能保留。
+
+@linux.VersionSettingsModal.data_system=遊戲預設（相容環境）
+@linux.VersionSettingsModal.data_system_desc=使用目前執行個體的 Wine/Proton 資料夾，不會自動與其他執行個體共用。

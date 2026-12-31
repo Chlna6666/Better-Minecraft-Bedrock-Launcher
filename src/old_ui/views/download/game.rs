@@ -2150,7 +2150,7 @@ pub(super) fn render_game_dialog(
     let install_location = matches!(dialog.kind, GameDialogKind::ConfirmDownload)
         .then(|| render_install_location(colors, install_parent));
     let data_location =
-        (cfg!(windows) && dialog.is_gdk && matches!(dialog.kind, GameDialogKind::ConfirmDownload))
+        (cfg!(any(windows, target_os = "linux")) && dialog.is_gdk && matches!(dialog.kind, GameDialogKind::ConfirmDownload))
             .then(|| {
                 crate::old_ui::components::game_data_location::render(
                     colors,

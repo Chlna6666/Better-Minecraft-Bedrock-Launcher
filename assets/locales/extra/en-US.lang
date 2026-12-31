@@ -244,3 +244,6 @@ WelcomeGuide.lesson.account.privacy.step2.label=At launch
 WelcomeGuide.lesson.account.privacy.step2.body=Windows GDK uses a one-time private channel. On Linux UMU, the launcher sends the same session one-way through an anonymous bootstrap pipe (one-time key) and a local abstract socket to BLoader, which forwards it in-process to the Rust xgameruntime.dll. Credentials are never written to the registry, disk, environment, or command line.
 WelcomeGuide.lesson.account.privacy.step3.label=Signing out
 WelcomeGuide.lesson.account.privacy.step3.body=Signing out removes that account and refresh token from BMCBL, not from Xbox on Windows or other devices. Cached names, player IDs and avatars may remain.
+
+@linux.VersionSettingsModal.data_system=Game default (compatibility environment)
+@linux.VersionSettingsModal.data_system_desc=Use the current instance’s Wine/Proton data directory without automatically sharing it with other instances.
