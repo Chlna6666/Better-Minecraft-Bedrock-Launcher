@@ -34,32 +34,20 @@ pub(super) fn render(colors: &ThemeColors) -> Div {
     super::overview::group(t!("Settings.directories"), entries)
 }
 
-pub(super) fn storage_library_row(colors: &ThemeColors) -> Div {
+pub(super) fn storage_library_row(colors: &ThemeColors) -> Stateful<Div> {
     let count = settings::read()
         .map(|config| DirectoryKind::Install.entries(&config.game).len())
         .unwrap_or(0);
-    super::rows::form_row(colors)
-        .border_t(px(0.))
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .child(t!("Storage.version_libraries")),
-        )
-        .child(
-            ghost_button(
-                &colors.system_actions(),
-                "storage-version-libraries",
-                t!("Storage.version_library_count", count = count),
-            )
-            .on_click(|event, _, cx| {
-                if event.standard_click() {
-                    cx.update_global(|s: &mut SettingsPageState, _| {
-                        s.storage_directories_open = true
-                    });
-                }
-            }),
-        )
+    super::overview::row(
+        colors,
+        "storage-version-libraries",
+        super::overview::icon(colors, lucide_gpui::icon!(folder_open)),
+        t!("Storage.version_libraries"),
+        t!("Storage.version_library_count", count = count),
+        None,
+        false,
+        |cx| cx.update_global(|s: &mut SettingsPageState, _| s.storage_directories_open = true),
+    )
 }
 
 pub(super) fn render_storage_library(colors: &ThemeColors) -> AnyElement {

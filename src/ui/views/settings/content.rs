@@ -34,7 +34,7 @@ pub(super) fn render_settings_content(
             customization::render_customization_tab(colors, i18n, state, system_font_names, mode)
                 .into_any_element()
         }
-        SettingsTab::Storage => super::storage::render(colors, state).into_any_element(),
+        SettingsTab::Storage => super::storage::render(colors, state, window_width).into_any_element(),
         SettingsTab::Plugins => {
             plugins::render_plugins_tab(colors, i18n, state, plugin_model, window_width <= px(760.)).into_any_element()
         }

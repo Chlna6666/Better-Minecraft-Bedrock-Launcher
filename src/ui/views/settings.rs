@@ -178,6 +178,7 @@ impl SettingsPageView {
                 state.launcher_panel = None;
                 state.plugin_uninstall_confirmation = None;
                 state.plugin_list_actions_open = false;
+                state.storage_cleanup_confirmation = None;
             });
         }
         self.content_view
@@ -542,6 +543,9 @@ pub fn render_settings_overlay(
 
     if state.tab == SettingsTab::Storage && state.storage_directories_open {
         return Some(game_directories::render_storage_library(colors));
+    }
+    if state.tab == SettingsTab::Storage && let Some(bytes) = state.storage_cleanup_confirmation {
+        return Some(storage::confirm_cleanup(colors, i18n, bytes));
     }
 
     if state.tab == crate::ui::views::settings::state::SettingsTab::Launcher {

@@ -82,6 +82,7 @@ fn enter_page(state: &mut SettingsPageState, tab: SettingsTab, reset: bool, cx: 
     state.preview_dialog = None;
     state.launcher_panel = None;
     state.storage_directories_open = false;
+    state.storage_cleanup_confirmation = None;
     state.credits = false;
     state.credits_return_to_about = false;
     if reset {

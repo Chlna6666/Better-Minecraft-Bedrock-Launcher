@@ -4,6 +4,8 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+pub(crate) mod downloads;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Usage {
     pub files: u64,
@@ -19,9 +21,16 @@ impl Usage {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Instance {
+    pub folder: Arc<str>,
+    pub path: Arc<str>,
+    pub usage: Usage,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Report {
-    pub versions: Vec<(Arc<str>, Usage)>,
+    pub versions: Vec<Instance>,
     pub downloads: u64,
     pub partial: bool,
 }
@@ -30,13 +39,13 @@ impl Report {
     pub(crate) fn total(&self) -> u64 {
         self.versions
             .iter()
-            .fold(self.downloads, |total, (_, usage)| {
-                total.saturating_add(usage.bytes())
+            .fold(self.downloads, |total, instance| {
+                total.saturating_add(instance.usage.bytes())
             })
     }
 }
 
-const CACHE_SCHEMA: u8 = 1;
+const CACHE_SCHEMA: u8 = 2;
 const MAX_CACHE_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
@@ -92,25 +101,36 @@ fn save(path: &Path, report: &Report) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn inspect(versions: &[LaunchVersionEntry]) -> Report {
+pub(crate) fn inspect(versions: &[LaunchVersionEntry]) -> (Report, downloads::Snapshot) {
     let mut report = Report::default();
-    let cache = crate::utils::file_ops::downloads_dir();
-    if cache.try_exists().unwrap_or(true) {
-        report.downloads = measure(&cache, &mut report.partial).bytes();
-    }
+    let downloads = downloads::inspect(&mut report.partial);
+    report.downloads = downloads.bytes;
     let mut seen = std::collections::HashSet::new();
     for entry in versions {
         let root = Path::new(entry.path.as_ref());
         if seen.insert(root) {
-            report
-                .versions
-                .push((entry.folder.clone(), measure(root, &mut report.partial)));
+            report.versions.push(Instance {
+                folder: entry.folder.clone(),
+                path: entry.path.clone(),
+                usage: measure(root, &mut report.partial),
+            });
         }
     }
     report
         .versions
-        .sort_by_key(|(_, u)| std::cmp::Reverse(u.bytes()));
-    report
+        .sort_by_key(|instance| std::cmp::Reverse(instance.usage.bytes()));
+    (report, downloads)
+}
+
+fn is_link(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return true;
+        }
+    }
+    meta.is_symlink()
 }
 
 // Report logical sizes inside instance roots only. Redirected game data can be
@@ -132,16 +152,11 @@ fn measure(root: &Path, partial: &mut bool) -> Usage {
             *partial = true;
             continue;
         };
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                if meta.is_dir() {
-                    entries.skip_current_dir();
-                }
-                continue;
+        if is_link(&meta) {
+            if meta.is_dir() {
+                entries.skip_current_dir();
             }
+            continue;
         }
         if !meta.is_file() {
             continue;
@@ -188,14 +203,15 @@ mod tests {
         let path = dir.path().join("nested/storage-usage.json");
         assert!(load(&path).is_none());
         let old = Report {
-            versions: vec![(
-                Arc::from("test-instance"),
-                Usage {
+            versions: vec![Instance {
+                folder: Arc::from("test-instance"),
+                path: Arc::from("library/test-instance"),
+                usage: Usage {
                     files: 3,
                     worlds: 5,
                     packs: 7,
                 },
-            )],
+            }],
             downloads: 11,
             partial: false,
         };
@@ -214,7 +230,7 @@ mod tests {
         assert_eq!(load(&path).unwrap().total(), 0);
         std::fs::write(
             &path,
-            br#"{"schema":2,"report":{"versions":[],"downloads":0,"partial":false}}"#,
+            br#"{"schema":1,"report":{"versions":[],"downloads":0,"partial":false}}"#,
         )
         .unwrap();
         assert!(load(&path).is_none());

@@ -13,7 +13,8 @@ pub(super) fn settings_visible(state: &SettingsPageState) -> bool {
             && (state.background_dialog_open || state.theme_color_picker_popup_open))
         || (matches!(state.tab, SettingsTab::Game | SettingsTab::Storage)
             && state.directory_editor.is_some())
-        || (state.tab == SettingsTab::Storage && state.storage_directories_open)
+        || (state.tab == SettingsTab::Storage
+            && (state.storage_directories_open || state.storage_cleanup_confirmation.is_some()))
         || (state.tab == SettingsTab::Launcher
             && (state.launcher_connectivity_open || state.launcher_panel.is_some()))
         || (state.tab == SettingsTab::About
@@ -174,6 +175,7 @@ fn settings_projection(state: &SettingsPageState, agreement: &AgreementState) ->
     }
     state.directory_editor.is_some().hash(&mut hasher);
     state.storage_directories_open.hash(&mut hasher);
+    state.storage_cleanup_confirmation.hash(&mut hasher);
     if state.storage_directories_open {
         state.directory_revision.hash(&mut hasher);
     }

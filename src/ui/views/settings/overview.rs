@@ -12,7 +12,7 @@ pub(super) use crate::ui::components::page_shell::{
     preference_group as group, preference_group_stack as group_stack, preference_surface as surface,
 };
 
-fn icon(c: &ThemeColors, glyph: &'static str) -> AnyElement {
+pub(super) fn icon(c: &ThemeColors, glyph: &'static str) -> AnyElement {
     themed_icon(glyph, 21., c.text_primary).into_any_element()
 }
 
@@ -38,7 +38,7 @@ fn account_avatar(c: &ThemeColors, profile: Option<&XboxProfile>) -> AnyElement 
         .into_any_element()
 }
 
-fn row(
+pub(super) fn row(
     c: &ThemeColors,
     id: &'static str,
     avatar: AnyElement,

@@ -700,6 +700,14 @@ impl DownloadPageState {
         self.curseforge_mod_page_description_len = description_len;
     }
 
+    pub(crate) fn invalidate_downloads_index(&mut self) {
+        self.local_path_by_package.clear();
+        self.local_files.clear();
+        self.downloads_index_loaded = false;
+        self.downloads_index_loading = false;
+        self.downloads_index_request_id = self.downloads_index_request_id.wrapping_add(1);
+    }
+
     pub fn release_game_tab_state(&mut self) {
         self.loaded = false;
         self.loading = false;
@@ -708,11 +716,7 @@ impl DownloadPageState {
         self.versions.clear();
         self.versions_clock.invalidate();
         self.versions_revision = self.versions_revision.wrapping_add(1);
-        self.local_path_by_package.clear();
-        self.local_files.clear();
-        self.downloads_index_loaded = false;
-        self.downloads_index_loading = false;
-        self.downloads_index_request_id = self.downloads_index_request_id.wrapping_add(1);
+        self.invalidate_downloads_index();
         self.set_page_index(0);
         self.game_dialog = None;
         self.game_detail = None;

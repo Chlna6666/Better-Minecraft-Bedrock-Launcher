@@ -228,10 +228,10 @@ async fn remove_cached_file(dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
-struct Reservation(String);
+pub(in crate::core) struct Reservation(String);
 
 impl Reservation {
-    fn new(file_name: &str) -> Result<Self, String> {
+    pub(in crate::core) fn new(file_name: &str) -> Result<Self, String> {
         let key = if cfg!(windows) {
             file_name.to_lowercase()
         } else {

@@ -60,6 +60,10 @@ palette! {
     glass_edge:            0xffffff99, 0xffffff22;
     progress_track:        0xf4f5f7ff, 0x303136ff;
     progress_fill:         0x0877ecff, 0x409cffff;
+    storage_game:          0x4795efff, 0x5ca9ffff;
+    storage_worlds:        0x39b589ff, 0x51cf9fff;
+    storage_packs:         0x9977deff, 0xb595ffff;
+    storage_downloads:     0xf2a33eff, 0xffb859ff;
     badge_beta_bg:         0xecedf5ff, 0x292b32ff;
     badge_beta_text:       0x535a69ff, 0xbdc0d1ff;
     btn_primary_text:      0xffffffff, 0x17181bff;
