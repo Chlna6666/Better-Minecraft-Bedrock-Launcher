@@ -162,6 +162,13 @@ impl NovaRenderer {
                 let mut backend_guard = lock_backend(&backend);
                 let device = match &mut *backend_guard {
                     NovaBackend::OpenGl(device) => device,
+                    #[cfg(any(
+                        all(
+                            target_os = "windows",
+                            any(feature = "nova-gfx-dx11", feature = "nova-gfx-dx12")
+                        ),
+                        feature = "nova-gfx-vulkan"
+                    ))]
                     _ => anyhow::bail!("shared nova backend is not a OpenGL device"),
                 };
                 let device_elapsed = device_started_at.elapsed();
@@ -237,6 +244,11 @@ impl NovaRenderer {
                 let mut backend_guard = lock_backend(&backend);
                 let device = match &mut *backend_guard {
                     NovaBackend::Dx11(device) => device,
+                    #[cfg(any(
+                        feature = "nova-gfx-opengl",
+                        feature = "nova-gfx-dx12",
+                        feature = "nova-gfx-vulkan"
+                    ))]
                     _ => anyhow::bail!("shared nova backend is not a DX11 device"),
                 };
                 let device_elapsed = device_started_at.elapsed();
@@ -309,6 +321,11 @@ impl NovaRenderer {
                 let mut backend_guard = lock_backend(&backend);
                 let device = match &mut *backend_guard {
                     NovaBackend::Dx12(device) => device,
+                    #[cfg(any(
+                        feature = "nova-gfx-opengl",
+                        feature = "nova-gfx-dx11",
+                        feature = "nova-gfx-vulkan"
+                    ))]
                     _ => anyhow::bail!("shared nova backend is not a DX12 device"),
                 };
                 let device_elapsed = device_started_at.elapsed();
@@ -388,10 +405,7 @@ impl NovaRenderer {
             RendererBackend::NovaMetal => {
                 let backend = shared_device(RendererBackend::NovaMetal, renderer_options)?;
                 let mut backend_guard = lock_backend(&backend);
-                let device = match &mut *backend_guard {
-                    NovaBackend::Metal(device) => device,
-                    _ => anyhow::bail!("shared nova backend is not a Metal device"),
-                };
+                let NovaBackend::Metal(device) = &mut *backend_guard;
                 let surface = device
                     .create_surface(window, &SurfaceDescriptor { label: None })
                     .context("creating nova Metal surface")?;
@@ -465,6 +479,16 @@ impl NovaRenderer {
                 let mut backend_guard = lock_backend(&backend);
                 let device = match &mut *backend_guard {
                     NovaBackend::Vulkan(device) => device,
+                    #[cfg(any(
+                        all(
+                            feature = "nova-gfx-opengl",
+                            any(target_os = "windows", target_os = "linux", target_os = "android")
+                        ),
+                        all(
+                            target_os = "windows",
+                            any(feature = "nova-gfx-dx11", feature = "nova-gfx-dx12")
+                        )
+                    ))]
                     _ => anyhow::bail!("shared nova backend is not a Vulkan device"),
                 };
                 let device_elapsed = device_started_at.elapsed();

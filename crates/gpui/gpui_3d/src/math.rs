@@ -380,6 +380,7 @@ impl Mat4 {
     }
 
     /// Transforms a point, performing perspective division when `w` is nonzero.
+    #[rustversion::attr(since(1.101), optimize(speed))]
     pub fn transform_point(self, point: Vec3) -> Vec3 {
         let value = self.transform4([point.x, point.y, point.z, 1.0]);
         if value[3].abs() > f32::EPSILON {
@@ -469,6 +470,7 @@ impl Mat4 {
 impl Mul for Mat4 {
     type Output = Self;
 
+    #[rustversion::attr(since(1.101), optimize(speed))]
     fn mul(self, rhs: Self) -> Self::Output {
         let mut result = [[0.0; 4]; 4];
         for (column_index, result_column) in result.iter_mut().enumerate() {
@@ -501,6 +503,7 @@ impl Aabb {
     }
 
     /// Transforms the bounds using all eight corners.
+    #[rustversion::attr(since(1.101), optimize(speed))]
     pub fn transformed(self, matrix: Mat4) -> Self {
         let mut min = Vec3::new(f32::INFINITY, f32::INFINITY, f32::INFINITY);
         let mut max = Vec3::new(f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);

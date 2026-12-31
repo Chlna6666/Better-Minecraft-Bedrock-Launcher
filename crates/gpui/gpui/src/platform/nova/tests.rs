@@ -796,6 +796,77 @@ fn pending_atlas_upload_updates_existing_tile_in_place() {
 }
 
 #[test]
+fn bulk_upload_fields_preserve_scalar_shader_abi() {
+    let mut actual = vec![0xa5; 3];
+    let mut expected = actual.clone();
+
+    let mut background = crate::Background::default();
+    let color = crate::Rgba {
+        r: f32::from_bits(0x7fc0_1234),
+        g: -0.0,
+        b: 0.375,
+        a: 1.0,
+    };
+    background.solid = color;
+    background.gradient_angle_or_pattern_height = 37.5;
+    background.colors[0].color = color;
+    background.colors[0].percentage = 0.25;
+    background.colors[1].percentage = 0.875;
+    write_background(&mut actual, &background);
+    write_u32_vec(&mut expected, background.tag as u32);
+    write_u32_vec(&mut expected, background.color_space as u32);
+    write_rgba(&mut expected, background.solid);
+    write_f32_vec(&mut expected, background.gradient_angle_or_pattern_height);
+    for stop in background.colors {
+        write_rgba(&mut expected, stop.color);
+        write_f32_vec(&mut expected, stop.percentage);
+    }
+    write_u32_vec(&mut expected, 0);
+
+    let mut mask = crate::ContentMask::<crate::ScaledPixels>::default();
+    mask.bounds.origin.x = crate::ScaledPixels(-3.5);
+    mask.bounds.size.width = crate::ScaledPixels(17.25);
+    mask.corner_bounds.origin.y = crate::ScaledPixels(121.0);
+    mask.corner_radii.bottom_left = crate::ScaledPixels(2.5);
+    mask.corner_radii.bottom_right = crate::ScaledPixels(7.25);
+    write_content_mask(&mut actual, &mask);
+    write_bounds_scaled(&mut expected, &mask.bounds);
+    write_bounds_scaled(&mut expected, &mask.corner_bounds);
+    write_corners(&mut expected, &mask.corner_radii);
+
+    let mut tile = test_atlas_tile();
+    tile.texture_id.index = 17;
+    tile.padding = 2;
+    tile.bounds.origin.x = DevicePixels(-45);
+    tile.bounds.origin.y = DevicePixels(81);
+    tile.bounds.size.width = DevicePixels(27);
+    tile.bounds.size.height = DevicePixels(19);
+    write_atlas_tile(&mut actual, &tile);
+    write_u32_vec(&mut expected, tile.texture_id.index);
+    write_u32_vec(&mut expected, tile.texture_id.kind as u32);
+    write_u32_vec(&mut expected, tile.tile_id.0);
+    write_u32_vec(&mut expected, tile.padding);
+    write_bounds_device(&mut expected, &tile.bounds);
+
+    let transform = crate::TransformationMatrix {
+        rotation_scale: [[-0.0, 1.25], [-3.5, 2.75]],
+        translation: [41.0, -13.25],
+    };
+    write_transformation(&mut actual, &transform);
+    for row in transform.rotation_scale {
+        for value in row {
+            write_f32_vec(&mut expected, value);
+        }
+    }
+    for value in transform.translation {
+        write_f32_vec(&mut expected, value);
+    }
+
+    assert_eq!(actual.len(), 3 + 72 + 48 + 32 + 24);
+    assert_eq!(actual, expected);
+}
+
+#[test]
 fn quad_packer_matches_shader_storage_stride() {
     let mut bytes = Vec::new();
 

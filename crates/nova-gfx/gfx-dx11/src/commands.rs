@@ -120,7 +120,7 @@ impl Dx11Device {
         }
         // Shared invariant: attachments match the pass sample count and a resolve
         // destination is single-sampled.
-        let mut color_samples = Vec::with_capacity(targets.len());
+        let mut color_samples = ColorAttachmentSamples::with_capacity(targets.len());
         for target in targets {
             color_samples.push(match target {
                 RenderTarget::TextureView(id) => self.views.get(*id)?.sample_count,
@@ -137,7 +137,7 @@ impl Dx11Device {
         };
         gfx_core::validate_pass_attachments(
             pass.sample_count,
-            color_samples.into_iter(),
+            color_samples.iter().copied(),
             depth_samples,
             resolve_samples,
         )?;

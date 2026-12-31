@@ -1655,6 +1655,40 @@ fn read_components(
             "accessor byteStride is smaller than its element".into(),
         ));
     }
+    // Common float attributes (positions, normals, UVs) need no conversion.
+    // A single range check also covers interleaved and unaligned accessors.
+    if component_type == 5126
+        && count != 0
+        && element_size != 0
+        && let Some(data_len) = (count - 1)
+            .checked_mul(stride)
+            .and_then(|n| n.checked_add(element_size))
+        && let Some(data) = bytes.get(base_offset..).and_then(|s| s.get(..data_len))
+    {
+        let mut values = Vec::with_capacity(count * components);
+        if stride == element_size {
+            values.extend(
+                data.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(f32::from_le_bytes),
+            );
+        } else {
+            for element in data.chunks(stride) {
+                values.extend(
+                    element[..element_size]
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .copied()
+                        .map(f32::from_le_bytes),
+                );
+            }
+        }
+        return Ok(values);
+    }
+
     let mut values = vec![0.0_f32; count.saturating_mul(components)];
     for element in 0..count {
         let start = base_offset
@@ -1980,4 +2014,54 @@ fn float_array(value: Option<&Value>, expected: usize) -> Option<Vec<f32>> {
         .take(expected)
         .map(|value| value.as_f64().map(|value| value as f32))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GltfError, read_component, read_components};
+
+    #[test]
+    fn float_accessors_match_scalar_for_unaligned_and_interleaved_data() {
+        let values = [1.25_f32, -0.0, -3.5, 4.75, 0.0, 1.0];
+        for padding in [0, 4, 9] {
+            let mut bytes = vec![0xcd];
+            let stride = 12 + padding;
+            for (i, vertex) in values.chunks_exact(3).enumerate() {
+                if i != 0 {
+                    bytes.resize(bytes.len() + padding, 0xcc);
+                }
+                vertex.iter().for_each(|v| bytes.extend(v.to_le_bytes()));
+            }
+            let got = read_components(&bytes, 1, 5126, false, 3, 2, Some(stride)).unwrap();
+            for (i, value) in got.into_iter().enumerate() {
+                let offset = 1 + (i / 3) * stride + (i % 3) * 4;
+                let scalar = read_component(&bytes, offset, 5126, false).unwrap();
+                assert_eq!(value.to_bits(), scalar.to_bits());
+                assert_eq!(value.to_bits(), values[i].to_bits());
+            }
+            let truncated = read_components(
+                &bytes[..bytes.len() - 1],
+                1,
+                5126,
+                false,
+                3,
+                2,
+                Some(stride),
+            );
+            assert!(matches!(truncated, Err(GltfError::Invalid(_))));
+        }
+        assert!(matches!(
+            read_components(&[0; 16], 0, 5126, false, 3, 1, Some(8)),
+            Err(GltfError::Invalid(_))
+        ));
+        assert!(
+            read_components(&[], usize::MAX, 5126, false, 3, 0, None)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(matches!(
+            read_components(&[], usize::MAX, 5126, false, 3, 1, None),
+            Err(GltfError::Invalid(_))
+        ));
+    }
 }

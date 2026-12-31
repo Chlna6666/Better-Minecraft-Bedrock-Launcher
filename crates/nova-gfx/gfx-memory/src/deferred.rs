@@ -39,6 +39,7 @@ impl<T> DeferredFreeQueue<T> {
     }
 
     /// Removes and returns every payload accepted by `ready`.
+    #[rustversion::attr(since(1.101), optimize(speed))]
     #[must_use]
     pub fn collect_ready(&mut self, mut ready: impl FnMut(u64, &T) -> bool) -> Vec<T> {
         let mut completed = Vec::new();

@@ -206,21 +206,49 @@ impl OwnerStateRouting {
         &mut self, owner: Option<EntityId>, old: &[crate::StateRead], new: &[crate::StateRead],
     ) {
         if self.cursor.is_none() || old == new { return; }
-        for read in old {
-            if !new.iter().any(|next| next.id() == read.id()) {
-                Self::remove_state_owner(&mut self.index, read.id(), owner);
-            }
-        }
-        for read in new {
-            if !old.iter().any(|previous| previous.id() == read.id()) {
-                Self::insert_state_owner(&mut self.index, read.id(), owner);
-            }
-        }
+        // Boundaries often change only versions, append, or replace a few
+        // state observations. Strip identical identity prefixes and suffixes,
+        // but still revalidate the observation using the original journal.
+        let (old_changed, new_changed) = if old.len().max(new.len()) <= 8 {
+            (old, new)
+        } else {
+            let prefix = old.iter().zip(new).take_while(|(a, b)| a.id() == b.id()).count();
+            let suffix = old[prefix..].iter().rev().zip(new[prefix..].iter().rev())
+                .take_while(|(a, b)| a.id() == b.id()).count();
+            (&old[prefix..old.len() - suffix], &new[prefix..new.len() - suffix])
+        };
+        Self::for_each_missing_identity(old_changed, new, |identity| {
+            Self::remove_state_owner(&mut self.index, identity, owner);
+        });
+        Self::for_each_missing_identity(new_changed, old, |identity| {
+            Self::insert_state_owner(&mut self.index, identity, owner);
+        });
         if new.is_empty() {
             self.pending.retain(|&mut reader| reader != owner);
         } else if !self.revalidate(owner) {
             // A dense edit keeps the existing bounded fallback.
             self.reset();
+        }
+    }
+
+    fn for_each_missing_identity(
+        changed: &[crate::StateRead], other: &[crate::StateRead], mut visit: impl FnMut(usize),
+    ) {
+        // Small changes need no allocation. Dense, unrelated observations
+        // instead use an ephemeral membership set to bound quadratic work.
+        if changed.len() > 8 && changed.len().saturating_mul(other.len()) > 4096 {
+            let identities: FxHashSet<usize> = other.iter().map(crate::StateRead::id).collect();
+            for read in changed {
+                if !identities.contains(&read.id()) {
+                    visit(read.id());
+                }
+            }
+        } else {
+            for read in changed {
+                if !other.iter().any(|next| next.id() == read.id()) {
+                    visit(read.id());
+                }
+            }
         }
     }
 
@@ -1829,6 +1857,62 @@ mod view_invalidation_tests {
             assert_eq!(inner.global_read_dependencies[&(global, None)].as_ref().unwrap().as_slice(), &[right]);
             assert!(!inner.render_dependencies.contains_key(&departing));
         }
+    }
+
+    #[test]
+    fn dense_boundary_identity_delta_preserves_readers_and_pending_validation() {
+        let owner = Some(EntityId::from(1));
+        let other = Some(EntityId::from(2));
+        let mut versions: Vec<_> = (0..256)
+            .map(|_| Some(crate::StateVersion::default())).collect();
+        let read = |index: usize| crate::StateRead::new(versions[index].as_ref().unwrap());
+        let old: Vec<_> = (0..128).map(read).collect();
+        let mut routing = OwnerStateRouting {
+            cursor: Some(crate::StateMutationCursor::current()),
+            ..Default::default()
+        };
+        for item in &old {
+            OwnerStateRouting::insert_state_owner(&mut routing.index, item.id(), owner);
+            OwnerStateRouting::insert_state_owner(&mut routing.index, item.id(), other);
+        }
+        // An already-consumed mutation must still schedule revalidation
+        // despite the identical identity range.
+        versions[32].as_ref().unwrap().bump();
+        let changed: Vec<_> = (0..128).map(read).collect();
+        let previous_index = routing.index.clone();
+        routing.replace_boundary_states(owner, &old, &changed);
+        assert_eq!(routing.index, previous_index);
+        assert_eq!(routing.pending.as_slice(), &[owner]);
+
+        // A dense partial replacement keeps common identities and reader
+        // order even if the observation order changes or repeats an identity.
+        let mut replaced: Vec<_> = (64..192).rev().map(read).collect();
+        replaced.push(replaced[17].clone());
+        drop(versions[64].take());
+        routing.replace_boundary_states(owner, &changed, &replaced);
+        for item in &changed[..64] {
+            assert_eq!(routing.index[&item.id()].as_slice(), &[other]);
+        }
+        for item in &changed[64..] {
+            assert_eq!(routing.index[&item.id()].as_slice(), &[owner, other]);
+        }
+        for item in &replaced[..64] {
+            assert_eq!(routing.index[&item.id()].as_slice(), &[owner]);
+        }
+        assert_eq!(routing.index.len(), 192);
+        assert_eq!(routing.pending.as_slice(), &[owner]);
+        routing.replace_boundary_states(owner, &replaced, &[]);
+        assert_eq!(routing.index.len(), 128);
+        assert!(routing.index.values().all(|readers| readers.as_slice() == [other]));
+        assert!(routing.pending.is_empty());
+        assert!(routing.cursor.is_some());
+
+        // Dense publication shares the same bounded pending fallback.
+        routing.pending.extend((3..=6).map(|id| Some(EntityId::from(id))));
+        routing.replace_boundary_states(owner, &[], &replaced);
+        assert!(routing.cursor.is_none());
+        assert!(routing.index.is_empty());
+        assert!(routing.pending.is_empty());
     }
 
     #[test]

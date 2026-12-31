@@ -708,20 +708,21 @@ impl DirectWriteState {
                 let font_info = &state.fonts[first_run.font_id.0];
                 let format = font_info.format(components, font_size)?;
 
-                let layout = {
+                let (layout, text_utf16_length) = {
                     let text_wide: SmallVec<[u16; 256]> = text.encode_utf16().collect();
-                    components.factory.CreateTextLayout(
+                    let layout = components.factory.CreateTextLayout(
                         &text_wide,
                         &format,
                         f32::INFINITY,
                         f32::INFINITY,
-                    )?
+                    )?;
+                    (layout, text_wide.len() as u32)
                 };
                 let run_start = utf8_run_start(text, utf8_offset);
                 let run_end = utf8_run_end(text, run_start, first_run.len);
-                let current_text = &text[run_start..run_end];
                 utf8_offset = run_end;
-                let current_text_utf16_length = current_text.encode_utf16().count() as u32;
+                let current_text_utf16_length =
+                    first_run_utf16_length(text, run_start, run_end, text_utf16_length);
                 let text_range = DWRITE_TEXT_RANGE {
                     startPosition: utf16_offset,
                     length: current_text_utf16_length,
@@ -1642,6 +1643,17 @@ fn utf8_run_end(text: &str, start: usize, requested_len: usize) -> usize {
     end
 }
 
+// CreateTextLayout already consumed the full UTF-16 buffer. Most text labels
+// have a single run covering that exact range. Only reuse its length after
+// the existing UTF-8 run bounds have been clamped to character boundaries.
+fn first_run_utf16_length(text: &str, start: usize, end: usize, full_length: u32) -> u32 {
+    if start == 0 && end == text.len() {
+        full_length
+    } else {
+        text[start..end].encode_utf16().count() as u32
+    }
+}
+
 fn utf16_cluster_contains_cjk(text: &str, utf8_start: usize, utf16_len: usize) -> bool {
     let Some(rest) = text.get(utf8_start..) else {
         return false;
@@ -2056,7 +2068,7 @@ mod missing_glyph_tests {
 #[cfg(test)]
 mod tests {
     use super::{
-        ClusterAnalyzer, DirectWriteTextSystem, glyph_rendering_mode,
+        ClusterAnalyzer, DirectWriteTextSystem, first_run_utf16_length, glyph_rendering_mode,
         should_use_system_subpixel_rendering, utf8_run_end, utf8_run_start,
         utf16_cluster_contains_cjk,
     };
@@ -2408,6 +2420,38 @@ mod tests {
         assert_eq!(utf8_run_start(&text, 1), 0);
         assert_eq!(utf8_run_end(&text, 3, 1), 3);
         assert!(text.is_char_boundary(utf8_run_end(&text, 0, 190)));
+    }
+
+    #[test]
+    fn first_run_utf16_length_matches_full_and_split_unicode_ranges() {
+        for text in [
+            "",
+            "ASCII Minecraft",
+            "中文日本語한글",
+            "العربية עברית",
+            "A👩‍🚀🧪e\u{301}𐐷",
+            "A\0B",
+        ] {
+            let wide_len = text.encode_utf16().count() as u32;
+            for requested in (0..=text.len() + 4).chain([usize::MAX]) {
+                let start = utf8_run_start(text, 0);
+                let end = utf8_run_end(text, start, requested);
+                assert!(text.is_char_boundary(start));
+                assert!(text.is_char_boundary(end));
+                assert_eq!(
+                    first_run_utf16_length(text, start, end, wide_len),
+                    text[start..end].encode_utf16().count() as u32,
+                );
+            }
+            for offset in 0..=text.len() {
+                let start = utf8_run_start(text, offset);
+                let end = utf8_run_end(text, start, text.len());
+                assert_eq!(
+                    first_run_utf16_length(text, start, end, wide_len),
+                    text[start..end].encode_utf16().count() as u32,
+                );
+            }
+        }
     }
 
     #[test]

@@ -130,6 +130,49 @@ struct PendingAtlasRemoval {
     tile: AtlasTile,
 }
 
+// A full physical identity hit is sufficient proof of the same logical tile,
+// but a miss is not: retained Scene copies can refer to a page before atlas
+// relocation. Always fall back to logical ID membership. A temporary logical
+// index amortizes many misses without allocating in the common exact-hit case.
+struct LiveAtlasTileLookup<'a> {
+    live_tiles: &'a FxHashSet<(AtlasTextureId, u32)>,
+    logical_ids: Option<FxHashSet<u32>>,
+    misses_until_index: u8,
+}
+
+impl<'a> LiveAtlasTileLookup<'a> {
+    fn new(
+        live_tiles: &'a FxHashSet<(AtlasTextureId, u32)>,
+        misses_until_index: u8,
+    ) -> Self {
+        Self {
+            live_tiles,
+            logical_ids: None,
+            misses_until_index,
+        }
+    }
+
+    fn contains(&mut self, texture_id: AtlasTextureId, tile_id: u32) -> bool {
+        if let Some(logical_ids) = &self.logical_ids {
+            return logical_ids.contains(&tile_id);
+        }
+        if self.live_tiles.contains(&(texture_id, tile_id)) {
+            return true;
+        }
+        if self.misses_until_index != 0 {
+            self.misses_until_index -= 1;
+            if self.misses_until_index == 0 {
+                let logical_ids: FxHashSet<u32> =
+                    self.live_tiles.iter().map(|(_, id)| *id).collect();
+                let contains = logical_ids.contains(&tile_id);
+                self.logical_ids = Some(logical_ids);
+                return contains;
+            }
+        }
+        self.live_tiles.iter().any(|(_, id)| *id == tile_id)
+    }
+}
+
 #[derive(Default)]
 struct AtlasBuildEntry {
     build: Mutex<()>,
@@ -477,10 +520,14 @@ impl NovaAtlas {
         live_tiles: &FxHashSet<(AtlasTextureId, u32)>,
     ) -> bool {
         let state = self.state.lock().expect("nova atlas lock poisoned");
+        // The preflight often stops on the first unprotected removal. Avoid
+        // building an index until a sufficiently large scene has many misses.
+        let mut lookup = LiveAtlasTileLookup::new(
+            live_tiles,
+            if live_tiles.len() > 64 { 16 } else { 0 },
+        );
         state.pending_removals.iter().any(|pending| {
-            !live_tiles
-                .iter()
-                .any(|(_, id)| *id == pending.tile.tile_id.0)
+            !lookup.contains(pending.tile.texture_id, pending.tile.tile_id.0)
         })
     }
 
@@ -497,10 +544,19 @@ impl NovaAtlas {
         live_tiles: &FxHashSet<(AtlasTextureId, u32)>,
     ) {
         let mut state = self.state.lock().expect("nova atlas lock poisoned");
-        let live_ids: FxHashSet<_> = live_tiles.iter().map(|(_, id)| *id).collect();
+        // Unlike preflight, retirement visits every item. One logical miss is
+        // worth indexing for a multi-item batch; one or two removals can scan.
+        let mut lookup = LiveAtlasTileLookup::new(
+            live_tiles,
+            if state.pending_removals.len() > 2 && !live_tiles.is_empty() {
+                1
+            } else {
+                0
+            },
+        );
         let pending_removals = std::mem::take(&mut state.pending_removals);
         for pending in pending_removals {
-            if live_ids.contains(&pending.tile.tile_id.0) {
+            if lookup.contains(pending.tile.texture_id, pending.tile.tile_id.0) {
                 state.pending_removals.push(pending);
             } else {
                 state.deallocate_tile(pending.tile);
@@ -1412,6 +1468,70 @@ mod tests {
         assert!(!atlas.has_pending_removals());
 
         atlas.remove(&key);
+        live_tiles.clear();
+        assert!(atlas.has_retirable_pending_removals(&live_tiles));
+        atlas.apply_pending_removals_except(&live_tiles);
+        assert!(!atlas.has_pending_removals());
+    }
+
+    #[test]
+    fn queued_retirement_preserves_logical_ids_across_old_texture_pages() {
+        let atlas = NovaAtlas::new();
+        atlas.clear_pending_uploads_for_test();
+        let mut tiles = Vec::new();
+        for i in 0..96usize {
+            let key = AtlasKey::Image(RenderImageParams {
+                image_id: ImageId(1000 + i),
+                frame_slot: 0,
+                pixel_format: ImagePixelFormat::Rgba8,
+            });
+            let tile = atlas.ensure_tile_with(key.clone(), &mut || {
+                Ok(Some((
+                    size(DevicePixels(1), DevicePixels(1)),
+                    Cow::Borrowed(&[1, 2, 3, 4]),
+                )))
+            }).unwrap().unwrap();
+            atlas.remove(&key);
+            tiles.push(tile);
+        }
+
+        // Simulate immutable Scene copies referring to older physical pages,
+        // including more than one page for the same logical tile. Leave two
+        // genuinely unreferenced tiles late in the queue.
+        let mut live_tiles = FxHashSet::default();
+        let mut protected = Vec::new();
+        let mut removed = Vec::new();
+        for (index, tile) in tiles.iter().enumerate() {
+            if matches!(index, 80 | 95) {
+                removed.push(tile.tile_id);
+                continue;
+            }
+            protected.push(tile.tile_id);
+            live_tiles.insert((
+                AtlasTextureId { index: tile.texture_id.index + 1000, ..tile.texture_id },
+                tile.tile_id.0,
+            ));
+            if index % 2 == 0 {
+                live_tiles.insert((tile.texture_id, tile.tile_id.0));
+            }
+        }
+
+        assert!(atlas.has_retirable_pending_removals(&live_tiles));
+        atlas.apply_pending_removals_except(&live_tiles);
+        {
+            let state = atlas.state.lock().unwrap();
+            assert_eq!(
+                state.pending_removals.iter().map(|pending| pending.tile.tile_id).collect::<Vec<_>>(),
+                protected,
+            );
+            for id in &protected {
+                assert!(state.placements.contains_key(id));
+            }
+            for id in &removed {
+                assert!(!state.placements.contains_key(id));
+            }
+        }
+        assert!(!atlas.has_retirable_pending_removals(&live_tiles));
         live_tiles.clear();
         assert!(atlas.has_retirable_pending_removals(&live_tiles));
         atlas.apply_pending_removals_except(&live_tiles);

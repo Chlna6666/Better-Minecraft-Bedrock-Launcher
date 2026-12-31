@@ -1,5 +1,4 @@
 use crate::{FontId, Pixels, SharedString};
-use itertools::Itertools as _;
 use smallvec::SmallVec;
 use std::{
     borrow::Borrow,
@@ -51,17 +50,26 @@ pub(super) struct CacheKeyRef<'a> {
 }
 
 // Decoration boundaries and empty runs do not change the glyph geometry.
-fn canonical_runs(runs: &[FontRun]) -> impl Iterator<Item = FontRun> + '_ {
-    runs.iter()
-        .copied()
-        .filter(|run| run.len != 0)
-        .coalesce(|mut a, b| {
-            if a.font_id != b.font_id {
-                return Err((a, b));
+// Consume each contiguous font run in-place without materializing a second
+// sequence. The first non-empty run of the next font remains unconsumed.
+fn canonical_runs(mut runs: &[FontRun]) -> impl Iterator<Item = FontRun> + '_ {
+    std::iter::from_fn(move || {
+        let mut current = loop {
+            let (run, rest) = runs.split_first()?;
+            runs = rest;
+            if run.len != 0 {
+                break *run;
             }
-            a.len = a.len.saturating_add(b.len);
-            Ok(a)
-        })
+        };
+        while let Some((next, rest)) = runs.split_first() {
+            if next.len != 0 && current.font_id != next.font_id {
+                break;
+            }
+            runs = rest;
+            current.len = current.len.saturating_add(next.len);
+        }
+        Some(current)
+    })
 }
 
 impl PartialEq for CacheKeyRef<'_> {
@@ -71,7 +79,8 @@ impl PartialEq for CacheKeyRef<'_> {
             && self.max_lines == other.max_lines
             && self.force_width == other.force_width
             && (std::ptr::eq(self.text, other.text) || self.text == other.text)
-            && canonical_runs(self.runs).eq(canonical_runs(other.runs))
+            && (self.runs == other.runs
+                || canonical_runs(self.runs).eq(canonical_runs(other.runs)))
     }
 }
 
@@ -84,8 +93,18 @@ impl Hash for CacheKeyRef<'_> {
         self.wrap_width.hash(state);
         self.max_lines.hash(state);
         self.force_width.hash(state);
-        for run in canonical_runs(self.runs) {
-            run.hash(state);
+        match self.runs {
+            [] => {}
+            [run] => {
+                if run.len != 0 {
+                    run.hash(state);
+                }
+            }
+            _ => {
+                for run in canonical_runs(self.runs) {
+                    run.hash(state);
+                }
+            }
         }
     }
 }
@@ -258,4 +277,104 @@ mod tests {
         assert!(split_key == merged_key);
         assert_eq!(hash_key(split_key), hash_key(merged_key));
     }
+
+    #[test]
+    fn mixed_direction_text_and_geometry_keys_do_not_alias() {
+        let text = "العربية עברית Minecraft 中文 🧪";
+        let split = [
+            FontRun { len: 2, font_id: FontId(17) },
+            FontRun { len: text.len() - 2, font_id: FontId(17) },
+        ];
+        let merged = [FontRun { len: text.len(), font_id: FontId(17) }];
+        let different_font = [FontRun { len: text.len(), font_id: FontId(18) }];
+        let key = CacheKeyRef {
+            text,
+            text_hash: text_hash(text),
+            font_size: px(14.0),
+            runs: &split,
+            wrap_width: Some(px(180.0)),
+            max_lines: Some(3),
+            force_width: None,
+        };
+        let same = CacheKeyRef { runs: &merged, ..key };
+        assert!(key == same);
+        assert_eq!(hash_key(key), hash_key(same));
+        for different in [
+            CacheKeyRef { runs: &different_font, ..key },
+            CacheKeyRef { font_size: px(15.0), ..key },
+            CacheKeyRef { wrap_width: Some(px(181.0)), ..key },
+            CacheKeyRef { max_lines: Some(4), ..key },
+            CacheKeyRef { force_width: Some(px(80.0)), ..key },
+            CacheKeyRef { text: "עברית العربية Minecraft 中文 🧪", ..key },
+        ] {
+            assert!(key != different);
+        }
+    }
+
+    #[test]
+    fn canonical_iterator_and_fast_cache_key_match_reference() {
+        use itertools::Itertools as _;
+
+        fn reference(runs: &[FontRun]) -> impl Iterator<Item = FontRun> + '_ {
+            runs.iter().copied().filter(|run| run.len != 0).coalesce(|mut a, b| {
+                if a.font_id != b.font_id {
+                    return Err((a, b));
+                }
+                a.len = a.len.saturating_add(b.len);
+                Ok(a)
+            })
+        }
+        fn reference_hash(key: CacheKeyRef<'_>) -> u64 {
+            let mut state = DefaultHasher::new();
+            key.text_hash.hash(&mut state);
+            key.font_size.hash(&mut state);
+            key.wrap_width.hash(&mut state);
+            key.max_lines.hash(&mut state);
+            key.force_width.hash(&mut state);
+            for run in reference(key.runs) {
+                run.hash(&mut state);
+            }
+            state.finish()
+        }
+
+        let mut random = 0x8f132422u32;
+        for i in 0..4096 {
+            let mut a = Vec::new();
+            for j in 0..(i % 12) {
+                random = random.wrapping_mul(1664525).wrapping_add(1013904223);
+                a.push(FontRun {
+                    len: match j % 5 {
+                        0 => 0,
+                        1 => usize::MAX,
+                        _ => (random >> 24) as usize,
+                    },
+                    font_id: FontId((random >> 16) as usize % 4),
+                });
+            }
+            let mut b = a.clone();
+            if i % 2 == 0 {
+                b.push(FontRun { len: 0, font_id: FontId(100) });
+            } else {
+                b.reverse();
+            }
+            assert!(canonical_runs(&a).eq(reference(&a)));
+            assert!(canonical_runs(&b).eq(reference(&b)));
+            let first = CacheKeyRef {
+                text: "你好 🧪",
+                text_hash: text_hash("你好 🧪"),
+                font_size: px(14.),
+                runs: &a,
+                wrap_width: Some(px(320.)),
+                max_lines: Some(2),
+                force_width: None,
+            };
+            let second = CacheKeyRef { runs: &b, ..first };
+            assert_eq!(first == second, reference(&a).eq(reference(&b)));
+            assert_eq!(hash_key(first), reference_hash(first));
+            assert_eq!(hash_key(second), reference_hash(second));
+            // Equality must still compare actual text even when the hash collides.
+            assert!(first != CacheKeyRef { text: "other", ..first });
+        }
+    }
+
 }

@@ -981,7 +981,10 @@ impl BindGroupLayoutDescriptor {
                 "bind group layout must contain at least one entry".to_string(),
             ));
         }
-        let mut bindings = std::collections::BTreeSet::new();
+        // Common shader slots fit in one word. Keep a sparse set only for
+        // higher binding numbers rather than allocating a tree for every layout.
+        let mut inline_bindings = 0u64;
+        let mut sparse_bindings = std::collections::BTreeSet::new();
         for entry in &self.entries {
             if entry.stages.is_empty() {
                 return Err(Error::InvalidInput(
@@ -997,7 +1000,15 @@ impl BindGroupLayoutDescriptor {
                         .to_string(),
                 ));
             }
-            if !bindings.insert(entry.binding) {
+            let duplicate = if entry.binding < u64::BITS {
+                let bit = 1u64 << entry.binding;
+                let duplicate = inline_bindings & bit != 0;
+                inline_bindings |= bit;
+                duplicate
+            } else {
+                !sparse_bindings.insert(entry.binding)
+            };
+            if duplicate {
                 return Err(Error::InvalidInput(format!(
                     "duplicate resource binding slot {}",
                     entry.binding
@@ -1034,12 +1045,22 @@ impl BindGroupDescriptor {
                 layout.entries.len()
             )));
         }
+        // Typical render and text bind groups have just a handful of entries.
+        // Check their existing slice directly, with no additional allocation.
+        // Larger groups retain the ordered-map path, including sparse slots.
+        let scan_directly = self.entries.len() <= 8;
         let mut bindings_by_slot = std::collections::BTreeMap::new();
-        for binding in &self.entries {
-            if bindings_by_slot
-                .insert(binding.binding, binding.resource)
-                .is_some()
-            {
+        for (index, binding) in self.entries.iter().enumerate() {
+            let duplicate = if scan_directly {
+                self.entries[..index]
+                    .iter()
+                    .any(|previous| previous.binding == binding.binding)
+            } else {
+                bindings_by_slot
+                    .insert(binding.binding, &binding.resource)
+                    .is_some()
+            };
+            if duplicate {
                 return Err(Error::InvalidInput(format!(
                     "duplicate resource binding slot {}",
                     binding.binding
@@ -1047,7 +1068,15 @@ impl BindGroupDescriptor {
             }
         }
         for entry in &layout.entries {
-            let Some(binding) = bindings_by_slot.get(&entry.binding) else {
+            let binding = if scan_directly {
+                self.entries
+                    .iter()
+                    .find(|binding| binding.binding == entry.binding)
+                    .map(|binding| &binding.resource)
+            } else {
+                bindings_by_slot.get(&entry.binding).copied()
+            };
+            let Some(binding) = binding else {
                 return Err(Error::InvalidInput(format!(
                     "missing resource binding slot {}",
                     entry.binding
@@ -2160,6 +2189,12 @@ pub struct VertexBufferLayoutDescriptor {
 /// request more than the smaller of this constant and the device limit.
 pub const MAX_COLOR_ATTACHMENTS: usize = 8;
 
+/// Eagerly collected color attachment sample counts, usually one per pass.
+///
+/// Valid render passes have at most [`MAX_COLOR_ATTACHMENTS`] color targets,
+/// so this representation needs no heap allocation on the native path.
+pub type ColorAttachmentSamples = SmallVec<[u32; MAX_COLOR_ATTACHMENTS]>;
+
 /// Color blend mode.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum BlendMode {
@@ -2939,27 +2974,57 @@ impl DrawRunPlan {
 
     fn build(commands: &std::sync::Arc<[RenderCommand]>, limit: u32, packed: bool) -> Self {
         let limit = limit.max(1);
+        // Single-draw submissions never need a neighbor compatibility check.
+        if limit == 1 {
+            return Self {
+                source: std::sync::Arc::downgrade(commands),
+                runs: vec![1; commands.len()],
+                indirect_only: !commands.is_empty()
+                    && commands.iter().all(|command| matches!(command, RenderCommand::DrawIndirect(_) | RenderCommand::DrawIndexedIndirect(_))),
+                limit,
+                packed,
+                compressed: false,
+                native: None,
+                logical_draw_count: commands.len(),
+            };
+        }
         let mut runs = Vec::new();
         let mut cursor = 0;
         let mut indirect_only = !commands.is_empty();
         while cursor < commands.len() {
             let first = &commands[cursor];
             let mut count = 1u32;
-            indirect_only &= matches!(first, RenderCommand::DrawIndirect(_) | RenderCommand::DrawIndexedIndirect(_));
-            for next in commands[cursor + 1..].iter().take((limit - 1) as usize) {
-                if first.pipeline() != next.pipeline() || first.bind_groups() != next.bind_groups()
-                    || first.scissor() != next.scissor()
-                { break; }
-                let contiguous = match (first, next) {
-                    (RenderCommand::DrawIndirect(a), RenderCommand::DrawIndirect(b)) =>
-                        packed || (a.arguments == b.arguments && a.offset.checked_add(u64::from(count) * 16) == Some(b.offset)),
-                    (RenderCommand::DrawIndexedIndirect(a), RenderCommand::DrawIndexedIndirect(b)) =>
-                        a.index_buffer == b.index_buffer && (packed ||
-                            (a.arguments == b.arguments && a.offset.checked_add(u64::from(count) * 20) == Some(b.offset))),
-                    _ => false,
-                };
-                if !contiguous { break; }
-                count += 1;
+
+            // Only indirect records can share a run. Compare their typed fields
+            // directly rather than dispatching generic accessors for direct draws.
+            match first {
+                RenderCommand::DrawIndirect(a) => {
+                    for next in commands[cursor + 1..].iter().take((limit - 1) as usize) {
+                        let RenderCommand::DrawIndirect(b) = next else { break };
+                        if a.pipeline != b.pipeline || a.bind_groups != b.bind_groups
+                            || a.scissor != b.scissor
+                            || !(packed || (a.arguments == b.arguments
+                                && a.offset.checked_add(u64::from(count) * 16) == Some(b.offset)))
+                        {
+                            break;
+                        }
+                        count += 1;
+                    }
+                }
+                RenderCommand::DrawIndexedIndirect(a) => {
+                    for next in commands[cursor + 1..].iter().take((limit - 1) as usize) {
+                        let RenderCommand::DrawIndexedIndirect(b) = next else { break };
+                        if a.pipeline != b.pipeline || a.bind_groups != b.bind_groups
+                            || a.scissor != b.scissor || a.index_buffer != b.index_buffer
+                            || !(packed || (a.arguments == b.arguments
+                                && a.offset.checked_add(u64::from(count) * 20) == Some(b.offset)))
+                        {
+                            break;
+                        }
+                        count += 1;
+                    }
+                }
+                _ => indirect_only = false,
             }
             runs.push(count);
             cursor += count as usize;
@@ -3152,6 +3217,44 @@ mod draw_run_plan_tests {
         assert_eq!(packed.runs(), &[3, 1]);
         assert!(packed.matches_packed(&commands, 8));
         assert!(!packed.matches(&commands, 8));
+    }
+
+    #[test]
+    fn mixed_draw_runs_keep_direct_commands_and_checked_indirect_offsets_separate() {
+        let direct = RenderCommand::Draw(DrawCommand {
+            pipeline: RenderPipelineId::from_parts(1, 1),
+            bind_groups: bind_group_list([]),
+            vertex_count: 3,
+            first_vertex: 0,
+            instance_count: 1,
+            first_instance: 0,
+            scissor: None,
+        });
+        let indexed = |offset, index| RenderCommand::DrawIndexedIndirect(DrawIndexedIndirectCommand {
+            pipeline: RenderPipelineId::from_parts(1, 1),
+            bind_groups: bind_group_list([]),
+            arguments: BufferId::from_parts(1, 1),
+            offset,
+            index_buffer: IndexBufferBinding {
+                buffer: BufferId::from_parts(index, 1), format: IndexFormat::Uint32, offset: 0,
+            },
+            scissor: None,
+        });
+        let commands: Arc<[RenderCommand]> = vec![
+            direct.clone(), draw(0), draw(16), direct, indexed(0, 2), indexed(20, 2),
+            indexed(40, 3), draw(u64::MAX - 15), draw(0),
+        ].into();
+        assert_eq!(DrawRunPlan::new(&commands, 16).runs(), &[1, 2, 1, 2, 1, 1, 1]);
+        assert_eq!(DrawRunPlan::new_packed(&commands, 16).runs(), &[1, 2, 1, 2, 1, 2]);
+        for limit in [0, 1] {
+            let plan = DrawRunPlan::new(&commands, limit);
+            assert_eq!(plan.runs(), &[1; 9]);
+            assert!(!plan.indirect_only());
+            assert_eq!(plan.logical_draw_count(), 9);
+        }
+        let empty: Arc<[RenderCommand]> = Arc::from([]);
+        assert!(!DrawRunPlan::new(&empty, 0).indirect_only());
+        assert!(DrawRunPlan::new(&empty, 0).runs().is_empty());
     }
 
     #[test]
@@ -4569,6 +4672,92 @@ mod tests {
         };
 
         assert!(descriptor.validate().is_err());
+    }
+
+
+    #[test]
+    fn sample_count_staging_remains_inline_for_valid_passes() {
+        for count in 0..=MAX_COLOR_ATTACHMENTS + 2 {
+            for samples in [1, 2, 4, 8] {
+                let values = vec![samples; count];
+                let staged: ColorAttachmentSamples = values.iter().copied().collect();
+                assert_eq!(staged.as_slice(), &values);
+                assert_eq!(staged.spilled(), count > MAX_COLOR_ATTACHMENTS);
+                for depth in [None, Some(1), Some(4)] {
+                    for resolve in [None, Some(1), Some(4)] {
+                        let expected = validate_pass_attachments(4, values.iter().copied(), depth, resolve)
+                            .map_err(|error| error.to_string());
+                        let actual = validate_pass_attachments(4, staged.iter().copied(), depth, resolve)
+                            .map_err(|error| error.to_string());
+                        assert_eq!(actual, expected);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn resource_validation_preserves_sparse_slots_and_error_precedence() {
+        let slots = [0, 17, 31, 32, 63, 64, 65, 1024, u32::MAX - 1, u32::MAX];
+        for len in [3, 8, 10] {
+            let mut layout = BindGroupLayoutDescriptor {
+                label: None,
+                entries: slots[..len]
+                    .iter()
+                    .map(|&binding| BindGroupLayoutEntry {
+                        binding,
+                        binding_type: BindingType::Sampler,
+                        stages: ShaderStages::FRAGMENT,
+                    })
+                    .collect(),
+            };
+            let mut group = BindGroupDescriptor {
+                label: None,
+                layout: BindGroupLayoutId::from_parts(1, 1),
+                entries: slots[..len]
+                    .iter()
+                    .rev()
+                    .map(|&binding| BindGroupEntry {
+                        binding,
+                        resource: BindingResource::Sampler(SamplerBinding {
+                            sampler: SamplerId::from_parts(2, 1),
+                        }),
+                    })
+                    .collect(),
+            };
+            assert!(layout.validate().is_ok());
+            assert!(group.validate_against(&layout).is_ok());
+            let last = layout.entries[len - 1].binding;
+            group.entries[0].binding = group.entries[1].binding;
+            assert_eq!(
+                group.validate_against(&layout).unwrap_err().to_string(),
+                format!("invalid graphics input: duplicate resource binding slot {}", group.entries[1].binding),
+            );
+            group.entries[0].binding = 12345;
+            assert_eq!(
+                group.validate_against(&layout).unwrap_err().to_string(),
+                format!("invalid graphics input: missing resource binding slot {last}"),
+            );
+            group.entries[0].binding = last;
+            group.entries[0].resource = BindingResource::Texture(TextureBinding {
+                texture_view: TextureViewId::from_parts(3, 1),
+            });
+            assert_eq!(
+                group.validate_against(&layout).unwrap_err().to_string(),
+                format!("invalid graphics input: binding {last} has incompatible resource type"),
+            );
+            layout.entries[len - 1].binding = layout.entries[0].binding;
+            layout.entries[len - 1].binding_type = BindingType::StorageBufferReadWrite;
+            assert_eq!(
+                group.validate_against(&layout).unwrap_err().to_string(),
+                "invalid graphics input: writable storage buffer bind groups require compute-only visibility",
+            );
+            layout.entries[len - 1].stages = ShaderStages::COMPUTE;
+            assert_eq!(
+                group.validate_against(&layout).unwrap_err().to_string(),
+                "invalid graphics input: duplicate resource binding slot 0",
+            );
+        }
     }
 
     #[test]

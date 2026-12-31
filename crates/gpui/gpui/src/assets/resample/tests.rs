@@ -88,3 +88,46 @@ fn fused_rgba_sampling_rejects_empty_source() {
     let frame = Frame::new(RgbaImage::new(0, 0));
     assert!(rgba_frame(0, frame, ImageRenderSize::new(2, 2).unwrap()).is_err());
 }
+
+#[test]
+fn mapped_frame_samples_preserve_coordinates_channel_order_and_empty_targets() {
+    for (source_w, source_h) in [(1, 1), (1, 9), (11, 1), (9, 7), (31, 17)] {
+        let source = RgbaImage::from_fn(source_w, source_h, |x, y| {
+            Rgba([
+                (17 * x + y) as u8,
+                (5 * x + y * 7) as u8,
+                (x + 31 * y) as u8,
+                (3 * x + y) as u8,
+            ])
+        });
+        for (w, h) in [(0, 1), (1, 0), (1, 1), (1, 13), (17, 1), (5, 11), (37, 29)] {
+            for swap in [false, true] {
+                let target = ImageRenderSize {
+                    width: w,
+                    height: h,
+                };
+                let mut expected = Vec::new();
+                for y in 0..h {
+                    for x in 0..w {
+                        let mut pixel = source
+                            .get_pixel(scaled_axis(x, source_w, w), scaled_axis(y, source_h, h))
+                            .0;
+                        if swap {
+                            pixel.swap(0, 2);
+                        }
+                        expected.extend(pixel);
+                    }
+                }
+                let mut actual = vec![0; expected.len()];
+                sample_4byte_rows(
+                    source.as_raw(),
+                    size(source_w, source_h),
+                    &mut actual,
+                    target,
+                    swap,
+                );
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+}

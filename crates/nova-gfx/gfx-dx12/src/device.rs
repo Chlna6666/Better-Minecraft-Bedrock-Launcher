@@ -4270,7 +4270,7 @@ mod platform {
             let color_samples = attachments
                 .iter()
                 .map(|(texture_id, _, _, _)| Ok(self.textures.get(*texture_id)?.desc.sample_count))
-                .collect::<Result<Vec<_>>>()?;
+                .collect::<Result<gfx_core::ColorAttachmentSamples>>()?;
             let depth_samples = match depth_attachment {
                 Some(attachment) => {
                     let view = self.texture_views.get(attachment.target)?;
@@ -4287,7 +4287,7 @@ mod platform {
             };
             gfx_core::validate_pass_attachments(
                 render_pass.sample_count,
-                color_samples.into_iter(),
+                color_samples.iter().copied(),
                 depth_samples,
                 resolve_samples,
             )?;

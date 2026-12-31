@@ -275,6 +275,7 @@ fn write_animation_slot_placeholder(bytes: &mut Vec<u8>) {
     write_u32_vec(bytes, 0);
 }
 
+#[rustversion::attr(since(1.101), optimize(speed))]
 pub(super) fn write_quad(bytes: &mut Vec<u8>, quad: &Quad) {
     write_animation_slot_placeholder(bytes);
     write_u32_vec(bytes, quad.border_style as u32);
@@ -332,6 +333,7 @@ pub(super) fn write_path_sprite(bytes: &mut Vec<u8>, bounds: &Bounds<crate::Scal
     write_bounds_scaled(bytes, bounds);
 }
 
+#[rustversion::attr(since(1.101), optimize(speed))]
 pub(super) fn write_monochrome_sprite(bytes: &mut Vec<u8>, sprite: &MonochromeSprite) {
     write_animation_slot_placeholder(bytes);
     write_u32_vec(bytes, sprite.pad);
@@ -342,6 +344,7 @@ pub(super) fn write_monochrome_sprite(bytes: &mut Vec<u8>, sprite: &MonochromeSp
     write_transformation(bytes, &sprite.transformation);
 }
 
+#[rustversion::attr(since(1.101), optimize(speed))]
 pub(super) fn write_polychrome_sprite(bytes: &mut Vec<u8>, sprite: &PolychromeSprite) {
     write_animation_slot_placeholder(bytes);
     write_u32_vec(bytes, sprite.sampling);
@@ -365,15 +368,31 @@ pub(super) fn write_underline(bytes: &mut Vec<u8>, underline: &Underline) {
 }
 
 pub(super) fn write_background(bytes: &mut Vec<u8>, background: &crate::Background) {
-    write_u32_vec(bytes, background.tag as u32);
-    write_u32_vec(bytes, background.color_space as u32);
-    write_rgba(bytes, background.solid);
-    write_f32_vec(bytes, background.gradient_angle_or_pattern_height);
-    for stop in background.colors {
-        write_rgba(bytes, stop.color);
-        write_f32_vec(bytes, stop.percentage);
-    }
-    write_u32_vec(bytes, 0);
+    let [a, b] = background.colors;
+    bytes.extend_from_slice(
+        [
+            background.tag as u32,
+            background.color_space as u32,
+            background.solid.r.to_bits(),
+            background.solid.g.to_bits(),
+            background.solid.b.to_bits(),
+            background.solid.a.to_bits(),
+            background.gradient_angle_or_pattern_height.to_bits(),
+            a.color.r.to_bits(),
+            a.color.g.to_bits(),
+            a.color.b.to_bits(),
+            a.color.a.to_bits(),
+            a.percentage.to_bits(),
+            b.color.r.to_bits(),
+            b.color.g.to_bits(),
+            b.color.b.to_bits(),
+            b.color.a.to_bits(),
+            b.percentage.to_bits(),
+            0,
+        ]
+        .map(u32::to_ne_bytes)
+        .as_flattened(),
+    );
 }
 
 pub(super) fn write_bounds_scaled(bytes: &mut Vec<u8>, bounds: &Bounds<crate::ScaledPixels>) {
@@ -382,6 +401,7 @@ pub(super) fn write_bounds_scaled(bytes: &mut Vec<u8>, bounds: &Bounds<crate::Sc
     ]);
 }
 
+#[cfg(test)]
 pub(super) fn write_bounds_device(bytes: &mut Vec<u8>, bounds: &Bounds<DevicePixels>) {
     write_i32_vec(bytes, bounds.origin.x.0);
     write_i32_vec(bytes, bounds.origin.y.0);
@@ -399,9 +419,27 @@ pub(super) fn write_content_mask(
     bytes: &mut Vec<u8>,
     content_mask: &crate::ContentMask<crate::ScaledPixels>,
 ) {
-    write_bounds_scaled(bytes, &content_mask.bounds);
-    write_bounds_scaled(bytes, &content_mask.corner_bounds);
-    write_corners(bytes, &content_mask.corner_radii);
+    let a = &content_mask.bounds;
+    let b = &content_mask.corner_bounds;
+    let r = &content_mask.corner_radii;
+    bytes.extend_from_slice(
+        [
+            a.origin.x.0,
+            a.origin.y.0,
+            a.size.width.0,
+            a.size.height.0,
+            b.origin.x.0,
+            b.origin.y.0,
+            b.size.width.0,
+            b.size.height.0,
+            r.top_left.0,
+            r.top_right.0,
+            r.bottom_right.0,
+            r.bottom_left.0,
+        ]
+        .map(f32::to_ne_bytes)
+        .as_flattened(),
+    );
 }
 
 pub(super) fn write_edges(bytes: &mut Vec<u8>, edges: &crate::Edges<crate::ScaledPixels>) {
@@ -425,28 +463,35 @@ pub(super) fn write_hsla(bytes: &mut Vec<u8>, color: crate::Hsla) {
 }
 
 pub(super) fn write_atlas_tile(bytes: &mut Vec<u8>, tile: &AtlasTile) {
-    write_u32_vec(bytes, tile.texture_id.index);
-    write_u32_vec(bytes, tile.texture_id.kind as u32);
-    write_u32_vec(bytes, tile.tile_id.0);
-    write_u32_vec(bytes, tile.padding);
-    write_bounds_device(bytes, &tile.bounds);
+    // Device coordinates retain their signed bit representation in the
+    // fixed-width native-endian shader record.
+    bytes.extend_from_slice(
+        [
+            tile.texture_id.index,
+            tile.texture_id.kind as u32,
+            tile.tile_id.0,
+            tile.padding,
+            tile.bounds.origin.x.0 as u32,
+            tile.bounds.origin.y.0 as u32,
+            tile.bounds.size.width.0 as u32,
+            tile.bounds.size.height.0 as u32,
+        ]
+        .map(u32::to_ne_bytes)
+        .as_flattened(),
+    );
 }
 
 pub(super) fn write_transformation(bytes: &mut Vec<u8>, transform: &crate::TransformationMatrix) {
-    for row in transform.rotation_scale {
-        for value in row {
-            write_f32_vec(bytes, value);
-        }
-    }
-    for value in transform.translation {
-        write_f32_vec(bytes, value);
-    }
+    let [[a, b], [c, d]] = transform.rotation_scale;
+    let [x, y] = transform.translation;
+    bytes.extend_from_slice([a, b, c, d, x, y].map(f32::to_ne_bytes).as_flattened());
 }
 
 pub(super) fn write_u32_vec(bytes: &mut Vec<u8>, value: u32) {
     bytes.extend_from_slice(&value.to_ne_bytes());
 }
 
+#[cfg(test)]
 fn write_i32_vec(bytes: &mut Vec<u8>, value: i32) {
     bytes.extend_from_slice(&value.to_ne_bytes());
 }

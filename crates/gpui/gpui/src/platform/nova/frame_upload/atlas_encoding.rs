@@ -533,26 +533,62 @@ fn encode_subpixel_upload(
     {
         let center_start = padding * NOVA_ATLAS_BYTES_PER_PIXEL;
         let center = &mut destination_row[center_start..center_start + source_row_bytes];
-        for (source_pixel, destination_pixel) in source_row
-            .chunks_exact(NOVA_ATLAS_BYTES_PER_PIXEL)
-            .zip(center.chunks_exact_mut(NOVA_ATLAS_BYTES_PER_PIXEL))
-        {
-            let alpha = u16::from(source_pixel[3]);
-            let red = u16::from(source_pixel[0]).saturating_mul(alpha) / 255;
-            let green = u16::from(source_pixel[1]).saturating_mul(alpha) / 255;
-            let blue = u16::from(source_pixel[2]).saturating_mul(alpha) / 255;
-
-            // The GPU atlas uses BGRA8 memory layout. Preserve DirectWrite's independent
-            // R/G/B coverage values instead of collapsing them into one grayscale channel.
-            destination_pixel.copy_from_slice(&[
-                u8::try_from(blue).unwrap_or(u8::MAX),
-                u8::try_from(green).unwrap_or(u8::MAX),
-                u8::try_from(red).unwrap_or(u8::MAX),
-                255,
-            ]);
-        }
+        encode_subpixel_row(source_row, center);
         replicate_horizontal_padding(destination_row, width, padding)?;
     }
     replicate_vertical_padding(destination, upload_width, height, padding)?;
     Some(())
+}
+
+fn encode_subpixel_row(source: &[u8], destination: &mut [u8]) {
+    debug_assert_eq!(source.len(), destination.len());
+    debug_assert_eq!(source.len() % 4, 0);
+    // Preserve independent red, green, and blue glyph coverage in BGRA order.
+    // Every product is at most 255 * 255, so it fits in u16; dividing by 255
+    // preserves the original floor rounding and guarantees a byte-sized result.
+    for (&[red, green, blue, alpha], output) in source
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(destination.as_chunks_mut::<4>().0)
+    {
+        let alpha = u16::from(alpha);
+        *output = [
+            (u16::from(blue) * alpha / 255) as u8,
+            (u16::from(green) * alpha / 255) as u8,
+            (u16::from(red) * alpha / 255) as u8,
+            255,
+        ];
+    }
+}
+
+#[cfg(test)]
+mod subpixel_row_tests {
+    use super::encode_subpixel_row;
+
+    #[test]
+    fn subpixel_row_preserves_all_coverage_and_alpha_values() {
+        let mut source = Vec::new();
+        let mut expected = Vec::new();
+        for alpha in 0..=255_u8 {
+            for value in 0..=255_u8 {
+                let red = value;
+                let green = value ^ 0x55;
+                let blue = 255 - value;
+                source.extend_from_slice(&[red, green, blue, alpha]);
+                let coverage = |v: u8| {
+                    u8::try_from(u16::from(v) * u16::from(alpha) / 255).unwrap()
+                };
+                expected.extend_from_slice(&[
+                    coverage(blue),
+                    coverage(green),
+                    coverage(red),
+                    255,
+                ]);
+            }
+        }
+        let mut actual = vec![0; source.len()];
+        encode_subpixel_row(&source, &mut actual);
+        assert_eq!(actual, expected);
+    }
 }

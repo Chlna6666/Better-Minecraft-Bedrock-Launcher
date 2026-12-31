@@ -93,7 +93,7 @@ impl OpenGlDevice {
         let mut attach_targets = Vec::with_capacity(targets.len());
         let mut sizes = Vec::with_capacity(targets.len());
         let mut formats = Vec::with_capacity(targets.len());
-        let mut samples = Vec::with_capacity(targets.len());
+        let mut samples = ColorAttachmentSamples::with_capacity(targets.len());
         let mut framebuffer = self.framebuffer;
         let mut viewport_size = None;
         let mut viewport_origin = SignedOrigin2d::ZERO;
@@ -197,7 +197,7 @@ impl OpenGlDevice {
         // destination is single-sampled.
         gfx_core::validate_pass_attachments(
             pass.sample_count,
-            samples.into_iter(),
+            samples.iter().copied(),
             depth_view.map(|view| view.sample_count),
             resolve_view
                 .map(|id| self.views.get(id).map(|view| view.sample_count))

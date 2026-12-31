@@ -151,6 +151,7 @@ impl<'a> BufferUploadBatch<'a> {
         Ok(())
     }
 
+    #[rustversion::attr(since(1.101), optimize(speed))]
     fn plan(
         &mut self,
         buffer: BufferId,
@@ -171,14 +172,21 @@ impl<'a> BufferUploadBatch<'a> {
                 last.range.start = last.range.start.min(range.start);
                 last.range.end = last.range.end.max(range.end);
             }
-            _ => self.writes.push(PlannedWrite {
-                buffer,
-                source_offset,
-                source,
-                range,
-            }),
+            _ => {
+                self.writes.push(PlannedWrite {
+                    buffer,
+                    source_offset,
+                    source,
+                    range,
+                });
+                // The new tail was already checked against its predecessor;
+                // a bridge can only appear after expanding an existing tail.
+                return;
+            }
         }
-        self.merge_tail();
+        if self.writes.len() > 1 {
+            self.merge_tail();
+        }
     }
 
     fn merge_tail(&mut self) {

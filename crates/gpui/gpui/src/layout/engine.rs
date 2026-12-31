@@ -30,6 +30,52 @@ type StackSafe<T> = stacksafe::StackSafe<T>;
 #[cfg(not(feature = "stacker"))]
 type StackSafe<T> = T;
 
+/// Visit removed siblings in their original order, without allocating an index
+/// for small local changes. Check all retained ranges even if a malformed
+/// input repeated a child (native layout itself expects unique children).
+fn for_each_removed_child(
+    old: &[taffy::NodeId],
+    children: &[taffy::NodeId],
+    mut visit: impl FnMut(taffy::NodeId),
+) {
+    if children.len() <= 32 {
+        for &child in old {
+            if !children.contains(&child) {
+                visit(child);
+            }
+        }
+        return;
+    }
+    let prefix = old.iter().zip(children).take_while(|(a, b)| a == b).count();
+    let suffix = old[prefix..]
+        .iter()
+        .rev()
+        .zip(children[prefix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let leaving = &old[prefix..old.len() - suffix];
+    if leaving.is_empty() {
+        return;
+    }
+    let new_end = children.len() - suffix;
+    let entering = &children[prefix..new_end];
+    let membership = (leaving.len() > 8)
+        .then(|| children.iter().copied().collect::<FxHashSet<_>>());
+    for &child in leaving {
+        let retained = membership.as_ref().map_or_else(
+            || {
+                entering.contains(&child)
+                    || children[..prefix].contains(&child)
+                    || children[new_end..].contains(&child)
+            },
+            |set| set.contains(&child),
+        );
+        if !retained {
+            visit(child);
+        }
+    }
+}
+
 type MeasureFn =
     dyn FnMut(Size<Option<Pixels>>, Size<AvailableSpace>, &mut Window, &mut App) -> Size<Pixels>;
 pub(super) type NodeMeasureFn = StackSafe<Box<MeasureFn>>;
@@ -2209,18 +2255,10 @@ impl TaffyLayoutEngine {
         }
 
         if let Some(parent) = parent {
-            // Large sibling sets use membership rather than quadratic
-            // comparisons. Small lists avoid a temporary hash allocation.
-            let membership = (children.len() > 32)
-                .then(|| children.iter().copied().collect::<FxHashSet<_>>());
-            for child in native_layout.child_ids(parent.into()).map(LayoutId::from) {
-                let retained = membership.as_ref().map_or_else(
-                    || children.contains(&child), |set| set.contains(&child),
-                );
-                if !retained {
-                    Self::invalidate_origin_subtree(native_layout, origins, bounds, stack, child);
-                }
-            }
+            let old = native_layout.children(parent.into()).expect(EXPECT_MESSAGE);
+            for_each_removed_child(old, LayoutId::to_taffy_slice(children), |child| {
+                Self::invalidate_origin_subtree(native_layout, origins, bounds, stack, child.into());
+            });
         }
 
         for &child in children {
@@ -2903,6 +2941,51 @@ mod tests {
         );
         assert!(engine.absolute_layout_bounds.get(&first).is_none());
         assert!(engine.absolute_layout_bounds.get(&second).is_some());
+    }
+
+
+    #[test]
+    fn large_sibling_edits_invalidate_only_detached_child_origins() {
+        let mut engine = TaffyLayoutEngine::new();
+        let children = (0..128)
+            .map(|_| engine.request_layout(None, false, Style::default(), crate::px(16.), 1., &[]))
+            .collect::<Vec<_>>();
+        let parent = engine.request_layout(
+            None, false, Style::default(), crate::px(16.), 1., &children,
+        );
+        for &child in &children {
+            engine.layout_bounds(child, 1.);
+        }
+
+        let mut reordered = children.clone();
+        reordered.swap(63, 64);
+        TaffyLayoutEngine::invalidate_changed_child_origins(
+            &engine.native_layout, &mut engine.unrounded_layout_origins,
+            &mut engine.absolute_layout_bounds, &mut engine.layout_bounds_scratch_space,
+            Some(parent), &reordered,
+        );
+        assert!(children.iter().all(|child| engine.absolute_layout_bounds.get(child).is_some()));
+
+        let removed = reordered.remove(63);
+        TaffyLayoutEngine::invalidate_changed_child_origins(
+            &engine.native_layout, &mut engine.unrounded_layout_origins,
+            &mut engine.absolute_layout_bounds, &mut engine.layout_bounds_scratch_space,
+            Some(parent), &reordered,
+        );
+        assert!(engine.absolute_layout_bounds.get(&removed).is_none());
+        assert!(reordered.iter().all(|child| engine.absolute_layout_bounds.get(child).is_some()));
+
+        let new_child = engine.request_layout(None, false, Style::default(), crate::px(16.), 1., &[]);
+        engine.layout_bounds(new_child, 1.);
+        reordered.push(new_child);
+        TaffyLayoutEngine::invalidate_changed_child_origins(
+            &engine.native_layout, &mut engine.unrounded_layout_origins,
+            &mut engine.absolute_layout_bounds, &mut engine.layout_bounds_scratch_space,
+            Some(parent), &reordered,
+        );
+        assert!(engine.absolute_layout_bounds.get(&new_child).is_none());
+        assert!(reordered[..reordered.len() - 1].iter()
+            .all(|child| engine.absolute_layout_bounds.get(child).is_some()));
     }
 
     #[test]

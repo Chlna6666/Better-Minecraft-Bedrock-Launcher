@@ -143,3 +143,45 @@ fn camera_ray_matches_pick_helper_convention() {
         .expect("hit");
     assert_eq!(hit.node, expected_node);
 }
+
+#[test]
+fn raycast_reuses_bvh_entry_bounds_without_selecting_farther_faces() {
+    use gpui_3d::{Ray, Vertex};
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    // More triangles than a leaf. Their depth order is deliberately unrelated
+    // to their insertion order. Every face overlaps the first ray.
+    for i in 0..32_u32 {
+        let depth = f32::from(u16::try_from((i * 17) % 32).unwrap()) + 1.0;
+        let first = u32::try_from(vertices.len()).unwrap();
+        for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (0.0, 1.0)] {
+            vertices.push(Vertex {
+                position: Vec3::new(x, y, -depth),
+                normal: Vec3::Z,
+                uv: Vec2::new(x, y),
+                color: [1.0; 4],
+            });
+        }
+        indices.extend([first, first + 1, first + 2]);
+    }
+    let mesh = Arc::new(Mesh::new(vertices, indices).expect("valid overlapping triangles"));
+    let mut scene = Scene::new();
+    let node = scene
+        .insert(
+            None,
+            Node::new().with_mesh(mesh).with_transform(Transform {
+                scale: Vec3::new(2.0, 0.5, 2.0),
+                ..Transform::default()
+            }),
+        )
+        .unwrap();
+    let ray = Ray::new(Vec3::ZERO, -Vec3::Z).unwrap();
+    let miss = Ray::new(Vec3::new(3.0, 0.0, 0.0), -Vec3::Z).unwrap();
+    let mut scratch = RaycastScratch::new();
+    let hit = scene.raycast(ray, &mut scratch).unwrap().unwrap();
+    assert_eq!(hit.node, node);
+    assert_eq!(hit.triangle, 0);
+    assert!((hit.distance - 2.0).abs() < 1e-5);
+    assert!(scene.raycast(miss, &mut scratch).unwrap().is_none());
+    assert_eq!(scene.raycast(ray, &mut scratch).unwrap(), Some(hit));
+}

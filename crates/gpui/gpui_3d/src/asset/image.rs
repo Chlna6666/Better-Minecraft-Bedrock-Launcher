@@ -118,27 +118,32 @@ fn downsample(
     next_width: u32,
     next_height: u32,
 ) -> Vec<u8> {
-    let mut output = vec![0_u8; next_width as usize * next_height as usize * 4];
-    for y in 0..next_height {
-        for x in 0..next_width {
-            let mut accumulator = [0_u32; 4];
-            let mut samples = 0_u32;
-            for dy in 0..2 {
-                for dx in 0..2 {
-                    let source_x = (x * 2 + dx).min(width - 1);
-                    let source_y = (y * 2 + dy).min(height - 1);
-                    let offset = (source_y as usize * width as usize + source_x as usize) * 4;
-                    for channel in 0..4 {
-                        accumulator[channel] += u32::from(source[offset + channel]);
-                    }
-                    samples += 1;
-                }
-            }
-            let offset = (y as usize * next_width as usize + x as usize) * 4;
+    let row_bytes = width as usize * 4;
+    let mut output = vec![0; next_width as usize * next_height as usize * 4];
+    for (y, row) in output.chunks_exact_mut(next_width as usize * 4).enumerate() {
+        let top = y * 2;
+        let bottom = (top + 1).min(height as usize - 1);
+        let a = &source[top * row_bytes..(top + 1) * row_bytes];
+        let b = &source[bottom * row_bytes..(bottom + 1) * row_bytes];
+        // A single column samples each edge texel twice. Wider levels consume
+        // complete pairs, dropping the last column for an odd width.
+        if width == 1 {
             for channel in 0..4 {
-                output[offset + channel] =
-                    u8::try_from(accumulator[channel] / samples).unwrap_or(255);
+                row[channel] = ((u16::from(a[channel]) + u16::from(b[channel])) / 2) as u8;
             }
+            continue;
+        }
+        for ((dst, a), b) in row
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(a.as_chunks::<8>().0)
+            .zip(b.as_chunks::<8>().0)
+        {
+            *dst = std::array::from_fn(|c| {
+                ((u16::from(a[c]) + u16::from(a[c + 4]) + u16::from(b[c]) + u16::from(b[c + 4]))
+                    / 4) as u8
+            });
         }
     }
     output
@@ -147,6 +152,32 @@ fn downsample(
 #[cfg(test)]
 mod tests {
     use super::decode_texture;
+
+    #[test]
+    fn mip_texels_match_box_filter_at_odd_and_single_axis_extents() {
+        for (width, height) in [(1, 1), (1, 7), (9, 1), (3, 5), (8, 6), (17, 17)] {
+            let bytes: Vec<u8> = (0..width * height * 4)
+                .map(|i| ((i * 73 + 19) % 256) as u8)
+                .collect();
+            let (w, h) = ((width / 2).max(1), (height / 2).max(1));
+            let mip = super::downsample(&bytes, width, height, w, h);
+            assert_eq!(mip.len(), (w * h * 4) as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    for c in 0..4 {
+                        let sample = |dx: u32, dy: u32| {
+                            let sx = (2 * x + dx).min(width - 1);
+                            let sy = (2 * y + dy).min(height - 1);
+                            u16::from(bytes[((sy * width + sx) * 4 + c) as usize])
+                        };
+                        let expected =
+                            (sample(0u32, 0u32) + sample(1, 0) + sample(0, 1) + sample(1, 1)) / 4;
+                        assert_eq!(u16::from(mip[((y * w + x) * 4 + c) as usize]), expected);
+                    }
+                }
+            }
+        }
+    }
 
     fn encode_png(width: u32, height: u32) -> Vec<u8> {
         let mut bytes = Vec::new();

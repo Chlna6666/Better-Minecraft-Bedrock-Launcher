@@ -23,7 +23,7 @@ impl std::error::Error for RaycastError {}
 #[derive(Debug, Default)]
 pub struct RaycastScratch {
     scene_nodes: Vec<(NodeId, Mat4, bool)>,
-    mesh_nodes: Vec<u32>,
+    mesh_nodes: Vec<(u32, f32)>,
 }
 
 impl RaycastScratch {
@@ -197,28 +197,22 @@ fn visit_mesh(
     let Some(root) = mesh.bvh().first() else {
         return;
     };
-    if root
-        .bounds()
-        .ray_entry(
-            local_ray.origin,
-            local_ray.direction,
-            nearest.map_or(f32::INFINITY, |hit| hit.distance),
-        )
-        .is_none()
-    {
+    let Some(root_distance) = root.bounds().ray_entry(
+        local_ray.origin,
+        local_ray.direction,
+        nearest.map_or(f32::INFINITY, |hit| hit.distance),
+    ) else {
         return;
-    }
-    scratch.mesh_nodes.push(0);
-    while let Some(index) = scratch.mesh_nodes.pop() {
+    };
+    scratch.mesh_nodes.push((0, root_distance));
+    while let Some((index, entry_distance)) = scratch.mesh_nodes.pop() {
         let Some(bvh_node) = mesh.bvh().get(index as usize).copied() else {
             continue;
         };
         let max_distance = nearest.map_or(f32::INFINITY, |hit| hit.distance);
-        if bvh_node
-            .bounds()
-            .ray_entry(local_ray.origin, local_ray.direction, max_distance)
-            .is_none()
-        {
+        // A hit can only reduce the previous distance limit; the stored entry
+        // distance is the same lower bound returned by the slab test.
+        if entry_distance > max_distance {
             continue;
         }
         match bvh_node {
@@ -261,15 +255,15 @@ fn visit_mesh(
                     (Some(left_distance), Some(right_distance))
                         if left_distance <= right_distance =>
                     {
-                        scratch.mesh_nodes.push(right);
-                        scratch.mesh_nodes.push(left);
+                        scratch.mesh_nodes.push((right, right_distance));
+                        scratch.mesh_nodes.push((left, left_distance));
                     }
-                    (Some(_), Some(_)) => {
-                        scratch.mesh_nodes.push(left);
-                        scratch.mesh_nodes.push(right);
+                    (Some(left_distance), Some(right_distance)) => {
+                        scratch.mesh_nodes.push((left, left_distance));
+                        scratch.mesh_nodes.push((right, right_distance));
                     }
-                    (Some(_), None) => scratch.mesh_nodes.push(left),
-                    (None, Some(_)) => scratch.mesh_nodes.push(right),
+                    (Some(entry), None) => scratch.mesh_nodes.push((left, entry)),
+                    (None, Some(entry)) => scratch.mesh_nodes.push((right, entry)),
                     (None, None) => {}
                 }
             }

@@ -2475,7 +2475,7 @@ impl VulkanDevice {
                 let view = self.texture_views.get(*view)?;
                 Ok(self.textures.get(view.texture)?.desc.sample_count)
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<Result<gfx_core::ColorAttachmentSamples>>()?;
         let depth_samples = match depth_attachment {
             Some(attachment) => {
                 let view = self.texture_views.get(attachment.target)?;
@@ -2492,7 +2492,7 @@ impl VulkanDevice {
         };
         gfx_core::validate_pass_attachments(
             render_pass_record.sample_count,
-            color_samples.into_iter(),
+            color_samples.iter().copied(),
             depth_samples,
             resolve_samples,
         )?;

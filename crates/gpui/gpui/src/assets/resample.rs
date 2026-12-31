@@ -253,15 +253,7 @@ pub(in crate::assets) fn rgba_frame(
     let mut output = acquire_bitmap_buffer(bgra_byte_len(target)?);
     // Keep the existing nearest-neighbour coordinates, converting only pixels used by the
     // target. The decoder's full RGBA buffer does not need a separate channel-conversion pass.
-    for target_y in 0..target.height {
-        let source_y = scaled_axis(target_y, source_size.height, target.height);
-        for target_x in 0..target.width {
-            let source_x = scaled_axis(target_x, source_size.width, target.width);
-            let pixel = source.get_pixel(source_x, source_y).0;
-            let offset = (target_y as usize * target.width as usize + target_x as usize) * 4;
-            output[offset..offset + 4].copy_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
-        }
-    }
+    sample_4byte_rows(source.as_raw(), source_size, &mut output, target, true);
     Ok(AnimatedFrame {
         sequence,
         size: target.size(),
@@ -296,17 +288,7 @@ pub(crate) fn bgra_frame(
     let output_len = bgra_byte_len(target)?;
     let mut output = acquire_bitmap_buffer(output_len);
     let source = frame.bytes();
-    for target_y in 0..target.height {
-        let source_y = scaled_axis(target_y, source_size.height, target.height);
-        for target_x in 0..target.width {
-            let source_x = scaled_axis(target_x, source_size.width, target.width);
-            let source_offset =
-                (source_y as usize * source_size.width as usize + source_x as usize) * 4;
-            let target_offset = (target_y as usize * target.width as usize + target_x as usize) * 4;
-            output[target_offset..target_offset + 4]
-                .copy_from_slice(&source[source_offset..source_offset + 4]);
-        }
-    }
+    sample_4byte_rows(source, source_size, &mut output, target, false);
 
     Ok(AnimatedFrame {
         sequence: frame.sequence,
@@ -335,6 +317,40 @@ pub(super) fn resize_rgba_frame(
     );
     crate::assets::release_bitmap_buffer(rgba.into_raw());
     Ok((resized, "scaled_then_resized"))
+}
+
+// Horizontal coordinates do not depend on the row. Keep the exact integral
+// sampling rule and compute it once for the entire decoded image.
+fn sample_columns(source_width: u32, target_width: u32) -> Vec<usize> {
+    (0..target_width)
+        .map(|x| scaled_axis(x, source_width, target_width) as usize)
+        .collect()
+}
+
+fn sample_4byte_rows(
+    source: &[u8],
+    source_size: Size<u32>,
+    output: &mut [u8],
+    target: ImageRenderSize,
+    swap_red_blue: bool,
+) {
+    if target.width == 0 || target.height == 0 {
+        return;
+    }
+    let columns = sample_columns(source_size.width, target.width);
+    let stride = source_size.width as usize * 4;
+    let output_stride = target.width as usize * 4;
+    for (target_y, row) in output.chunks_exact_mut(output_stride).enumerate() {
+        let source_y = scaled_axis(target_y as u32, source_size.height, target.height) as usize;
+        let start = source_y * stride;
+        let source_row = source[start..start + stride].as_chunks::<4>().0;
+        for (pixel, &source_x) in row.as_chunks_mut::<4>().0.iter_mut().zip(&columns) {
+            *pixel = source_row[source_x];
+            if swap_red_blue {
+                pixel.swap(0, 2);
+            }
+        }
+    }
 }
 
 pub(super) fn bgra_byte_len(target: ImageRenderSize) -> Result<usize> {
