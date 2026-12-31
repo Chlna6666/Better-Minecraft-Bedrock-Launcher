@@ -1,6 +1,6 @@
 [package]
 name = "bmcbl"
-version = "0.2.3"
+version = "0.3.0"
 license = "GPL-3.0"
 description = "Better Minecraft: Bedrock Launcher"
 authors = ["Chlna6666"]
@@ -251,6 +251,7 @@ gpui = { path = "crates/gpui/gpui", default-features = false, features = ["test-
 gfx-vulkan = { path = "crates/nova-gfx/gfx-vulkan" }
 
 [target.'cfg(windows)'.dev-dependencies]
+socket2 = "0.6.5"
 gfx-dx11 = { path = "crates/nova-gfx/gfx-dx11" }
 gfx-dx12 = { path = "crates/nova-gfx/gfx-dx12" }
 gfx-opengl = { path = "crates/nova-gfx/gfx-opengl" }

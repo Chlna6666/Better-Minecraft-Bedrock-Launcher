@@ -5,7 +5,6 @@ edition = "2024"
 rust-version = "1.85"
 publish = false
 description = "Shared application manifest schema for the egpui desktop framework"
-homepage = "https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher"
 repository = "https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher"
 license = "Apache-2.0"
 

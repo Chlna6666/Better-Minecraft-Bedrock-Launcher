@@ -433,26 +433,11 @@ fn revoking_the_auto_mode_prevents_pending_fallback() {
 #[cfg(windows)]
 #[test]
 fn winsock_reset_falls_back_to_the_authorized_proxy_once() {
-    use std::os::windows::io::AsRawSocket;
-    #[link(name = "ws2_32")]
-    unsafe extern "system" {
-        fn setsockopt(s: usize, level: i32, optname: i32, value: *const u8, len: i32) -> i32;
-    }
     let origin = Fixture::new(|socket, _, _| {
         // SO_LINGER zero makes closing the test socket emit a TCP reset.
-        let linger = [1u16, 0u16];
-        assert_eq!(
-            unsafe {
-                setsockopt(
-                    socket.as_raw_socket() as usize,
-                    0xffff,
-                    0x0080,
-                    linger.as_ptr().cast(),
-                    4,
-                )
-            },
-            0
-        );
+        socket2::SockRef::from(&socket)
+            .set_linger(Some(Duration::ZERO))
+            .unwrap();
         drop(socket);
     });
     let proxy = Fixture::new(|socket, _, _| respond(socket, "200 OK", IMAGE_HEADERS, PNG));

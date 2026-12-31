@@ -1173,7 +1173,7 @@ fn real_pack_geometry_and_dx11_preview() {
             .render_to_image(
                 &mut device,
                 view.scene(),
-                &HashMap::new(),
+                &std::collections::HashMap::new(),
                 camera,
                 &RenderOptions {
                     clear_color: [0.88, 0.89, 0.91, 1.],

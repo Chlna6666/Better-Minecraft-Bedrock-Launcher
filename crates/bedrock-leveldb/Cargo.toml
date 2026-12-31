@@ -6,7 +6,6 @@ rust-version = "1.87"
 license = "MIT OR Apache-2.0"
 description = "High-performance pure Rust storage engine for Mojang's modified LevelDB"
 repository = "https://github.com/BE-Community-Dev/bedrock-leveldb"
-homepage = "https://github.com/BE-Community-Dev/bedrock-leveldb"
 documentation = "https://docs.rs/bedrock-leveldb"
 readme = "README.md"
 keywords = ["minecraft", "bedrock", "leveldb", "storage", "database"]
@@ -50,6 +49,7 @@ log = "0.4"
 fs2 = "0.4.3"
 memmap2 = { version = "0.9.9", optional = true }
 rayon = "1.11.0"
+rustversion = "1.0.22"
 snap = { version = "1.1.1", optional = true }
 thiserror = "2.0.17"
 tokio = { version = "1.48.0", default-features = false, features = ["rt", "sync"], optional = true }

@@ -29,5 +29,6 @@ conformance = []
 
 [dependencies]
 bitflags = "2.10.0"
+rustversion = "1.0.22"
 smallvec = "1.15.1"
 thiserror = "2.0.17"

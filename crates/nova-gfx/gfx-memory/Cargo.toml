@@ -28,6 +28,7 @@ metal = ["gpu-allocator/metal", "objc2", "objc2-metal"]
 ash = { version = "0.38", features = ["loaded"], optional = true }
 gfx-core = { version = "0.1.0", path = "../gfx-core" }
 gpu-allocator = { version = "0.28.0", default-features = false, features = ["std"] }
+rustversion = "1.0.22"
 thiserror = "2.0.17"
 objc2 = { version = "0.6", default-features = false, features = ["std"], optional = true }
 objc2-metal = { version = "0.3", default-features = false, features = ["MTLDevice", "MTLResource", "MTLHeap", "MTLTexture", "std"], optional = true }

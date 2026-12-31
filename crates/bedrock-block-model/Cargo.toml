@@ -7,7 +7,6 @@ rust-version = "1.89"
 license = "MIT OR Apache-2.0"
 description = "Resource-pack block model resolver for Minecraft Bedrock"
 repository = "https://github.com/BE-Community-Dev/bedrock-block-model"
-homepage = "https://github.com/BE-Community-Dev/bedrock-block-model"
 documentation = "https://docs.rs/bedrock-block-model"
 readme = "README.md"
 keywords = ["minecraft", "bedrock", "model", "resource-pack", "mcbe"]

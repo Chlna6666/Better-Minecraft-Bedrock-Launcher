@@ -704,6 +704,7 @@ dependencies = [
  "log",
  "memmap2 0.9.9",
  "rayon",
+ "rustversion",
  "snap",
  "tempfile",
  "thiserror 2.0.18",
@@ -724,6 +725,7 @@ version = "0.7.0"
 dependencies = [
  "bedrock-leveldb",
  "bedrock-world",
+ "bytemuck",
  "bytes",
  "criterion",
  "crossbeam-channel",
@@ -751,6 +753,7 @@ dependencies = [
  "fearless_simd",
  "indexmap",
  "rayon",
+ "rustversion",
  "serde",
  "thiserror 2.0.18",
 ]
@@ -1201,7 +1204,7 @@ dependencies = [
 
 [[package]]
 name = "bmcbl"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "aes 0.8.4",
  "aes 0.9.4",
@@ -1283,6 +1286,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.0",
+ "socket2",
  "sonde-sdk",
  "sysinfo",
  "tempfile",
@@ -3992,6 +3996,7 @@ name = "gfx-core"
 version = "0.1.0"
 dependencies = [
  "bitflags 2.13.2",
+ "rustversion",
  "smallvec",
  "thiserror 2.0.18",
 ]
@@ -4033,6 +4038,7 @@ dependencies = [
  "gpu-allocator",
  "objc2 0.6.3",
  "objc2-metal 0.3.2",
+ "rustversion",
  "thiserror 2.0.18",
  "windows",
 ]
@@ -4453,6 +4459,7 @@ dependencies = [
  "rand 0.10.2",
  "raw-window-handle",
  "resvg",
+ "rustversion",
  "schemars",
  "seahash",
  "serde",
@@ -4536,6 +4543,7 @@ dependencies = [
  "log",
  "raw-window-handle",
  "rayon",
+ "rustversion",
  "serde_json",
  "thiserror 2.0.18",
  "windows",

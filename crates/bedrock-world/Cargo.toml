@@ -6,7 +6,6 @@ rust-version = "1.89"
 license = "MIT OR Apache-2.0"
 description = "Multi-version Minecraft Bedrock world, level.dat, NBT, player and chunk library"
 repository = "https://github.com/BE-Community-Dev/bedrock-world"
-homepage = "https://github.com/BE-Community-Dev/bedrock-world"
 documentation = "https://docs.rs/bedrock-world"
 readme = "README.md"
 keywords = ["minecraft", "bedrock", "world", "nbt", "mcbe"]

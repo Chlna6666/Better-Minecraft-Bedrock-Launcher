@@ -54,10 +54,10 @@ jobs:
           fetch-depth: 0
           ref: ${{ inputs.ref }}
 
-      - name: Setup Rust 1.99.1
+      - name: Setup Rust 1.101.0
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.99.1
+          toolchain: 1.101.0
 
       - name: Prepare Windows native toolchain
         shell: pwsh
@@ -134,10 +134,10 @@ jobs:
       - name: Install Linux build and packaging dependencies
         run: ./scripts/setup-linux-release.sh
 
-      - name: Setup Rust 1.99.1
+      - name: Setup Rust 1.101.0
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.99.1
+          toolchain: 1.101.0
 
       # Release builds embed version/channel and may consume private build
       # inputs. Keep reusable dependencies, never the application workspace's

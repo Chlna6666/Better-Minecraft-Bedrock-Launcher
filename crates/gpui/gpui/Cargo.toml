@@ -12,7 +12,6 @@ autoexamples = false
 autotests = false
 autobenches = false
 description = "GPU-accelerated UI framework for Rust desktop applications"
-homepage = "https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher"
 readme = "README.md"
 keywords = [
     "desktop",
@@ -476,6 +475,9 @@ features = [
     "memmap-fonts",
 ]
 default-features = false
+
+[dependencies.rustversion]
+version = "1.0.22"
 
 [dependencies.schemars]
 version = "1.0"

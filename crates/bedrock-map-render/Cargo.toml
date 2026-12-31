@@ -6,7 +6,6 @@ rust-version = "1.89"
 license = "MIT OR Apache-2.0"
 description = "Tile renderer for Minecraft Bedrock worlds"
 repository = "https://github.com/BE-Community-Dev/bedrock-render"
-homepage = "https://github.com/BE-Community-Dev/bedrock-render"
 readme = "README.md"
 keywords = ["minecraft", "bedrock", "render", "map", "mcbe"]
 categories = ["rendering", "game-development", "multimedia::images"]
@@ -44,6 +43,7 @@ png = ["image/png"]
 bedrock-world = { path = "../bedrock-world", version = "0.7.0", default-features = false, features = ["bedrock-leveldb"] }
 fearless_simd = { workspace = true }
 bytes = "1.10.1"
+bytemuck = "1.25.0"
 crossbeam-channel = "0.5.15"
 image = { version = "0.25.6", default-features = false, features = ["jpeg", "tga"] }
 indexmap = "2.12.1"
