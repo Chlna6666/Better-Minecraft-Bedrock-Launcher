@@ -2257,7 +2257,9 @@ impl Window {
     pub(crate) fn view_retention_eligible(&self, view_id: EntityId, cx: &App) -> bool {
         !cfg!(gpui_hot_reload)
             && !self.force_view_cache_refresh
-            && !cx.has_active_drag()
+            // Movement repositions the preview, not the underlying application. Drag-over
+            // listeners still notify owners on target transitions; model writes remain dirty.
+            && self.committed_drag.as_ref().is_none_or(|drag| drag.preview != view_id)
             && !self.is_inspector_picking(cx)
             && self.view_dirty_scope(view_id).is_none()
     }

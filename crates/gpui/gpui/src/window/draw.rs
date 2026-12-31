@@ -203,6 +203,14 @@ impl Window {
         let _retention_miss_scope = crate::diagnostics::retention_miss::FrameScope::begin();
         let frame_started_at = Instant::now();
         let client_frame_changed = self.sync_managed_client_frame();
+        // Starting, replacing or consuming a drag changes hover/can-drop semantics. Rebuild
+        // once at the transition, including drops handled entirely inside an element.
+        let drag_changed = match (&self.committed_drag, &cx.active_drag) {
+            (None, None) => false,
+            (Some(previous), Some(current)) => !previous.matches(current),
+            _ => true,
+        };
+        self.force_view_cache_refresh |= drag_changed;
         if !client_frame_changed && self.active_column.is_none() && self.try_commit_scroll_placement(cx) {
             let metrics = FramePhaseMetrics {
                 build: frame_started_at.elapsed(),
@@ -275,6 +283,9 @@ impl Window {
             &directly_dirty_views,
             cx,
         );
+        if drag_changed {
+            self.committed_drag = cx.active_drag.as_ref().map(state::DragFrameContext::from_drag);
+        }
         self.publish_ime_geometry(cx);
         self.global_ids.get_mut().finish_frame();
         phase_metrics.build = frame_started_at.elapsed();

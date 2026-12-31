@@ -1732,6 +1732,45 @@ fn active_drag_mouse_move_replays_overlay_without_full_cache_refresh(cx: &mut Te
 }
 
 #[gpui::test]
+fn steady_drag_does_not_render_a_clean_application_view(cx: &mut TestAppContext) {
+    struct Probe(Rc<Cell<usize>>);
+    impl Render for Probe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.0.set(self.0.get() + 1);
+            crate::div().size_full().child("inventory")
+        }
+    }
+
+    let count = Rc::new(Cell::new(0));
+    let (root, context) = cx.add_window_view(|_, _| Probe(count.clone()));
+    context.update(|window, cx| {
+        window.test_set_active_drag(cx, Point::default());
+        window.draw(cx).clear();
+        let before = count.get();
+        for x in 0..12 {
+            window.mouse_position = point(px(x as f32), px(4.));
+            window.redraw_without_view_cache_refresh();
+            window.draw(cx).clear();
+        }
+        assert_eq!(count.get(), before, "moving the ghost must not rebuild the root");
+
+        // A replacement payload of the same type must invalidate can-drop predicates.
+        cx.active_drag.as_mut().unwrap().value = Arc::new(());
+        window.draw(cx).clear();
+        assert!(count.get() > before);
+        let replaced = count.get();
+        // Same payload, changed application data: retention must still honor model writes.
+        root.update(cx, |_, cx| cx.notify());
+        window.draw(cx).clear();
+        assert!(count.get() > replaced);
+        let dropping = count.get();
+        cx.active_drag.take();
+        window.draw(cx).clear();
+        assert!(count.get() > dropping, "normal hover must return on drop");
+    });
+}
+
+#[gpui::test]
 fn input_modality_change_reconciles_framework_hover_without_full_cache_refresh(
     cx: &mut TestAppContext,
 ) {

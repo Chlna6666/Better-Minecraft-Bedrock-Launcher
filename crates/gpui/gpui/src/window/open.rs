@@ -584,6 +584,7 @@ impl Window {
             backdrop_blur_damage: BackdropBlurDamagePlan::default(),
             force_full_redraw: Cell::new(true),
             force_view_cache_refresh: true,
+            committed_drag: None,
             idle_render_frames: 0,
             next_frame_callbacks: Default::default(),
             next_hitbox_id: HitboxId(0),

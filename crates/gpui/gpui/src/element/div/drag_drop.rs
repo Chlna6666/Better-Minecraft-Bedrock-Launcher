@@ -227,9 +227,8 @@ pub(crate) fn bind_drop_listeners(
 
                     if can_drop {
                         listener(drag.value.as_ref(), window, cx);
-                        // Removing the drag preview needs another frame but must not invalidate all
-                        // cached application views. The drop listener itself is responsible for
-                        // notifying any model state that actually changed.
+                        // Schedule removal of the overlay. Window::draw reconciles the
+                        // drag-to-idle transition; the drop handler owns its model writes.
                         window.redraw_without_view_cache_refresh();
                         cx.stop_propagation();
                     }

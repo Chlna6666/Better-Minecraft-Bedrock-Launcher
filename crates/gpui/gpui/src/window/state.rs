@@ -1,5 +1,28 @@
 use super::*;
 
+/// A weak payload identity avoids retaining a dropped item or matching a reused address.
+pub(super) struct DragFrameContext {
+    pub(super) preview: EntityId,
+    payload: std::sync::Weak<dyn std::any::Any>,
+    cursor: Option<CursorStyle>,
+}
+
+impl DragFrameContext {
+    pub(super) fn from_drag(drag: &crate::AnyDrag) -> Self {
+        Self {
+            preview: drag.view.entity_id(),
+            payload: std::sync::Arc::downgrade(&drag.value),
+            cursor: drag.cursor_style,
+        }
+    }
+
+    pub(super) fn matches(&self, drag: &crate::AnyDrag) -> bool {
+        self.preview == drag.view.entity_id()
+            && self.cursor == drag.cursor_style
+            && std::ptr::addr_eq(self.payload.as_ptr(), std::sync::Arc::as_ptr(&drag.value))
+    }
+}
+
 /// Pixel damage is not a render route. Only hints paired with an explicit
 /// owner notification can travel through the owner-only paint transaction.
 #[derive(Default, Deref)]
@@ -559,6 +582,8 @@ pub struct Window {
     pub(super) backdrop_blur_damage: BackdropBlurDamagePlan,
     pub(super) force_full_redraw: Cell<bool>,
     pub(super) force_view_cache_refresh: bool,
+    /// Drag semantics used to build the committed hit targets and hover styles.
+    pub(super) committed_drag: Option<DragFrameContext>,
     pub(super) idle_render_frames: u16,
     pub(super) next_hitbox_id: HitboxId,
     pub(crate) next_tooltip_id: TooltipId,
