@@ -51,6 +51,7 @@ $summary = [pscustomobject]@{
     IconsEmbedded = [int64]$report.assets.icons.embedded_bytes
     LocalesSource = [int64]$report.locales.source_bytes
     LocalesEmbedded = [int64]$report.locales.embedded_bytes
+    BLoaderDelivery = [string]$report.bloader.delivery
     BLoaderSource = [int64]$report.bloader.source_bytes
     BLoaderEmbedded = [int64]$report.bloader.embedded_bytes
     Profile = [string]$report.profile
@@ -63,7 +64,11 @@ Write-Host "  other:      $($summary.NonResourceBytes) bytes"
 Write-Host "  images:     $($summary.ImagesRaw) -> $($summary.ImagesEmbedded) bytes (dedupe $($summary.ImagesDedupSaved), optimize $($summary.ImagesOptimizedSaved))"
 Write-Host "  icons:      $($summary.IconsRaw) -> $($summary.IconsEmbedded) bytes"
 Write-Host "  locales:    $($summary.LocalesSource) -> $($summary.LocalesEmbedded) bytes"
-Write-Host "  BLoader:    $($summary.BLoaderSource) -> $($summary.BLoaderEmbedded) bytes"
+if ($summary.BLoaderDelivery -eq "remote") {
+    Write-Host "  BLoader:    remote ($($summary.BLoaderEmbedded) embedded bytes)"
+} else {
+    Write-Host "  BLoader:    $($summary.BLoaderSource) -> $($summary.BLoaderEmbedded) bytes"
+}
 Write-Host "  report:     $($reportFile.FullName)"
 
 if ($Baseline) {

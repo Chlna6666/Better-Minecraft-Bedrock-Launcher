@@ -301,7 +301,10 @@ flatpak-builder --user --force-clean --repo="$FLATPAK_REPO" \
 FLATPAK_OUTPUT="$OUTPUT_DIR/BMCBL-linux-$ARCH-v$FILE_VERSION.flatpak"
 flatpak build-bundle "$FLATPAK_REPO" "$FLATPAK_OUTPUT" "$APP_ID" stable
 
-sha256sum "$DEB_OUTPUT" "$RPM_OUTPUT" "$APPIMAGE_OUTPUT" "$FLATPAK_OUTPUT" \
+# The public manifest must refer to the four downloaded files, not paths
+# specific to the CI runner or its temporary artifact directory.
+(cd "$OUTPUT_DIR" && sha256sum "${DEB_OUTPUT##*/}" "${RPM_OUTPUT##*/}" \
+  "${APPIMAGE_OUTPUT##*/}" "${FLATPAK_OUTPUT##*/}") \
   > "$OUTPUT_DIR/BMCBL-linux-$ARCH-v$FILE_VERSION.sha256"
 
 printf 'Linux packages created:\n'

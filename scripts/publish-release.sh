@@ -4,13 +4,14 @@ set -euo pipefail
 asset_dir="${1:?asset directory is required}"
 source "$(dirname "$0")/windows_release_assets.sh"
 partition_windows_assets "$asset_dir" "$RELEASE_TAG" "$RELEASE_CHANNEL"
+python3 "$(dirname "$0")/verify_linux_release.py" "$asset_dir" "$RELEASE_TAG" "$RELEASE_CHANNEL"
 
 # Refuse to update a release containing unrelated or unsafe legacy assets.
 if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' > "$RUNNER_TEMP/existing-release-assets"; then
   ensure_legacy_safe_assets < "$RUNNER_TEMP/existing-release-assets"
 fi
 target_commit="$(git rev-parse "${RELEASE_REF}^{commit}")"
-companion_notes="Windows manual downloads for [$RELEASE_TAG](https://github.com/$GITHUB_REPOSITORY/releases/tag/$RELEASE_TAG). The portable ZIP contains BMCBL.exe; Setup installs for the current user and lets you choose a folder."
+companion_notes="Windows manual downloads for [$RELEASE_TAG](https://github.com/$GITHUB_REPOSITORY/releases/tag/$RELEASE_TAG). The portable ZIP contains BMCBL.exe; Setup installs for the current user and lets you choose a folder. Windows ARM64 builds are experimental: cross-compiled and statically validated, not verified on ARM64 hardware."
 if gh release view "$companion" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
   gh release upload "$companion" "${manual[@]}" --repo "$GITHUB_REPOSITORY" --clobber
   gh release edit "$companion" --repo "$GITHUB_REPOSITORY" --prerelease --latest=false --notes "$companion_notes"
@@ -39,7 +40,14 @@ fi
 
 {
   printf '\n**Windows:** [Portable ZIP](%s/%s) · [Installer (choose a folder)](%s/%s)\n' "$manual_base" "$portable" "$manual_base" "$installer"
-  printf 'The .windows.zst file is for the built-in updater. Older launchers without zstd support can upgrade manually with the ZIP.\n'
+  printf '\n**Windows ARM64 (experimental):** [Portable ZIP](%s/%s) · [Installer (choose a folder)](%s/%s)\n' "$manual_base" "$arm_portable" "$manual_base" "$arm_installer"
+  printf 'ARM64 has passed cross-compilation and package validation only; native hardware and game compatibility are not verified.\n'
+  printf 'The .windows.x64.zst and .windows.arm64.zst files are architecture-specific updates.\n'
+  if [[ $legacy_enabled == 1 ]]; then
+    printf 'The legacy x64 .windows.zst alias is byte-identical to .windows.x64.zst for v0.3.0 clients. Older launchers without zstd support can upgrade manually with the x64 ZIP.\n'
+  else
+    printf 'Older x64 launchers without the architecture-specific update naming must upgrade manually with the x64 ZIP.\n'
+  fi
   printf '\n## Changes\n'
 } >> "$notes"
 

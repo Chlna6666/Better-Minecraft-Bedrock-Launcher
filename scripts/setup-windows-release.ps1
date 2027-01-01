@@ -1,3 +1,4 @@
+param([ValidateSet('x86_64', 'aarch64')][string]$Architecture = 'x86_64')
 $ErrorActionPreference = "Stop"
 
 $llvmBin = Join-Path $env:ProgramFiles "LLVM\bin"
@@ -25,6 +26,27 @@ if (-not (Get-Command 7z -ErrorAction SilentlyContinue)) {
     }
     Add-Content -Path $env:GITHUB_PATH -Value $sevenZipDir
     $env:PATH = "$sevenZipDir;$env:PATH"
+}
+
+if ($Architecture -eq 'aarch64') {
+    # ring and aws-lc require clang for ARM64 assembly and llvm-lib for
+    # the large ARM64 archive. Never change the host compiler globally.
+    foreach ($tool in @('clang.exe', 'llvm-lib.exe')) {
+        if (-not (Test-Path (Join-Path $llvmBin $tool))) {
+            throw "Missing LLVM ARM64 build prerequisite: $tool"
+        }
+    }
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+    $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 -property installationPath
+    if (-not $vs) {
+        throw 'The x64 Windows runner requires the MSVC ARM64 cross tools component.'
+    }
+    $compiler = Get-ChildItem (Join-Path $vs 'VC/Tools/MSVC') -Directory |
+        ForEach-Object { Join-Path $_.FullName 'bin/Hostx64/arm64/link.exe' } |
+        Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    if (-not $compiler) { throw 'No ARM64 MSVC linker found' }
+    Add-Content -Path $env:GITHUB_ENV -Value "AR_aarch64_pc_windows_msvc=$(Join-Path $llvmBin 'llvm-lib.exe')"
+    return
 }
 
 $cacheRoot = Join-Path $env:RUNNER_TEMP "thunk-cache"

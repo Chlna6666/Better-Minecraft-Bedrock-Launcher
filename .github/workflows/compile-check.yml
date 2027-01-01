@@ -149,6 +149,16 @@ jobs:
         shell: pwsh
         run: cargo build --bin BMCBL
 
+      - name: Test remote BLoader delivery and PE fixture
+        shell: pwsh
+        run: |
+          python scripts/check_bloader_delivery.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p bmcbl --lib core::minecraft::launcher::bloader::package::tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p bmcbl --lib core::inject::pe::tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Test native GPU work graph and pure 3D submission ABI
         shell: pwsh
         run: |
@@ -345,6 +355,12 @@ jobs:
           # the separate GPUI 3D regression suite. Later cargo test calls
           # reuse the compiled test executable rather than rebuilding it.
           cargo test -p bmcbl --lib --no-run
+
+      - name: Test remote BLoader delivery and PE fixture
+        run: |
+          python3 scripts/check_bloader_delivery.py
+          cargo test --locked -p bmcbl --lib core::minecraft::launcher::bloader::package::tests
+          cargo test --locked -p bmcbl --lib core::inject::pe::tests
 
       - name: Test native GPU work graph and standalone 3D submit ABI
         run: |

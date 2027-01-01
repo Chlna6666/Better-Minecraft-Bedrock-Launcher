@@ -4,10 +4,18 @@ ManifestDPIAware true
 SetCompressor /SOLID lzma
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
+!if "${ARCH}" == "aarch64"
+!if "${CHANNEL}" == "nightly"
+!define PRODUCT "BMCBL ARM64 Nightly (Experimental)"
+!else
+!define PRODUCT "BMCBL ARM64 (Experimental)"
+!endif
+!else
 !if "${CHANNEL}" == "nightly"
 !define PRODUCT "BMCBL Nightly"
 !else
 !define PRODUCT "BMCBL"
+!endif
 !endif
 !define KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${PRODUCT}"
 !define MUI_ICON "${APP_ICON}"
@@ -34,6 +42,20 @@ ShowUninstDetails show
 !insertmacro MUI_LANGUAGE "Korean"
 
 Function .onInit
+!if "${ARCH}" == "aarch64"
+  ; NSIS itself is x86; inspect the actual OS architecture, not this process.
+  ; Allocate initialized 32-bit slots for USHORT outputs and mask the high bits.
+  StrCpy $3 0
+  ClearErrors
+  System::Call 'kernel32::IsWow64Process2(p -1, *i 0 .r1, *i 0 .r2) i .r3'
+  IfErrors arm64_incompatible
+  IntOp $2 $2 & 0xFFFF
+  StrCmp $3 0 arm64_incompatible
+  StrCmp $2 43620 arm64_compatible ; IMAGE_FILE_MACHINE_ARM64 = 0xAA64
+  arm64_incompatible:
+    Abort "This experimental installer requires Windows on ARM64."
+  arm64_compatible:
+!endif
   SetShellVarContext current
   SetRegView 64
   ReadRegStr $0 HKCU "${KEY}" "InstallLocation"

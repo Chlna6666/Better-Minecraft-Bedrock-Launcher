@@ -43,8 +43,17 @@ env:
 
 jobs:
   windows:
-    name: Windows x86_64 (DX11)
-    runs-on: windows-latest
+    name: Windows ${{ matrix.arch }} (DX11)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            target: x86_64-pc-windows-msvc
+          - arch: aarch64
+            target: aarch64-pc-windows-msvc
+    # Host tools and build scripts execute on x64; output is cross-compiled.
+    runs-on: windows-2025
     timeout-minutes: 120
 
     steps:
@@ -58,10 +67,23 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.101.0
+          targets: ${{ matrix.target }}
 
       - name: Prepare Windows native toolchain
         shell: pwsh
-        run: ./scripts/setup-windows-release.ps1
+        run: ./scripts/setup-windows-release.ps1 -Architecture ${{ matrix.arch }}
+
+      - name: Validate release metadata and remote BLoader delivery
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          RELEASE_VERSION: ${{ inputs.build_version }}
+          RELEASE_CHANNEL: ${{ inputs.channel }}
+        run: |
+          python scripts/verify_release_metadata.py --tag $env:RELEASE_TAG --version $env:RELEASE_VERSION --channel $env:RELEASE_CHANNEL
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/check_bloader_delivery.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       # Release builds embed version/channel and may consume private build
       # inputs. Keep reusable dependencies, never the application workspace's
@@ -70,7 +92,7 @@ jobs:
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           workspaces: ". -> target"
-          key: release-dependencies-v4
+          key: release-dependencies-v5-${{ matrix.target }}
           cache-workspace-crates: "false"
           cache-bin: "false"
           cache-on-failure: "false"
@@ -84,9 +106,12 @@ jobs:
           GDK_RELEASE_KEY: ${{ secrets.GDK_RELEASE_KEY }}
           GDK_PREVIEW_KEY: ${{ secrets.GDK_PREVIEW_KEY }}
         run: |
-          cargo build --release --bin BMCBL --locked --no-default-features --message-format=json-render-diagnostics > "$env:RUNNER_TEMP/bmcbl-build.json"
+          cargo build --release --bin BMCBL --locked --no-default-features --target ${{ matrix.target }} --message-format=json-render-diagnostics > "$env:RUNNER_TEMP/bmcbl-build.json"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/check_release_backends.py windows "$env:RUNNER_TEMP/bmcbl-build.json"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/check_bloader_delivery.py --build-log "$env:RUNNER_TEMP/bmcbl-build.json"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Mark complete Windows release dependency cache eligible
         shell: pwsh
@@ -107,14 +132,18 @@ jobs:
             choco install nsis --yes --no-progress
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-          python scripts/package_windows.py --binary target/release/BMCBL.exe --output-dir dist/windows --tag $env:RELEASE_TAG --channel $env:RELEASE_CHANNEL --makensis $nsis
+          python scripts/package_windows.py --binary target/${{ matrix.target }}/release/BMCBL.exe --output-dir dist/windows --tag $env:RELEASE_TAG --channel $env:RELEASE_CHANNEL --arch ${{ matrix.arch }} --makensis $nsis
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          ./scripts/tests/windows_installer_smoke.ps1 -ArtifactDir dist/windows -Tag $env:RELEASE_TAG -Channel $env:RELEASE_CHANNEL -Binary target/release/BMCBL.exe
+          # ARM64 is cross-compiled on this x64 runner: package_windows has
+          # already extracted and hashed both installer and ZIP payloads.
+          if ('${{ matrix.arch }}' -eq 'x86_64') {
+            ./scripts/tests/windows_installer_smoke.ps1 -ArtifactDir dist/windows -Tag $env:RELEASE_TAG -Channel $env:RELEASE_CHANNEL -Binary target/${{ matrix.target }}/release/BMCBL.exe
+          }
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: release-windows-${{ inputs.tag }}
+          name: release-windows-${{ matrix.arch }}-${{ inputs.tag }}
           path: dist/windows/*
           if-no-files-found: error
           retention-days: 30
@@ -130,6 +159,15 @@ jobs:
         with:
           fetch-depth: 0
           ref: ${{ inputs.ref }}
+
+      - name: Validate release metadata and remote BLoader delivery
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          RELEASE_VERSION: ${{ inputs.build_version }}
+          RELEASE_CHANNEL: ${{ inputs.channel }}
+        run: |
+          python3 scripts/verify_release_metadata.py --tag "$RELEASE_TAG" --version "$RELEASE_VERSION" --channel "$RELEASE_CHANNEL"
+          python3 scripts/check_bloader_delivery.py
 
       - name: Install Linux build and packaging dependencies
         run: ./scripts/setup-linux-release.sh
@@ -162,6 +200,7 @@ jobs:
           cargo build --release --bin BMCBL --locked --no-default-features --features gpui-opengl \
             --message-format=json-render-diagnostics > "$RUNNER_TEMP/bmcbl-build.json"
           python3 scripts/check_release_backends.py linux "$RUNNER_TEMP/bmcbl-build.json"
+          python3 scripts/check_bloader_delivery.py --build-log "$RUNNER_TEMP/bmcbl-build.json"
           package_id="$(cargo metadata --locked --no-deps --format-version 1 | \
             jq -er --arg manifest "$(realpath Cargo.toml)" \
               '.packages[] | select(.manifest_path == $manifest) | .id')"
@@ -189,11 +228,15 @@ jobs:
             --output-dir dist/linux
 
       - name: Validate package metadata
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          RELEASE_CHANNEL: ${{ inputs.channel }}
         run: |
           desktop-file-validate packaging/linux/*.desktop
           appstreamcli validate --no-net packaging/linux/io.github.chlna6666.BMCBL.metainfo.xml
           dpkg-deb --info dist/linux/*.deb
           rpm -qip dist/linux/*.rpm
+          python3 scripts/verify_linux_release.py dist/linux "$RELEASE_TAG" "$RELEASE_CHANNEL"
 
       - name: Upload Linux artifacts
         uses: actions/upload-artifact@v4
@@ -215,6 +258,19 @@ jobs:
         with:
           fetch-depth: 0
           ref: ${{ inputs.ref }}
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+
+      - name: Install static NSIS package verification tools
+        run: sudo apt-get update && sudo apt-get install -y nsis p7zip-full
+
+      - name: Verify release packaging contract
+        run: |
+          python3 -m unittest discover -s scripts/tests -p test_windows_release.py -v
+          python3 -m unittest discover -s scripts/tests -p test_release_metadata.py -v
+          python3 -m unittest discover -s scripts/tests -p test_check_bloader_delivery.py -v
 
       - name: Download release artifacts
         uses: actions/download-artifact@v4
