@@ -322,6 +322,10 @@ impl TextLayout {
         let mut line_origin = bounds.origin;
         let text_align = window.text_paint_align();
         for line in &element_state.lines {
+            #[cfg(feature = "visual-test-svg")]
+            if window.svg_snapshot.is_some() {
+                window.svg_line(line, line_origin, bounds, line_height, text_align);
+            }
             line.paint_background(
                 line_origin,
                 line_height,

@@ -114,6 +114,10 @@ mod platform_actions;
 mod platform_events;
 mod prompts;
 mod properties;
+#[cfg(feature = "visual-test-svg")]
+mod svg_snapshot;
+#[cfg(feature = "visual-test-svg")]
+pub use svg_snapshot::{SvgLabels, SvgStep};
 pub(crate) mod scroll_dependencies;
 pub(crate) mod scroll_paint;
 pub(crate) mod scroll_rows;

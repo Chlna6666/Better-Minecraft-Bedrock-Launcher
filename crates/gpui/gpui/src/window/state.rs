@@ -580,6 +580,8 @@ pub struct Window {
     pub(super) render_present_mode: PartialPresentMode,
     pub(super) render_trim_policy: RetainedResourceTrimPolicy,
     pub(super) backdrop_blur_damage: BackdropBlurDamagePlan,
+    #[cfg(feature = "visual-test-svg")]
+    pub(crate) svg_snapshot: Option<super::svg_snapshot::Recorder>,
     pub(super) force_full_redraw: Cell<bool>,
     pub(super) force_view_cache_refresh: bool,
     /// Drag semantics used to build the committed hit targets and hover styles.

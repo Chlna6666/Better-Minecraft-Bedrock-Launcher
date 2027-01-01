@@ -521,6 +521,10 @@ impl Window {
         let content_mask = self.visual_content_mask();
         let visual_scale = self.visual_scale();
         let opacity = self.element_opacity();
+        #[cfg(feature = "visual-test-svg")]
+        if self.svg_snapshot.is_some() {
+            self.svg_quad(&quad);
+        }
         let animation_id = animation_id.or_else(|| {
             self.scene_animation_id_for(&[
                 crate::TransitionProperty::VerticalEdges,

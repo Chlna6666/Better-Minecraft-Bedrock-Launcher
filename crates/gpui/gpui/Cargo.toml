@@ -73,6 +73,7 @@ nova-gfx-opengl = ["nova-gfx", "dep:gfx-opengl"]
 nova-gfx-dx11 = ["nova-gfx", "dep:gfx-dx11"]
 nova-gfx-dx12 = ["nova-gfx", "dep:gfx-dx12"]
 nova-gfx-metal = ["nova-gfx", "dep:gfx-metal"]
+visual-test-svg = ["test-support"]
 test-support = [
     "leak-detection",
     "collections/test-support",
@@ -88,6 +89,13 @@ windows-vulkan = ["nova-gfx-vulkan"]
 x11 = [
     "bytemuck",
 ]
+
+[[bin]]
+name = "gpui-svg-fixture"
+path = "tools/svg_fixture.rs"
+required-features = ["visual-test-svg"]
+test = false
+bench = false
 
 [lib]
 name = "gpui"

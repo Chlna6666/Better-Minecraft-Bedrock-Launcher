@@ -246,3 +246,22 @@ pwsh -File scripts/check-naming.ps1
 - 工具箱 → 诊断支持管理 Box64EC（x64 guest）和 WOWBox64（x86 guest）的官方稳定 WoA 组件；无游戏实例也可使用。启动依赖检查复用同一组件状态。
 - 下载/更新/修复仅准备经 SHA-256 验证的 BMCBL 私有运行时组件；不会自动替换 Prism、写入系统注册表或修改 System32。系统登记的提供者与已准备路径匹配不等同于实际激活。
 - Prism 通过 Windows Update 更新；Box64 的启用、恢复只能由用户依照项目文档手动处理。FEX 仍仅提供实验文档入口。ARM 硬件上的游戏兼容性尚未验证。
+
+## 9. GPUI 无窗口 SVG 快照
+
+测试窗口走正常的 GPUI 布局、绘制和命中测试，不拉起桌面窗口。测试功能只由 `gpui/visual-test-svg` 显式启用，不放进启动器或发布构建。
+
+```sh
+cargo build --locked -p gpui --no-default-features --features visual-test-svg --bin gpui-svg-fixture
+./target/debug/gpui-svg-fixture mid > frame.svg
+python3 crates/gpui/gpui/tools/check_svg_fixture.py ./target/debug/gpui-svg-fixture
+```
+
+Windows 使用 `target/debug/gpui-svg-fixture.exe`。示例支持 `before`、`clicked`、`mid`、`end`、`redacted`；stdout 只有 SVG，可直接交给 AI 或按 XML 比较。打开 SVG 后看到的是选中的单帧，不会自动播放。
+
+接入新页面：在 `TestAppContext::single().add_window_view(...)` 创建真实 `Render` 视图，注入合成数据，设置视口，然后调用 `VisualTestContext::snapshot_svg(SvgLabels::Redacted)`。默认模式不写正文或应用 ID，仅在专门构造的非敏感场景上选择 `FixtureText`。用 `replay_svg` 和 `SvgStep::{Move, Click, Advance, Frame}` 回放操作，回调收到帧名、从脚本开始的时间和 SVG 字符串。每次 `Frame` 强制完整重绘，所以不要用该工具衡量帧率。
+
+- `g[data-kind]` 是实际绘制调用的元素层级，`data-bounds` 是逻辑像素的 x、y、宽、高；命名节点带 `data-id`。顺序编号只对同一树结构稳定，不是控件永久身份。隐藏的 `#hitboxes` 是已发布命中区，不是可点击的 HTML 控件。
+- 输出包含纯色矩形、统一描边、逻辑文字、窗口变换后的几何和矩形裁剪。无头测试字体不是系统字体；浏览器会重新绘制文字。绘制调用层级不是无障碍树，也不是 GPU 最终合成结果。
+- 不导出图片原文、外部 URL、纹理、阴影、模糊或自定义 shader。富文本字体/装饰、不对称圆角和边框不会精确还原。延迟绘制出现在其实际绘制阶段，而不是原声明节点下。
+- `Advance` 推进 GPUI 测试时钟，不推进操作系统或 GPU 的时钟。示例用真实点击触发 `Easing::OutCubic`，在 0/60/120 ms 采样；使用系统时钟的页面需先注入测试时钟。如需核对平台字体、图像像素或 GPU 动画，仍需原生截图。

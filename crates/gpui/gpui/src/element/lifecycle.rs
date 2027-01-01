@@ -508,6 +508,10 @@ impl<E: Element> Drawable<E> {
                 mut prepaint,
             } => {
                 window.element_id_stack.push_layout_id(global_id.as_ref());
+                #[cfg(feature = "visual-test-svg")]
+                if window.svg_snapshot.is_some() {
+                    window.svg_element::<E>(global_id.as_ref().and_then(|id| id.last()), bounds);
+                }
                 window.record_debug_element_paint(bounds, cx);
                 window.next_frame.dispatch_tree.set_active_node(node_id);
                 let previous = window.paint_layout_key.replace(fast_layout_key);
@@ -526,6 +530,10 @@ impl<E: Element> Drawable<E> {
                     window.element_id_stack.pop();
                 }
 
+                #[cfg(feature = "visual-test-svg")]
+                if let Some(frame) = window.svg_snapshot.as_mut() {
+                    frame.end_element();
+                }
                 self.phase = ElementDrawPhase::Painted;
                 #[cfg(any(test, feature = "test-support"))]
                 {

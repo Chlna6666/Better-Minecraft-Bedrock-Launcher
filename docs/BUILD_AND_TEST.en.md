@@ -249,3 +249,21 @@ section.
 - Toolbox → Diagnostics manages the official stable WoA components Box64EC (x64 guest) and WOWBox64 (x86 guest), even without a game instance. Launch prerequisite checks reuse the same component status.
 - Download, update and repair only prepare SHA-256-verified components in BMCBL's private runtime directory. They never replace Prism, modify the system registry or write to System32 automatically. A matching configured provider path does not prove activation.
 - Prism is updated by Windows Update. Enabling or restoring Box64 is a manual action following the project documentation. FEX has only an experimental documentation link. Game compatibility on ARM hardware remains unverified.
+
+## 9. Headless GPUI SVG traces
+
+Opt in with `gpui/visual-test-svg` for tests only; keep it off in launcher and release builds. This traces an actual GPUI window's layout, paint and hit testing without creating a desktop window.
+
+```sh
+cargo build --locked -p gpui --no-default-features --features visual-test-svg --bin gpui-svg-fixture
+./target/debug/gpui-svg-fixture mid > frame.svg
+python3 crates/gpui/gpui/tools/check_svg_fixture.py ./target/debug/gpui-svg-fixture
+```
+
+On Windows use `target/debug/gpui-svg-fixture.exe`. Select `before`, `clicked`, `mid`, `end` or `redacted`. Stdout is standalone SVG for one frame, not a self-playing animation. The XML checker replays independent processes and checks clipping, hierarchy, labels, hits and sampled widths.
+
+Host your normal `Render` view with synthetic data in `TestAppContext::single().add_window_view(...)`. Resize it, then call `VisualTestContext::snapshot_svg(SvgLabels::Redacted)`. This omits text and application IDs; use `FixtureText` only for explicitly non-sensitive fixtures. `replay_svg` runs ordered `SvgStep::{Move, Click, Advance, Frame}` actions and emits (name, elapsed duration, SVG) for each requested frame. Each sample forces a full repaint; it is not a frame-rate benchmark.
+
+- Nested `g[data-kind]` nodes reflect paint traversal, not the accessibility tree. Bounds are transformed logical x/y/width/height; explicit fixture selectors are in `data-id`. Ordinal IDs remain stable for the same traversal, not across arbitrary tree changes. Hidden `#hitboxes` contain committed hit rectangles, not interactive browser controls.
+- Solid quads, uniform outlines, rectangular clips and logical text are represented. The test font and SVG viewer are not platform glyph rasterization. Complex styling, uneven borders/radii, mixed text styles, paths, image bytes, shaders, blur and native compositor pixels are not reproduced. Deferred paint appears where it was painted.
+- Script time is GPUI test-dispatcher time, not wall/GPU time. The example uses real hit dispatch and GPUI's cubic easing with a 120 ms clock-driven transition. Inject the same clock into time-dependent fixtures. Use native screenshots for GPU track timing and image/font fidelity.

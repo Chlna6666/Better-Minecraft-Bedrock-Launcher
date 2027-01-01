@@ -582,6 +582,8 @@ impl Window {
             render_present_mode: PartialPresentMode::FullRedraw,
             render_trim_policy: RetainedResourceTrimPolicy::None,
             backdrop_blur_damage: BackdropBlurDamagePlan::default(),
+            #[cfg(feature = "visual-test-svg")]
+            svg_snapshot: None,
             force_full_redraw: Cell::new(true),
             force_view_cache_refresh: true,
             committed_drag: None,
