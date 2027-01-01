@@ -692,6 +692,180 @@ pub fn parse_minidump<R: Read + Seek>(reader: &mut R, file_len: u64) -> Option<M
     Some(MiniDump { streams: count, exception_code, fault_module })
 }
 
+/// Independent native-debugger evidence used only for confirmation, not for
+/// general-purpose dump inspection. Never deserialize registers, memory, or
+/// exception-context payloads.
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct DebuggerCrash {
+    pub pid: u32,
+    pub thread: u32,
+    pub code: u32,
+    pub address: u64,
+    pub at: DateTime<Utc>,
+    pub module: String,
+    pub dump_basename: String,
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn parse_debugger_crash_json(bytes: &[u8]) -> Option<DebuggerCrash> {
+    #[derive(Deserialize)]
+    struct Metadata {
+        timestamp: String,
+        loader_version: String,
+        loader_profile: String,
+        phase: String,
+        process_id: u32,
+        thread_id: u32,
+        exception_code: String,
+        exception_address: String,
+        exception_module: String,
+        fault_module: String,
+        minidump: String,
+        dump_ok: bool,
+    }
+    fn hex(value: &str, max_digits: usize) -> Option<u64> {
+        let digits = value.strip_prefix("0x").or_else(|| value.strip_prefix("0X"))?;
+        if digits.is_empty() || digits.len() > max_digits || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        u64::from_str_radix(digits, 16).ok()
+    }
+    if bytes.is_empty() || bytes.len() > 512 * 1024 { return None; }
+    // serde's typed struct rejects duplicate required fields and skips the
+    // rest of the report without materializing arbitrary stack/register data.
+    let metadata: Metadata = serde_json::from_slice(bytes).ok()?;
+    if metadata.loader_profile != "external-debugger" || metadata.phase != "debugger"
+        || metadata.loader_version.trim().is_empty() || !metadata.dump_ok
+        || metadata.process_id == 0 || metadata.thread_id == 0
+    { return None; }
+    let code = u32::try_from(hex(&metadata.exception_code, 8)?).ok()?;
+    let address = hex(&metadata.exception_address, 16)?;
+    if code == 0 || address == 0 { return None; }
+    let at = DateTime::parse_from_rfc3339(&metadata.timestamp).ok()?.with_timezone(&Utc);
+    let module = safe_name(metadata.exception_module.rsplit(['\\', '/']).next()?)?;
+    let fault_module = safe_name(&metadata.fault_module)?;
+    if !module.eq_ignore_ascii_case(&fault_module) { return None; }
+    // This path is metadata only: its basename must match the already
+    // discovered candidate, never resolve or open the JSON's path.
+    let dump_basename = safe_name(metadata.minidump.rsplit(['\\', '/']).next()?)?;
+    if !dump_basename.to_ascii_lowercase().ends_with(".dmp") { return None; }
+    Some(DebuggerCrash { pid: metadata.process_id, thread: metadata.thread_id, code, address, at, module, dump_basename })
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct ConfirmableDump {
+    pub pid: u32,
+    pub created_unix: u32,
+    pub thread: u32,
+    pub code: u32,
+    pub address: u64,
+    pub at_unix: u32,
+    pub module: String,
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn parse_confirmable_dump<R: Read + Seek>(
+    reader: &mut R, file_len: u64,
+) -> Option<ConfirmableDump> {
+    if !(32..=128 * 1024 * 1024).contains(&file_len) { return None; }
+    reader.seek(SeekFrom::Start(0)).ok()?;
+    let mut header = [0u8; 32];
+    reader.read_exact(&mut header).ok()?;
+    if &header[..4] != b"MDMP" || le_u32(&header, 4)? & 0xffff != 0xa793 { return None; }
+    let count = le_u32(&header, 8)?;
+    let directory = u64::from(le_u32(&header, 12)?);
+    let directory_end = directory.checked_add(u64::from(count) * 12)?;
+    let at_unix = le_u32(&header, 20)?;
+    if count == 0 || count > 128 || directory < 32 || directory_end > file_len || at_unix == 0 {
+        return None;
+    }
+    let mut kinds = std::collections::HashSet::new();
+    let mut exception = None;
+    let mut misc = None;
+    let mut modules = None;
+    // Read directory entries only. Memory/context stream bodies are never read.
+    for index in 0..count {
+        reader.seek(SeekFrom::Start(directory + u64::from(index) * 12)).ok()?;
+        let mut entry = [0u8; 12];
+        reader.read_exact(&mut entry).ok()?;
+        let kind = le_u32(&entry, 0)?;
+        let size = u64::from(le_u32(&entry, 4)?);
+        let rva = u64::from(le_u32(&entry, 8)?);
+        if kind == 0 {
+            if size != 0 || rva != 0 { return None; }
+            continue;
+        }
+        if !kinds.insert(kind) || rva < 32 || rva.checked_add(size)? > file_len
+            || (rva < directory_end && rva.checked_add(size)? > directory)
+        { return None; }
+        match kind {
+            6 if size >= 168 => exception = Some((rva, size)),
+            15 if size >= 24 => misc = Some((rva, size)),
+            4 if size >= 4 => modules = Some((rva, size)),
+            6 | 15 | 4 => return None,
+            _ => {}
+        }
+    }
+    let exception = exception?;
+    let misc = misc?;
+    let modules = modules?;
+    // Require disjoint selected metadata streams.
+    let selected = [exception, misc, modules];
+    for (index, &(start, len)) in selected.iter().enumerate() {
+        if selected[index + 1..].iter().any(|&(other, other_len)|
+            start < other + other_len && other < start + len)
+        { return None; }
+    }
+    reader.seek(SeekFrom::Start(exception.0)).ok()?;
+    let mut event = [0u8; 36];
+    reader.read_exact(&mut event).ok()?;
+    let thread = le_u32(&event, 0)?;
+    let code = le_u32(&event, 8)?;
+    let address = le_u64(&event, 24)?;
+    if le_u32(&event, 32)? > 15 { return None; }
+    // Only inspect the exception stream's context location descriptor;
+    // never read the referenced thread context bytes.
+    reader.seek(SeekFrom::Start(exception.0 + 160)).ok()?;
+    let mut context = [0u8; 8];
+    reader.read_exact(&mut context).ok()?;
+    let context_size = u64::from(le_u32(&context, 0)?);
+    let context_rva = u64::from(le_u32(&context, 4)?);
+    if context_size == 0 || context_rva == 0 || context_rva.checked_add(context_size)? > file_len {
+        return None;
+    }
+    reader.seek(SeekFrom::Start(misc.0)).ok()?;
+    let mut identity = [0u8; 24];
+    reader.read_exact(&mut identity).ok()?;
+    let declared_size = u64::from(le_u32(&identity, 0)?);
+    let flags = le_u32(&identity, 4)?;
+    let pid = le_u32(&identity, 8)?;
+    let created_unix = le_u32(&identity, 12)?;
+    if declared_size < 24 || declared_size > misc.1 || flags & 3 != 3
+        || pid == 0 || thread == 0 || code == 0 || address == 0 || created_unix == 0
+        || created_unix > at_unix
+    { return None; }
+    reader.seek(SeekFrom::Start(modules.0)).ok()?;
+    let mut count = [0u8; 4];
+    reader.read_exact(&mut count).ok()?;
+    let count = u32::from_le_bytes(count);
+    if count == 0 || count > 1024 || u64::from(count) * 108 + 4 > modules.1 { return None; }
+    let mut module = None;
+    for index in 0..count {
+        reader.seek(SeekFrom::Start(modules.0 + 4 + u64::from(index) * 108)).ok()?;
+        let mut fields = [0u8; 24];
+        reader.read_exact(&mut fields).ok()?;
+        let base = le_u64(&fields, 0)?;
+        let size = u64::from(le_u32(&fields, 8)?);
+        if address >= base && address < base.checked_add(size)? {
+            if module.is_some() { return None; }
+            module = Some(module_name(reader, file_len, le_u32(&fields, 20)?)?);
+        }
+    }
+    Some(ConfirmableDump { pid, created_unix, thread, code, address, at_unix, module: module? })
+}
+
 pub fn inspect_dumps(paths: &[PathBuf]) -> Vec<MiniDump> {
     let mut out = Vec::new();
     for path in paths.iter().take(4) {

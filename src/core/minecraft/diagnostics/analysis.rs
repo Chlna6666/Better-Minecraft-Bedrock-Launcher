@@ -108,6 +108,19 @@ fn wer_exception_code(value: &str) -> Option<u32> {
 fn has(text: &str, patterns: &[&str]) -> bool {
     patterns.iter().any(|pattern| text.contains(pattern))
 }
+
+/// Errno identifiers are complete ASCII tokens, not arbitrary substrings of
+/// module names or paths. In particular deviceaccess.dll is not EACCES.
+fn has_errno(text: &str, errno: &str) -> bool {
+    let bytes = text.as_bytes();
+    let identifier = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    text.match_indices(errno).any(|(start, matched)| {
+        let end = start + matched.len();
+        let left = start == 0 || !identifier(bytes[start - 1]);
+        let right = end == bytes.len() || !identifier(bytes[end]);
+        left && right
+    })
+}
 fn origin(name: &str) -> EvidenceSource {
     if name.contains("launch-task") { EvidenceSource::LauncherLog }
     else if name.contains("game.log") { EvidenceSource::GameLog }
@@ -128,7 +141,9 @@ fn classify_logs(report: &GameSessionReport, sources: &[(String, String)]) -> Ve
         if has(&text, &["no space left on device", "enospc", "disk is full"]) {
             add(&mut findings, CrashReason::DiskFull, Confidence::High, source);
         }
-        if has(&text, &["permission denied", "eacces", "access denied while"]) {
+        if has(&text, &["permission denied", "access denied while"])
+            || has_errno(&text, "eacces")
+        {
             add(&mut findings, CrashReason::PermissionDenied, Confidence::High, source);
         }
         if has(&text, &["vk_error_incompatible_driver", "failed to create vulkan instance",
@@ -534,6 +549,20 @@ mod tests {
         let found = classify_logs(&report("gdk", Some(0xC0000005)), &logs);
         assert_eq!(found[0].reason, CrashReason::ModLoadFailure);
     }
+    #[test]
+    fn module_names_are_not_permission_denied_errno_evidence() {
+        let report = report("gdk", Some(0xC0000409));
+        let logs = vec![("logs/mod-provider-02.txt".into(),
+            r"0x00007FFC3CBD0000 C:\Windows\System32\deviceaccess.dll
+              loaded my_eacces_wrapper.dll".into())];
+        let evidence = classify_logs(&report, &logs);
+        assert!(!evidence.iter().any(|finding| finding.reason == CrashReason::PermissionDenied));
+        for text in ["open failed: EACCES", "errno=eacces.", "permission denied", "access denied while reading"] {
+            let found = classify_logs(&report, &[("logs/game.log".into(), text.into())]);
+            assert!(found.iter().any(|finding| finding.reason == CrashReason::PermissionDenied), "{text}");
+        }
+    }
+
     #[test]
     fn does_not_store_raw_log_evidence() {
         let logs = vec![("logs/game.log".into(),

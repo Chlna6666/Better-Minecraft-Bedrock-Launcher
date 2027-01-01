@@ -242,21 +242,26 @@ fn report_path(id: &str) -> Result<PathBuf, String> {
     Ok(root().join(format!("{id}.json")))
 }
 
+/// Monotonic confirmation: a stale running/suspected snapshot or late
+/// acknowledgement must not erase a confirmed exit or its immutable evidence.
+fn merge_persisted_confirmation(latest: &mut GameSessionReport, existing: GameSessionReport) {
+    let acknowledged = latest.acknowledged || existing.acknowledged;
+    if (latest.wer_fault.is_none() && existing.wer_fault.is_some())
+        || (existing.kind == ExitKind::ConfirmedCrash && latest.kind != ExitKind::ConfirmedCrash)
+    {
+        *latest = existing;
+    }
+    latest.acknowledged = acknowledged;
+}
+
 /// Caller holds REPORT_WRITE_LOCK; merge immutable crash evidence so a late
-/// acknowledgement cannot overwrite a more recent WER classification.
+/// acknowledgement cannot overwrite a more recent confirmation.
 fn save_locked(report: &GameSessionReport) -> Result<(), String> {
     let path = report_path(&report.id)?;
     fs::create_dir_all(root()).map_err(|error| error.to_string())?;
     let mut latest = report.clone();
     if let Ok(existing) = read_report(&report.id) {
-        latest.acknowledged |= existing.acknowledged;
-        if latest.wer_fault.is_none() && existing.wer_fault.is_some() {
-            latest.wer_fault = existing.wer_fault;
-            latest.kind = existing.kind;
-            latest.summary = existing.summary;
-            latest.findings = existing.findings;
-            latest.forensics = existing.forensics;
-        }
+        merge_persisted_confirmation(&mut latest, existing);
     }
     let temp = root().join(format!("{}.{}.tmp", report.id, Uuid::new_v4()));
     let bytes = serde_json::to_vec_pretty(&latest).map_err(|error| error.to_string())?;
@@ -577,6 +582,128 @@ fn match_application_error(xml: &str, report: &GameSessionReport) -> Option<WerF
     None
 }
 
+#[cfg(any(windows, test))]
+fn strict_native_crash_candidate(report: &GameSessionReport) -> Option<(u32, u32, DateTime<Utc>)> {
+    // Unknown application-defined exits, ordinary exits, and compatibility
+    // runners cannot be promoted by a guest/debugger report.
+    let code = report.exit_code?;
+    if !wer_correlation_required(report) || report.wer_fault.is_some()
+        || report.pid == 0 || report.exit_signal.is_some()
+        || report.compatibility_prefix.is_some() || report.compatibility_logs.is_some()
+        || report.compatibility_fault.is_some()
+        || classify_exit(&report.platform, code) != ExitKind::SuspectedCrash
+    { return None; }
+    const FILETIME_EPOCH: u64 = 116_444_736_000_000_000;
+    let created_unix = u32::try_from(
+        report.process_created_at?.checked_sub(FILETIME_EPOCH)? / 10_000_000
+    ).ok()?;
+    let ended = report.ended_at?;
+    if created_unix == 0 || ended < report.started_at
+        || i64::from(created_unix) > ended.timestamp()
+    { return None; }
+    Some((code, created_unix, ended))
+}
+
+#[cfg(any(windows, test))]
+fn plain_local_file(path: &Path, max: u64) -> Option<(fs::File, u64)> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() || meta.len() == 0 || meta.len() > max { return None; }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 { return None; } // reparse point
+    }
+    let file = fs::File::open(path).ok()?;
+    let actual = file.metadata().ok()?;
+    if !actual.is_file() || actual.len() != meta.len() { return None; }
+    Some((file, actual.len()))
+}
+
+#[cfg(any(windows, test))]
+fn read_complete_evidence(path: &Path) -> Option<Vec<u8>> {
+    let (file, size) = plain_local_file(path, MAX_TEXT_BYTES)?;
+    let mut bytes = Vec::with_capacity(size as usize);
+    file.take(size + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 == size).then_some(bytes)
+}
+
+#[cfg(any(windows, test))]
+fn correlated_debugger_dump(
+    report: &GameSessionReport,
+    frozen: &[(String, PathBuf)],
+    dumps: &[PathBuf],
+) -> Option<forensics::DebuggerCrash> {
+    let (code, created_unix, ended) = strict_native_crash_candidate(report)?;
+    // Only an already-frozen provider JSON from this session may be used.
+    // The manifest stores numbered aliases, not original absolute paths.
+    let mut exact_frozen = Vec::new();
+    for (name, path) in frozen.iter().take(64) {
+        if !name.strip_prefix("logs/mod-provider-").and_then(|n| n.strip_suffix(".json"))
+            .is_some_and(|n| n.len() == 2 && n.bytes().all(|b| b.is_ascii_digit()))
+        { continue; }
+        let Some(bytes) = read_complete_evidence(path) else { continue; };
+        let Some(metadata) = forensics::parse_debugger_crash_json(&bytes) else { continue; };
+        if metadata.pid == report.pid && metadata.code == code
+            && metadata.at >= report.started_at && metadata.at <= ended
+        {
+            // Bound aggregate memory even if every candidate is a huge JSON.
+            if exact_frozen.len() == 4 { return None; }
+            exact_frozen.push((metadata, bytes));
+        }
+    }
+    if exact_frozen.is_empty() { return None; }
+    for dump in dumps.iter().take(4) {
+        // The companion JSON is always a sibling of an already-correlated
+        // BLoader dump in a known crash-report directory, never a path
+        // supplied by any JSON field.
+        if !dump.parent().is_some_and(|parent|
+            parent == report.game_directory.join("logs/crash-reports")
+            || parent == report.game_directory.join("Minecraft Bedrock/logs/crash-reports"))
+        { continue; }
+        let Some(original) = read_complete_evidence(&dump.with_extension("json")) else { continue; };
+        let Some((metadata, _)) = exact_frozen.iter().find(|(_, bytes)| *bytes == original) else { continue; };
+        if dump.file_name().and_then(|name| name.to_str()) != Some(metadata.dump_basename.as_str()) {
+            continue;
+        }
+        let Some((mut file, size)) = plain_local_file(dump, MAX_DUMP_BYTES) else { continue; };
+        let Some(evidence) = forensics::parse_confirmable_dump(&mut file, size) else { continue; };
+        let stamp = i64::from(evidence.at_unix);
+        // The MINIDUMP header has whole-second precision. Match the session
+        // interval at that resolution and require capture close to the JSON
+        // event (a bounded 30-second allowance for writing a large dump).
+        if evidence.pid != report.pid || evidence.created_unix != created_unix
+            || evidence.code != code || evidence.thread != metadata.thread
+            || evidence.address != metadata.address || !evidence.module.eq_ignore_ascii_case(&metadata.module)
+            || stamp < report.started_at.timestamp() || stamp > ended.timestamp()
+            || stamp.abs_diff(metadata.at.timestamp()) > 30
+        { continue; }
+        // Ensure the same complete JSON and file length survived the read.
+        if !file.metadata().is_ok_and(|meta| meta.len() == size)
+            || read_complete_evidence(&dump.with_extension("json")).as_deref() != Some(original.as_slice())
+        { continue; }
+        return Some(forensics::DebuggerCrash {
+            pid: metadata.pid, thread: metadata.thread, code, address: metadata.address,
+            at: metadata.at, module: metadata.module.clone(), dump_basename: metadata.dump_basename.clone(),
+        });
+    }
+    None
+}
+
+#[cfg(windows)]
+fn confirm_after_failed_wer(mut report: GameSessionReport) -> Option<GameSessionReport> {
+    strict_native_crash_candidate(&report)?;
+    let fault = correlated_debugger_dump(&report, &frozen_text_files(&report), &dump_candidates(&report))?;
+    report.kind = ExitKind::ConfirmedCrash;
+    report.summary = format!(
+        "BLoader 外部调试器与同一会话的小型转储确认 Minecraft 发生崩溃：0x{:08X}（故障模块 {}）",
+        fault.code, fault.module,
+    );
+    let (findings, evidence) = analyze_snapshot(&report);
+    report.findings = findings;
+    report.forensics = evidence;
+    Some(report)
+}
+
 /// Query a bounded number of Application Error records without changing Windows
 /// registry settings. A missing/inaccessible event log is not a fatal error.
 #[cfg(target_os = "windows")]
@@ -629,6 +756,28 @@ pub async fn enrich_windows_wer(mut report: GameSessionReport) -> GameSessionRep
             break;
         }
     }
+    if report.wer_fault.is_none() && strict_native_crash_candidate(&report).is_some() {
+        let candidate = report.clone();
+        if let Ok(Some(mut confirmed)) = crate::tasks::runtime::blocking::run_io(move ||
+            confirm_after_failed_wer(candidate)
+        ).await {
+            if let Err(error) = save(&confirmed) {
+                tracing::warn!(%error, session_id = %confirmed.id, "无法保存外部调试器崩溃证据");
+            }
+            if let Ok(saved) = read_report(&confirmed.id) {
+                // A concurrently confirmed WER result always has priority;
+                // acknowledgements must survive either kind of confirmation.
+                confirmed.acknowledged |= saved.acknowledged;
+                if saved.kind == ExitKind::ConfirmedCrash {
+                    confirmed = saved;
+                }
+            }
+            if !confirmed.acknowledged {
+                let _ = event_bus().send(confirmed.clone());
+            }
+            report = confirmed;
+        }
+    }
     report
 }
 
@@ -661,7 +810,7 @@ pub fn publish_unconfirmed_windows_exit(report: &GameSessionReport) {
         return;
     }
     // Respect an acknowledgement if another UI path dismissed the report.
-    if read_report(&report.id).is_ok_and(|stored| stored.acknowledged) {
+    if read_report(&report.id).is_ok_and(|stored| stored.acknowledged || stored.kind == ExitKind::ConfirmedCrash) {
         return;
     }
     let _ = event_bus().send(report.clone());
@@ -1735,5 +1884,198 @@ mod tests {
     fn report_identifiers_cannot_traverse_directories() {
         assert!(report_path("../../settings.toml").is_err());
         assert!(report_path(&Uuid::new_v4().to_string()).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod confirmed_debugger_tests {
+    use super::*;
+
+    fn u32_at(bytes: &mut [u8], offset: usize, value: u32) {
+        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    fn u64_at(bytes: &mut [u8], offset: usize, value: u64) {
+        bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    }
+
+    const EPOCH: u32 = 1_798_800_000;
+    const CODE: u32 = 0xc0000409;
+    const PID: u32 = 4242;
+    const THREAD: u32 = 4343;
+    const IP: u64 = 0x1010;
+
+    fn report(root: &Path) -> GameSessionReport {
+        GameSessionReport {
+            schema_version: GAME_DIAGNOSTICS_SCHEMA,
+            id: Uuid::new_v4().to_string(), task_id: "test".into(), version: "test".into(),
+            game_directory: root.to_path_buf(), platform: "gdk".into(), pid: PID,
+            process_created_at: Some(116_444_736_000_000_000 + u64::from(EPOCH) * 10_000_000 + 1234),
+            compatibility_prefix: None, compatibility_logs: None, compatibility_fault: None,
+            early_exit: false, started_at: DateTime::from_timestamp(i64::from(EPOCH), 0).unwrap(),
+            ended_at: DateTime::from_timestamp(i64::from(EPOCH + 20), 0),
+            exit_code: Some(CODE), exit_signal: None, kind: ExitKind::SuspectedCrash,
+            summary: String::new(), acknowledged: false, wer_fault: None,
+            findings: Vec::new(), forensics: forensics::ForensicSummary::default(),
+            log_offsets: HashMap::new(),
+        }
+    }
+
+    fn metadata() -> serde_json::Value {
+        serde_json::json!({
+            "timestamp": DateTime::<Utc>::from_timestamp(i64::from(EPOCH + 9), 0).unwrap().to_rfc3339(),
+            "loader_version": "0.2.136", "loader_profile": "external-debugger", "phase": "debugger",
+            "process_id": PID, "thread_id": THREAD, "exception_code": format!("0x{CODE:08X}"),
+            "exception_address": format!("0x{IP:X}"), "exception_module": r"C:\Windows\System32\ucrtbase.dll",
+            "fault_module": "ucrtbase.dll", "dump_ok": true, "attribution": {}, "recent_mod_events": "",
+            "minidump": r"C:\never-follow-this-path\crash-debugger.dmp",
+        })
+    }
+
+    fn dump() -> Vec<u8> {
+        let mut bytes = vec![0u8; 1024];
+        bytes[..4].copy_from_slice(b"MDMP");
+        u32_at(&mut bytes, 4, 0xa793);
+        u32_at(&mut bytes, 8, 4); // three metadata streams + unused entry
+        u32_at(&mut bytes, 12, 32);
+        u32_at(&mut bytes, 20, EPOCH + 10);
+        for (index, (kind, size, rva)) in [(6,168,128),(15,24,320),(4,112,360)].into_iter().enumerate() {
+            let offset = 32 + index * 12;
+            u32_at(&mut bytes, offset, kind);
+            u32_at(&mut bytes, offset + 4, size);
+            u32_at(&mut bytes, offset + 8, rva);
+        }
+        u32_at(&mut bytes, 128, THREAD);
+        u32_at(&mut bytes, 136, CODE);
+        u64_at(&mut bytes, 152, IP);
+        u32_at(&mut bytes, 160, 2); // exception parameter count
+        u32_at(&mut bytes, 288, 128); // context descriptor only
+        u32_at(&mut bytes, 292, 800); // synthetic bounded context
+        u32_at(&mut bytes, 320, 24);
+        u32_at(&mut bytes, 324, 3);
+        u32_at(&mut bytes, 328, PID);
+        u32_at(&mut bytes, 332, EPOCH);
+        u32_at(&mut bytes, 360, 1);
+        u64_at(&mut bytes, 364, 0x1000);
+        u32_at(&mut bytes, 372, 0x100);
+        u32_at(&mut bytes, 384, 480);
+        let name: Vec<u8> = "ucrtbase.dll".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        u32_at(&mut bytes, 480, name.len() as u32);
+        bytes[484..484+name.len()].copy_from_slice(&name);
+        bytes
+    }
+
+    #[test]
+    fn confirmed_dump_and_wer_are_monotonic_under_stale_save() {
+        let mut confirmed = report(Path::new("unused"));
+        confirmed.kind = ExitKind::ConfirmedCrash;
+        confirmed.summary = "confirmed dump".into();
+        let mut stale = GameSessionReport {
+            kind: ExitKind::Running, exit_code: None, ended_at: None,
+            acknowledged: true, ..confirmed.clone()
+        };
+        merge_persisted_confirmation(&mut stale, confirmed.clone());
+        assert_eq!(stale.kind, ExitKind::ConfirmedCrash);
+        assert_eq!(stale.ended_at, confirmed.ended_at);
+        assert!(stale.acknowledged);
+        let mut wer = confirmed.clone();
+        wer.wer_fault = Some(WerFault {
+            event_at: confirmed.ended_at.unwrap(), module: "ucrtbase.dll".into(),
+            exception_code: "0xC0000409".into(),
+        });
+        merge_persisted_confirmation(&mut stale, wer);
+        assert!(stale.wer_fault.is_some());
+        assert!(stale.acknowledged);
+        merge_persisted_confirmation(&mut confirmed, stale.clone());
+        assert!(confirmed.wer_fault.is_some());
+    }
+
+    #[test]
+    fn verifies_exact_frozen_debugger_sibling_and_dump_with_strict_negatives() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        let report = report(root);
+        let crash = root.join("logs/crash-reports");
+        fs::create_dir_all(&crash).unwrap();
+        let path = crash.join("crash-debugger.dmp");
+        let sibling = path.with_extension("json");
+        let frozen_path = root.join("frozen.json");
+        let frozen = vec![("logs/mod-provider-00.json".to_string(), frozen_path.clone())];
+        let dumps = vec![path.clone()];
+        let valid_json = serde_json::to_vec(&metadata()).unwrap();
+        let valid_dump = dump();
+        fs::write(&frozen_path, &valid_json).unwrap();
+        fs::write(&sibling, &valid_json).unwrap();
+        fs::write(&path, &valid_dump).unwrap();
+        let confirm = |report: &GameSessionReport| correlated_debugger_dump(report, &frozen, &dumps);
+        let verified = confirm(&report).unwrap();
+        assert_eq!((verified.pid, verified.thread, verified.code, verified.address), (PID, THREAD, CODE, IP));
+        assert_eq!(verified.module, "ucrtbase.dll");
+        for (field, bad) in [
+            ("phase", serde_json::json!("veh")), ("loader_profile", serde_json::json!("normal")),
+            ("dump_ok", serde_json::json!(false)), ("process_id", serde_json::json!(PID+1)),
+            ("thread_id", serde_json::json!(THREAD+1)), ("exception_code", serde_json::json!("0xC0000005")),
+            ("exception_address", serde_json::json!("0x1020")),
+            ("fault_module", serde_json::json!("kernelbase.dll")),
+            ("exception_module", serde_json::json!("kernelbase.dll")),
+            ("minidump", serde_json::json!("other.dmp")),
+            ("minidump", serde_json::json!("crash-debugger.txt")),
+            ("minidump", serde_json::json!("")),
+            ("timestamp", serde_json::json!("2020-01-01T00:00:00Z")),
+        ] {
+            let mut bad_json = metadata();
+            bad_json[field] = bad;
+            let bytes = serde_json::to_vec(&bad_json).unwrap();
+            fs::write(&frozen_path, &bytes).unwrap();
+            fs::write(&sibling, &bytes).unwrap();
+            assert!(confirm(&report).is_none(), "{field}");
+        }
+        fs::write(&frozen_path, &valid_json).unwrap();
+        // Original bytes must match, even if selected fields remain equal.
+        let mut mismatched = valid_json.clone();
+        mismatched.push(b' ');
+        fs::write(&sibling, mismatched).unwrap();
+        assert!(confirm(&report).is_none());
+        fs::remove_file(&sibling).unwrap();
+        assert!(confirm(&report).is_none());
+        fs::write(&sibling, &valid_json).unwrap();
+
+        for (offset, value) in [
+            (4, 0), (12, 0), (20, EPOCH-1), (32+8, 1020),
+            (128, THREAD+1), (136, 0xc0000005), (152, 0x1020),
+            (160, 16), (288, 0), (292, 0), (292, 1000),
+            (320, 16), (324, 1), (328, PID+1), (332, EPOCH-1),
+            (372, 0), (384, 1022),
+        ] {
+            let mut bad = valid_dump.clone();
+            u32_at(&mut bad, offset, value);
+            fs::write(&path, bad).unwrap();
+            assert!(confirm(&report).is_none(), "dump offset {offset}");
+        }
+        for kind in [6, 15, 4] {
+            let mut duplicate = valid_dump.clone();
+            u32_at(&mut duplicate, 68, kind);
+            u32_at(&mut duplicate, 72, 24);
+            u32_at(&mut duplicate, 76, 800);
+            fs::write(&path, duplicate).unwrap();
+            assert!(confirm(&report).is_none(), "duplicate {kind}");
+        }
+        fs::write(&path, &valid_dump[..400]).unwrap();
+        assert!(confirm(&report).is_none());
+        fs::write(&path, &valid_dump).unwrap();
+        assert!(correlated_debugger_dump(&report, &[], &dumps).is_none());
+        for bad in [
+            GameSessionReport { process_created_at: None, ..report.clone() },
+            GameSessionReport { process_created_at: Some(report.process_created_at.unwrap()+10_000_000), ..report.clone() },
+            GameSessionReport { platform: "wine".into(), ..report.clone() },
+            GameSessionReport { compatibility_prefix: Some(root.to_path_buf()), ..report.clone() },
+            GameSessionReport { kind: ExitKind::Normal, exit_code: Some(0), ..report.clone() },
+            GameSessionReport { exit_code: Some(1), ..report.clone() },
+            GameSessionReport { exit_code: Some(0xc0000005), ..report.clone() },
+            GameSessionReport { ended_at: None, ..report.clone() },
+            GameSessionReport { pid: PID+1, ..report.clone() },
+        ] {
+            assert!(confirm(&bad).is_none());
+        }
+        assert!(confirm(&report).is_some());
     }
 }
