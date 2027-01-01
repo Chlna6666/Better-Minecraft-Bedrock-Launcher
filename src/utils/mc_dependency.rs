@@ -584,9 +584,25 @@ pub fn compute_missing_uwp_dependencies(architecture: PackageArchitecture) -> Ve
 }
 
 fn select_best_candidate(
-    mut candidates: Vec<(String, String)>,
-    min_version: Option<&str>,
+    html: &str,
+    dependency: &MissingUwpDependency,
 ) -> Option<(String, String)> {
+    let document = scraper::Html::parse_fragment(html);
+    let selector = scraper::Selector::parse("a[href]").expect("valid link selector");
+    let mut candidates = Vec::new();
+    for link in document.select(&selector) {
+        let Some(href) = link.attr("href") else { continue };
+        let name = link.text().collect::<String>();
+        let lower_name = name.to_ascii_lowercase();
+        if candidate_architecture(&dependency.name, &name, dependency.architecture)
+            && (lower_name.ends_with(".appx")
+                || lower_name.ends_with(".appxbundle")
+                || lower_name.ends_with(".msix")
+                || lower_name.ends_with(".msixbundle"))
+        {
+            candidates.push((name, href.to_owned()));
+        }
+    }
     candidates.sort_by(|left, right| {
         let left_version = extract_version(&left.0);
         let right_version = extract_version(&right.0);
@@ -600,7 +616,7 @@ fn select_best_candidate(
         }
     });
 
-    if let Some(required_min_version) = min_version {
+    if let Some(required_min_version) = dependency.min_version.as_deref() {
         for (name, url) in &candidates {
             let Some(candidate_version) = extract_version(name) else {
                 continue;
@@ -739,7 +755,6 @@ pub async fn install_missing_uwp_dependencies(
     );
 
     let client = client().unwrap_or_else(|_| GLOBAL_CLIENT.clone());
-    let anchor_regex = Regex::new(r#"<a\s+href=\"(?P<href>[^\"]+)\"[^>]*>(?P<name>[^<]+)</a>"#)?;
 
     emit_log(sender.as_ref(), crate::localized_text!("McDeps.logs.start"));
 
@@ -785,24 +800,7 @@ pub async fn install_missing_uwp_dependencies(
             return Err(anyhow!("依赖源请求失败: {} ({status})", dependency.name));
         }
 
-        let mut candidates = Vec::new();
-        for capture in anchor_regex.captures_iter(&response_text) {
-            let name = &capture["name"];
-            let href = &capture["href"];
-            let lower_name = name.to_ascii_lowercase();
-            if candidate_architecture(&dependency.name, name, dependency.architecture)
-                && (lower_name.ends_with(".appx")
-                    || lower_name.ends_with(".appxbundle")
-                    || lower_name.ends_with(".msix")
-                    || lower_name.ends_with(".msixbundle"))
-            {
-                candidates.push((name.to_string(), href.to_string()));
-            }
-        }
-
-        let Some((asset_name, asset_url)) =
-            select_best_candidate(candidates, dependency.min_version.as_deref())
-        else {
+        let Some((asset_name, asset_url)) = select_best_candidate(&response_text, &dependency) else {
             emit_log(
                 sender.as_ref(),
                 crate::localized_text!("McDeps.logs.no_candidates", pkg = dependency.name.clone(),),
@@ -1182,6 +1180,16 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decodes_store_link_entities_without_changing_signature_encoding() {
+        let dependency = inspect_uwp_dependency(
+            "Microsoft.NET.Native.Runtime.1.4", None, &[], PackageArchitecture::X64,
+        ).unwrap();
+        let html = r#"<a href="https://example.org/file?P1=1&amp;P2=404&amp;P3=2&amp;P4=a%2Bb%3D">Microsoft.NET.Native.Runtime.1.4_1.4.24201.0_x64__8wekyb3d8bbwe.Appx</a>"#;
+        let (_, url) = select_best_candidate(html, &dependency).unwrap();
+        assert_eq!(url, "https://example.org/file?P1=1&P2=404&P3=2&P4=a%2Bb%3D");
+    }
 
     #[test]
     fn parses_installed_appx_package_rows() {
