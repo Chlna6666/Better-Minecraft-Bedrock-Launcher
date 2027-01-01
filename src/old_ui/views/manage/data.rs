@@ -518,6 +518,7 @@ pub fn backup_map(folder_path: &str, map_name: &str) -> Result<String, String> {
 fn version_config_from_core(config: VersionConfig) -> ManageVersionConfig {
     ManageVersionConfig {
         virtual_mods: Default::default(),
+        loader_mode: Some(config.loader_mode),
         enable_debug_console: config.enable_debug_console,
         enable_redirection: config.enable_redirection,
         game_data_directory: config.game_data_directory,

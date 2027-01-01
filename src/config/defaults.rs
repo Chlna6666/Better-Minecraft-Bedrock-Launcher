@@ -149,6 +149,7 @@ pub fn default_config() -> Config {
             },
             update_channel: UpdateChannel::Stable,
             auto_check_updates: true,
+            bloader_auto_update: true,
             check_on_start: true,
             update_check_interval_minutes: 60,
             log_management: Default::default(),

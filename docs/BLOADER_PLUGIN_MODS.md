@@ -1,6 +1,6 @@
 # BMCBL 插件虚拟 Mod ↔ BLoader 协议规范
 
-> 状态：**v1 双端代码已接入，尚需 Windows / Proton / UMU 实际游戏联调**。BLoader `0.2.117` 已包含虚拟 Mod 加载、C ABI 与 IPC；BMCBL 已实现启动计划、Windows Named Pipe、Linux 经双向认证的 Loopback、消息路由和异步插件服务。BMCBL 已将经 BLoader Windows CI 验证的 `0.2.117` DLL 内嵌到构建产物。不能因为代码存在或编译通过就宣称所有游戏平台已验证。
+> 状态：**v1 双端代码已接入，尚需 Windows / Proton / UMU 实际游戏联调**。BLoader `0.2.117` 已包含虚拟 Mod 加载、C ABI 与 IPC；BMCBL 已实现启动计划、Windows Named Pipe、Linux 经双向认证的 Loopback、消息路由和异步插件服务。当前 BMCBL 构建不嵌入 BLoader，改为按实际游戏架构下载及校验独立运行时包。不能因为代码存在或编译通过就宣称所有游戏平台已验证。
 
 ## 1. 范围、术语与职责
 
@@ -412,8 +412,33 @@ SDK 复用现有 `host_app::invoke/take/cancel` 的异步 Job 模型，**不另�
 - **Windows GDK/Win32**：`CreateProcessW(CREATE_SUSPENDED)` 阶段创建私有 PID 绑定 Named Pipe，BLoader 在 loader lock 之外一次性接收计划，再分别按 `preload` 和 `ready` 阶段加载。
 - **Linux Proton/UMU**：宿主在进程启动前准备私有描述符并将其路径经当前 Wine Prefix 映射，BLoader 通过认证的 `127.0.0.1` TCP 连接。若运行器不保留环境变量、缺少 Z: 根映射、网络命名空间隔离或未通过身份校验，按 fail-closed 跳过虚拟 Mod。
 - **旧 UWP/未进入 BLoader 早期引导的场景**：不承诺 `preload`，直到具备经过实机证明的正确引导时序。
-- **内嵌 BLoader**：`assets/bin/BLoader.lock` 固定已成功 Windows CI 的版本、提交、运行号、DLL SHA-256 和字节长度；`.github/workflows/sync-bloader.yml` 校验并把成功产物同步到 `assets/bin/BLoader.dll`，BMCBL 构建时再嵌入 DLL。禁止自动抓未经校验的上游“latest”。
+- **运行时 BLoader 交付**：启动器构建不包含 BLoader 和崩溃记录器，仅在需要时按游戏实际 PE 架构从 BLoader 官方正式 Release 检查并下载机器更新包，见下节。
 - **尚未实机验收**：必须有 Windows/Proton/UMU 实际游戏样本、原生 DLL 启动回调样本以及 DLL 被替换、虚假 IPC、重复请求、跨版本权限切换和崩溃退出等负向测试证据。
+
+### 9.3 机器更新包契约
+
+- 发行文件名为 `BLoader-v{semver}.windows.x64.zst` 或 `BLoader-v{semver}.windows.arm64.zst`；
+  同名普通 ZIP 供其他开发者使用，不作为 BMCBL 自动更新输入。
+- 仅接受官方 BLoader GitHub Release API 的正式发行元数据和指定文件的 SHA-256；
+  下载字节和声明必须匹配。没有正确架构的机器包、新格式尚未发布、哈希不匹配等情况须明确失败，
+  不以 ZIP、其他架构或无校验的任意 URL 代替。
+- ZST 解压后的顺序严格为 8 字节 ASCII `BLOADER1`、u32 小端 manifest 字节长度（不超过 64 KiB）、
+  UTF-8 JSON manifest、DLL 原始字节、崩溃记录器原始字节；不含其他数据或路径。
+  manifest 记录名称 `BLoader`、不带 v 的稳定 semver、Windows 目标三元组及
+  `files` 中严格两项 `BLoader.dll` 与 `BLoaderCrashLogger.exe`，
+  每项含正整数 `size` 和小写十六进制 `sha256`。验证解压边界、内部字节长度、摘要和 PE
+  架构/类型，拒绝不适用的混合 PE 等错误载荷。
+- 按实际 Windows 游戏 EXE 架构选择更新包，而非启动器架构；Linux/Wine 不得因宿主平台选择错误载荷。
+  每种架构在运行时目录的 `bloader/<arch>/current.bundle` 只保留一份已校验的当前载荷，更新原子替换，
+  不保留历史版本；实际启动前复验并安全部署整对文件。离线只使用已验证的当前运行时，
+  已知原内嵌整对文件仅在首次迁移时按精确哈希验证并转入当前缓存，不作为持续回退来源。
+  启动器设置中的 `launcher.bloader_auto_update` 默认开启，可独立关闭；关闭后仍检查官方版本，
+  只在已有有效当前运行时时提示用户确认替换。手动检查可重新显示提醒，确认仅适用于对应架构的
+  官方摘要；没有有效当前运行时时，首次安装和损坏修复不受自动更新开关限制。
+  ARM64 仅完成编译和包契约验证，游戏、认证、第三方 Mod
+  兼容性仍需要真机验收。LeviLamina 不因此获得 ARM64 支持。
+- 新版发布顺序：先 BLoader 发布生产端及两个对应架构机器包，再发布 BMCBL 消费端，
+  不改变已有正式版本的 Release。
 
 ## 10. 必须通过的安全与联调测试
 

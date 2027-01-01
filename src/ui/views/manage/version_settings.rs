@@ -84,6 +84,8 @@ pub(super) fn render_page(
     let physical_bloader = cfg!(windows)
         && !is_gdk
         && bloader_support(detected_version) == BloaderSupport::PhysicalModOnly;
+    use crate::core::version::settings::LoaderMode;
+    let use_bloader = state.config.loader_mode == LoaderMode::BLoader;
     let busy = state.saving || state.levilamina_busy;
     let different_draft = state.config != cx.global::<ManagePageState>().version_config;
     let mut instance = Vec::with_capacity(3);
@@ -168,7 +170,7 @@ pub(super) fn render_page(
         .into_any_element(),
     );
     let mut launch = Vec::new();
-    if cfg!(any(windows, target_os = "linux")) && is_gdk {
+    if cfg!(any(windows, target_os = "linux")) && is_gdk && use_bloader {
         launch.extend(compatibility::data_rows(
             state,
             colors,
@@ -176,7 +178,7 @@ pub(super) fn render_page(
             !busy,
         ));
     }
-    if cfg!(windows) && is_gdk {
+    if cfg!(windows) && is_gdk && use_bloader {
         launch.push(
             toggle_row(
                 "settings-debug-console",
@@ -218,7 +220,51 @@ pub(super) fn render_page(
     );
 
     let mut loader = Vec::new();
-    if is_gdk || physical_bloader {
+    if cfg!(windows) && is_gdk {
+        let owner = view_handle.clone();
+        let path = state.version.path.clone();
+        let installed = &state.levilamina_installation;
+        let direct = installed.loader_version.is_some() && installed.preloader_version.is_some();
+        let picker = crate::ui::components::game_install::loader_picker(
+            colors, px(166.), state.config.loader_mode, direct, !busy,
+            move |mode, cx| {
+                let _ = owner.update(cx, |view, cx| {
+                    let Some(draft) = view.version_settings_modal.as_mut()
+                        .filter(|draft| draft.version.path == path && !draft.saving && !draft.levilamina_busy)
+                    else { return };
+                    draft.config.loader_mode = mode;
+                    if mode != LoaderMode::BLoader {
+                        draft.config.enable_redirection = false;
+                    } else {
+                        let saved = &cx.global::<ManagePageState>().version_config;
+                        draft.config.enable_redirection = saved.enable_redirection;
+                    }
+                    cx.notify();
+                });
+            },
+        );
+        loader.push(row(colors, t!("LoaderMode.title"), Some(t!("LoaderMode.next_launch")), picker).into_any_element());
+        loader.push(crate::ui::components::game_install::loader_notice(
+            colors, state.config.loader_mode,
+        ).into_any_element());
+    }
+    #[cfg(any(windows, target_os = "linux"))]
+    if is_gdk && use_bloader
+        && cx.global::<ManagePageState>().version_config.loader_mode == LoaderMode::BLoader
+        && !busy
+    {
+        let instance = std::path::PathBuf::from(state.version.path.as_ref());
+        loader.push(row(
+            colors,
+            t!("BLoaderRuntime.updateTask"),
+            None,
+            link_action(colors, "instance-bloader-check-update", t!("BLoaderRuntime.checkUpdate"))
+                .on_click(move |_, _, _| {
+                    crate::core::minecraft::launcher::bloader_checks::schedule_instance(instance.clone(), true);
+                }),
+        ).into_any_element());
+    }
+    if (is_gdk && use_bloader) || physical_bloader {
         loader.push(
             toggle_row(
                 "settings-disable-mod-loading",
@@ -246,7 +292,7 @@ pub(super) fn render_page(
             );
         }
     }
-    if is_gdk {
+    if is_gdk && use_bloader {
         loader.push(
             toggle_row(
                 "settings-custom-cloud-enabled",
@@ -271,6 +317,8 @@ pub(super) fn render_page(
             )
             .into_any_element(),
         );
+    }
+    if is_gdk {
         loader
             .push(levilamina::settings_row(state, colors, view_handle.clone()).into_any_element());
     }
@@ -452,6 +500,9 @@ pub(super) fn render_loading(
     }
     launch.push(42.);
     let mut loader = Vec::new();
+    if cfg!(windows) && platform {
+        loader.push(166.);
+    }
     if has_native_loader {
         loader.push(42.);
         if cfg!(windows) && supports_capes(version) {

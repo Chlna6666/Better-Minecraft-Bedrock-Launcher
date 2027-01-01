@@ -1,3 +1,5 @@
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) mod bloader_update;
 pub mod diagnostics;
 pub mod game_diagnostics;
 #[cfg(target_os = "windows")]

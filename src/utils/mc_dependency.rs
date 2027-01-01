@@ -3,10 +3,10 @@
     unsafe_code,
     reason = "Microsoft Store dependency checks call native installer APIs"
 )]
+use crate::core::minecraft::package_architecture::PackageArchitecture;
 use crate::tasks::TaskStage;
 use gpui::SharedString;
 use std::cmp::Ordering;
-use std::env;
 use std::future::Future;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -30,7 +30,8 @@ use windows::Foundation::Uri;
 use windows::Management::Deployment::{AddPackageOptions, PackageManager};
 #[cfg(windows)]
 use windows::Win32::System::ApplicationInstallationAndServicing::{
-    INSTALLUILEVEL_NONE, MsiInstallProductW, MsiSetInternalUI,
+    INSTALLUILEVEL_NONE, MSIHANDLE, MsiCloseHandle, MsiGetSummaryInformationW,
+    MsiInstallProductW, MsiSetInternalUI, MsiSummaryInfoGetPropertyW,
 };
 #[cfg(windows)]
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
@@ -39,7 +40,7 @@ use windows::core::{HRESULT, HSTRING, PCWSTR};
 #[cfg(windows)]
 use winreg::RegKey;
 #[cfg(windows)]
-use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY};
+use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ};
 
 use crate::http::proxy::clients::client;
 use crate::http::request::GLOBAL_CLIENT;
@@ -50,6 +51,10 @@ use crate::tasks::task_manager::TaskFinishStatus;
 use crate::utils::developer_mode;
 
 pub(crate) mod windows_app_sdk;
+#[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+pub(crate) mod emulation;
+
+pub(crate) const GAMEINPUT_MANUAL_URL: &str = "https://learn.microsoft.com/en-us/gaming/gdk/docs/features/common/input/overviews/input-nuget";
 
 pub const GAMEINPUT_RELEASES_URL: &str = "https://github.com/microsoftconnect/GameInput/releases";
 pub const GAMEINPUT_LATEST_DOWNLOAD_URL: &str =
@@ -61,6 +66,7 @@ pub struct MissingUwpDependency {
     pub pfn: String,
     pub min_version: Option<String>,
     pub issue_kind: UwpDependencyIssueKind,
+    pub architecture: PackageArchitecture,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -311,7 +317,7 @@ fn compare_versions(left: &str, right: &str) -> Ordering {
     Ordering::Equal
 }
 
-pub fn is_installed(prefix: &str, min_version: Option<&str>) -> bool {
+pub fn is_installed(prefix: &str, min_version: Option<&str>, architecture: PackageArchitecture) -> bool {
     if !cfg!(windows) {
         return true;
     }
@@ -324,7 +330,14 @@ pub fn is_installed(prefix: &str, min_version: Option<&str>) -> bool {
         }
     };
 
-    inspect_uwp_dependency(prefix, min_version, &installed_packages).is_none()
+    architecture != PackageArchitecture::Unknown
+        && inspect_uwp_dependency(prefix, min_version, &installed_packages, architecture).is_none()
+}
+
+pub(crate) fn is_architecture_specific_installed(prefix: &str, arch: PackageArchitecture) -> bool {
+    arch != PackageArchitecture::Unknown && read_installed_uwp_packages().is_ok_and(|packages|
+        packages.iter().any(|(name, _, actual)| name.eq_ignore_ascii_case(prefix)
+            && PackageArchitecture::parse(actual) == arch))
 }
 
 enum InstalledUwpDependencyState {
@@ -333,8 +346,8 @@ enum InstalledUwpDependencyState {
 }
 
 #[cfg(windows)]
-fn read_installed_uwp_packages() -> Result<Vec<(String, String)>> {
-    const POWERSHELL_QUERY: &str = r#"$ErrorActionPreference = 'Stop'; Get-AppxPackage | ForEach-Object { "{0}`t{1}" -f $_.Name, $_.Version }"#;
+fn read_installed_uwp_packages() -> Result<Vec<(String, String, String)>> {
+    const POWERSHELL_QUERY: &str = r#"$ErrorActionPreference = 'Stop'; Get-AppxPackage | ForEach-Object { "{0}`t{1}`t{2}" -f $_.Name, $_.Version, $_.Architecture }"#;
 
     let output = Command::new("powershell.exe")
         .args([
@@ -362,32 +375,101 @@ fn read_installed_uwp_packages() -> Result<Vec<(String, String)>> {
 }
 
 #[cfg(not(windows))]
-fn read_installed_uwp_packages() -> Result<Vec<(String, String)>> {
+fn read_installed_uwp_packages() -> Result<Vec<(String, String, String)>> {
     Ok(Vec::new())
 }
 
-fn parse_installed_uwp_packages(output: &str) -> Vec<(String, String)> {
+fn parse_installed_uwp_packages(output: &str) -> Vec<(String, String, String)> {
     output
         .lines()
         .filter_map(|line| {
-            let (name, version) = line.split_once('\t')?;
+            let (name, rest) = line.split_once('\t')?;
+            let (version, architecture) = rest.split_once('\t')?;
             let name = name.trim();
             let version = version.trim();
             if name.is_empty() || version.is_empty() {
                 return None;
             }
-            Some((name.to_string(), version.to_string()))
+            Some((name.to_string(), version.to_string(), architecture.trim().to_owned()))
         })
         .collect()
 }
 
+
+// The package identities use ARM for ARM32, not ARM64.
+pub(crate) fn architecture_matches(value: &str, arch: PackageArchitecture) -> bool {
+    let value = value.trim().to_ascii_lowercase();
+    match arch {
+        PackageArchitecture::Unknown => false,
+        _ if value == "neutral" => true,
+        PackageArchitecture::X86 => value == "x86",
+        PackageArchitecture::X64 => matches!(value.as_str(), "x64" | "amd64"),
+        PackageArchitecture::Arm32 => matches!(value.as_str(), "arm" | "arm32" | "armnt"),
+        PackageArchitecture::Arm64 => matches!(value.as_str(), "arm64" | "aarch64"),
+    }
+}
+
+fn gaming_services(name: &str) -> bool {
+    name.eq_ignore_ascii_case("Microsoft.GamingServices")
+}
+
+fn dependency_architecture(name: &str, game_architecture: PackageArchitecture) -> PackageArchitecture {
+    if gaming_services(name) {
+        // Gaming Services is a system service; use the real native host
+        // architecture, not the emulated game's architecture.
+        crate::core::minecraft::package_architecture::host_architecture()
+    } else {
+        game_architecture
+    }
+}
+
+fn candidate_architecture(name: &str, asset: &str, architecture: PackageArchitecture) -> bool {
+    if asset.bytes().any(|byte| matches!(byte, b'/' | 92 | b':')) {
+        return false;
+    }
+    let mut fields = asset.split('_');
+    let (Some(identity), Some(version), Some(arch)) = (fields.next(), fields.next(), fields.next()) else { return false; };
+    identity.eq_ignore_ascii_case(name) && !version.is_empty()
+        && architecture_matches(arch, dependency_architecture(name, architecture))
+}
+
+// Validate downloaded package metadata, not merely its public filename.
+fn validate_dependency_archive(path: &Path, dependency: &MissingUwpDependency) -> Result<()> {
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(path)?)?;
+    let wanted = dependency_architecture(&dependency.name, dependency.architecture);
+    let manifest = if path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "msixbundle" | "appxbundle")) {
+        "AppxMetadata/AppxBundleManifest.xml"
+    } else {
+        "AppxManifest.xml"
+    };
+    let file = archive.by_name(manifest)?;
+    anyhow::ensure!(file.size() <= 2 * 1024 * 1024, "dependency manifest is too large");
+    let root = xmltree::Element::parse(file)?;
+    let identity = root.get_child("Identity").context("dependency manifest has no Identity")?;
+    anyhow::ensure!(identity.attributes.get("Name").is_some_and(|name| name.eq_ignore_ascii_case(&dependency.name)), "dependency package identity mismatch");
+    let valid = if manifest == "AppxManifest.xml" {
+        identity.attributes.get("ProcessorArchitecture").is_some_and(|arch| architecture_matches(arch, wanted))
+    } else {
+        // Bundle application payloads, not architecture-neutral resource packs,
+        // establish whether there is a compatible executable framework.
+        root.get_child("Packages").is_some_and(|packages| packages.children.iter().filter_map(xmltree::XMLNode::as_element).any(|package| {
+            package.name == "Package"
+                && package.attributes.get("Type").is_some_and(|ty| ty.eq_ignore_ascii_case("application"))
+                && package.attributes.get("Architecture").is_some_and(|arch| architecture_matches(arch, wanted))
+        }))
+    };
+    anyhow::ensure!(valid, "dependency package architecture does not match target");
+    Ok(())
+}
+
 fn read_uwp_dependency_state(
     prefix: &str,
-    installed_packages: &[(String, String)],
+    installed_packages: &[(String, String, String)],
+    architecture: PackageArchitecture,
 ) -> InstalledUwpDependencyState {
     let mut highest_version: Option<String> = None;
-    for (name, version) in installed_packages {
-        if !name.starts_with(prefix) {
+    for (name, version, installed_arch) in installed_packages {
+        if !name.eq_ignore_ascii_case(prefix) || !architecture_matches(installed_arch, dependency_architecture(prefix, architecture)) {
             continue;
         }
         let should_replace = highest_version
@@ -409,9 +491,10 @@ fn read_uwp_dependency_state(
 fn inspect_uwp_dependency(
     name: &str,
     min_version: Option<&str>,
-    installed_packages: &[(String, String)],
+    installed_packages: &[(String, String, String)],
+    architecture: PackageArchitecture,
 ) -> Option<MissingUwpDependency> {
-    let installed_state = read_uwp_dependency_state(name, installed_packages);
+    let installed_state = read_uwp_dependency_state(name, installed_packages, architecture);
     let issue_kind = match (installed_state, min_version) {
         (InstalledUwpDependencyState::Installed { .. }, None) => return None,
         (InstalledUwpDependencyState::NotInstalled, None) => UwpDependencyIssueKind::Missing,
@@ -437,6 +520,7 @@ fn inspect_uwp_dependency(
         pfn: format!("{name}_8wekyb3d8bbwe"),
         min_version: min_version.map(str::to_string),
         issue_kind,
+        architecture,
     })
 }
 
@@ -454,26 +538,28 @@ fn uwp_deps_list() -> &'static [(&'static str, Option<&'static str>)] {
 }
 
 fn collect_missing_uwp_dependencies(
-    installed_packages: Result<Vec<(String, String)>>,
+    installed_packages: Result<Vec<(String, String, String)>>,
+    architecture: PackageArchitecture,
 ) -> Result<Vec<MissingUwpDependency>> {
     let installed_packages = installed_packages?;
     Ok(uwp_deps_list()
         .iter()
         .copied()
         .filter_map(|(name, min_version)| {
-            inspect_uwp_dependency(name, min_version, &installed_packages)
+            inspect_uwp_dependency(name, min_version, &installed_packages, architecture)
         })
         .collect())
 }
 
 #[cfg(windows)]
-pub(crate) fn inspect_uwp_dependencies() -> Result<Vec<MissingUwpDependency>> {
-    collect_missing_uwp_dependencies(read_installed_uwp_packages())
+pub(crate) fn inspect_uwp_dependencies(architecture: PackageArchitecture) -> Result<Vec<MissingUwpDependency>> {
+    anyhow::ensure!(architecture != PackageArchitecture::Unknown, "game package architecture is unknown");
+    collect_missing_uwp_dependencies(read_installed_uwp_packages(), architecture)
 }
 
 #[cfg(windows)]
-pub fn compute_missing_uwp_dependencies() -> Vec<MissingUwpDependency> {
-    let missing = match inspect_uwp_dependencies() {
+pub fn compute_missing_uwp_dependencies(architecture: PackageArchitecture) -> Vec<MissingUwpDependency> {
+    let missing = match inspect_uwp_dependencies(architecture) {
         Ok(missing) => missing,
         Err(error) => {
             warn!(error = ?error, "读取当前用户的 AppX 包失败，跳过 UWP 依赖检查");
@@ -492,7 +578,7 @@ pub fn compute_missing_uwp_dependencies() -> Vec<MissingUwpDependency> {
 }
 
 #[cfg(not(windows))]
-pub fn compute_missing_uwp_dependencies() -> Vec<MissingUwpDependency> {
+pub fn compute_missing_uwp_dependencies(architecture: PackageArchitecture) -> Vec<MissingUwpDependency> {
     info!("非 Windows 平台跳过 UWP 依赖检查");
     Vec::new()
 }
@@ -528,58 +614,82 @@ fn select_best_candidate(
     candidates.into_iter().next()
 }
 
+/// The redistributable MSI is a host installation, not merely a DLL for the
+/// game process. Microsoft's ARM-capable SDK does not prove the existing
+/// x64 MSI supports an ARM host, even when Windows can emulate the x64 game.
+pub(crate) fn auto_game_input_supported(game: PackageArchitecture) -> bool {
+    crate::core::minecraft::package_architecture::host_architecture() == PackageArchitecture::X64
+        && game == PackageArchitecture::X64
+}
+
+#[cfg(windows)]
+fn installed_game_input_x64_payload() -> bool {
+    use crate::core::minecraft::package_architecture::{inspect_dll, inspect_executable};
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let Ok(service) = hklm.open_subkey_with_flags(
+        r"SYSTEM\CurrentControlSet\Services\GameInputRedistService", KEY_READ,
+    ) else { return false; };
+    let Ok(image) = service.get_value::<String, _>("ImagePath") else { return false; };
+    // The installer registers an absolute executable path. Do not resolve
+    // arbitrary command lines or launch any part of the registered service.
+    let image = image.trim();
+    let image = image.strip_prefix('"').and_then(|p| p.strip_suffix('"')).unwrap_or(image);
+    let executable = Path::new(image);
+    if !executable.is_absolute()
+        || !executable.file_name().and_then(|name| name.to_str()).is_some_and(|name|
+            name.eq_ignore_ascii_case("GameInputRedistService.exe"))
+        || inspect_executable(executable) != PackageArchitecture::X64
+    { return false; }
+    executable.parent().is_some_and(|directory|
+        inspect_dll(&directory.join("GameInputRedist.dll")) == PackageArchitecture::X64)
+}
+
 #[cfg(windows)]
 pub fn is_game_input_installed() -> bool {
-    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-    let uninstall_paths = [
-        (
-            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
-            KEY_READ | KEY_WOW64_64KEY,
-        ),
-        (
-            r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
-            KEY_READ,
-        ),
-    ];
-
-    for (subkey_path, flags) in uninstall_paths {
-        let Ok(root_key) = hklm.open_subkey_with_flags(subkey_path, flags) else {
-            continue;
-        };
-
-        for key_name in root_key.enum_keys().flatten() {
-            let Ok(entry) = root_key.open_subkey_with_flags(&key_name, flags) else {
-                continue;
-            };
-            let display_name: String = entry.get_value("DisplayName").unwrap_or_default();
-            let publisher: String = entry.get_value("Publisher").unwrap_or_default();
-            let normalized_name = display_name.to_ascii_lowercase();
-            let normalized_publisher = publisher.to_ascii_lowercase();
-
-            if normalized_name.contains("gameinput")
-                && (normalized_publisher.contains("microsoft")
-                    || normalized_name.contains("microsoft"))
-            {
-                info!(
-                    display_name = %display_name,
-                    publisher = %publisher,
-                    "已检测到已安装的 GameInput Runtime"
-                );
-                return true;
-            }
-        }
-    }
-
-    debug!("未检测到已安装的 GameInput Runtime");
-    false
+    auto_game_input_supported(PackageArchitecture::X64) && installed_game_input_x64_payload()
 }
 
 #[cfg(not(windows))]
-pub fn is_game_input_installed() -> bool {
-    true
+pub fn is_game_input_installed() -> bool { true }
+
+fn msi_template_matches_host(template: &str, host: PackageArchitecture) -> bool {
+    let platform = template.split_once(';').map_or(template, |(platform, _)| platform);
+    match host {
+        PackageArchitecture::X64 => platform.trim().eq_ignore_ascii_case("x64"),
+        _ => false,
+    }
 }
 
-pub fn plan_game_input_install(package_folder: &str) -> Option<GameInputInstallPlan> {
+#[cfg(windows)]
+fn verify_game_input_msi(installer_path: &Path) -> Result<()> {
+    anyhow::ensure!(auto_game_input_supported(PackageArchitecture::X64),
+        "GameInput automatic MSI installation is not verified for this host");
+    let path = HSTRING::from(installer_path.to_string_lossy().to_string());
+    let mut summary = MSIHANDLE(0);
+    // Read MSI Template Summary (PID_TEMPLATE), without executing custom actions.
+    let status = unsafe { MsiGetSummaryInformationW(MSIHANDLE(0), PCWSTR(path.as_ptr()), 0, &mut summary) };
+    anyhow::ensure!(status == 0, "Cannot read GameInput MSI template: {status}");
+    let mut buffer = [0u16; 256];
+    let mut length = buffer.len() as u32;
+    let mut kind = 0u32;
+    let mut value = 0i32;
+    let status = unsafe { MsiSummaryInfoGetPropertyW(summary, 7, &mut kind, &mut value,
+        None, Some(windows::core::PWSTR(buffer.as_mut_ptr())), Some(&mut length)) };
+    unsafe { MsiCloseHandle(summary) };
+    anyhow::ensure!(status == 0 && (length as usize) < buffer.len(),
+        "Cannot read GameInput MSI architecture: {status}");
+    let template = String::from_utf16_lossy(&buffer[..length as usize]);
+    anyhow::ensure!(msi_template_matches_host(&template,
+        crate::core::minecraft::package_architecture::host_architecture()),
+        "GameInput MSI does not match the native Windows host");
+    Ok(())
+}
+
+pub fn plan_game_input_install(package_folder: &str, game: PackageArchitecture) -> Option<GameInputInstallPlan> {
+    if !auto_game_input_supported(game) {
+        warn!(?game, "GameInput host support cannot be confirmed; use Microsoft's manual guidance");
+        return None;
+    }
     if is_game_input_installed() {
         info!("GameInput Runtime 已存在，无需安装");
         return None;
@@ -588,12 +698,15 @@ pub fn plan_game_input_install(package_folder: &str) -> Option<GameInputInstallP
     let installer_path = Path::new(package_folder)
         .join("Installers")
         .join("GameInputRedist.msi");
-    let source = if installer_path.exists() {
+    let source = if installer_path.is_file() && verify_game_input_msi(&installer_path).is_ok() {
         GameInputInstallerSource::Local
     } else {
         GameInputInstallerSource::Download
     };
 
+    let installer_path = if source == GameInputInstallerSource::Download {
+        std::env::temp_dir().join(format!("bmcbl-{}-GameInputRedist.msi", uuid::Uuid::new_v4()))
+    } else { installer_path };
     let plan = GameInputInstallPlan {
         installer_path,
         source,
@@ -677,7 +790,7 @@ pub async fn install_missing_uwp_dependencies(
             let name = &capture["name"];
             let href = &capture["href"];
             let lower_name = name.to_ascii_lowercase();
-            if (lower_name.contains("x64") || lower_name.contains("neutral"))
+            if candidate_architecture(&dependency.name, name, dependency.architecture)
                 && (lower_name.ends_with(".appx")
                     || lower_name.ends_with(".appxbundle")
                     || lower_name.ends_with(".msix")
@@ -708,7 +821,8 @@ pub async fn install_missing_uwp_dependencies(
             crate::localized_text!("McDeps.logs.download_start", name = asset_name.clone(),),
         );
 
-        let download_path = env::temp_dir().join(&asset_name);
+        let temp = tempfile::tempdir()?;
+        let download_path = temp.path().join(&asset_name);
         download_file(
             &client,
             &asset_url,
@@ -727,6 +841,7 @@ pub async fn install_missing_uwp_dependencies(
             Some(asset_name.clone()),
         );
 
+        validate_dependency_archive(&download_path, &dependency)?;
         install_appx_package_from_file(&download_path).await?;
 
         emit_progress(
@@ -737,7 +852,7 @@ pub async fn install_missing_uwp_dependencies(
         );
 
         wait_for_condition(Duration::from_secs(90), Duration::from_secs(1), || {
-            is_installed(&dependency.name, dependency.min_version.as_deref())
+            is_installed(&dependency.name, dependency.min_version.as_deref(), dependency.architecture)
         })
         .await
         .with_context(|| format!("安装后未检测到依赖: {}", dependency.name))?;
@@ -1013,6 +1128,7 @@ fn install_appx_package(package_path: &Path) -> Result<()> {
 
 #[cfg(windows)]
 fn install_game_input_with_msi(installer_path: &Path) -> Result<()> {
+    verify_game_input_msi(installer_path)?;
     info!(installer_path = %installer_path.display(), "开始执行 GameInput MSI 安装");
     let installer = HSTRING::from(installer_path.to_string_lossy().to_string());
 
@@ -1070,7 +1186,7 @@ mod tests {
     #[test]
     fn parses_installed_appx_package_rows() {
         let packages = parse_installed_uwp_packages(
-            "Microsoft.GamingServices\t38.117.18001.0\r\nMicrosoft.VCLibs.140.00\t14.0.33519.0\r\n",
+            "Microsoft.GamingServices\t38.117.18001.0\tx64\r\nMicrosoft.VCLibs.140.00\t14.0.33519.0\tArm64\r\n",
         );
 
         assert_eq!(
@@ -1078,11 +1194,13 @@ mod tests {
             [
                 (
                     "Microsoft.GamingServices".to_string(),
-                    "38.117.18001.0".to_string()
+                    "38.117.18001.0".to_string(),
+                    "x64".to_string()
                 ),
                 (
                     "Microsoft.VCLibs.140.00".to_string(),
-                    "14.0.33519.0".to_string()
+                    "14.0.33519.0".to_string(),
+                    "Arm64".to_string()
                 )
             ]
         );
@@ -1093,7 +1211,8 @@ mod tests {
         let missing = collect_missing_uwp_dependencies(Ok(vec![(
             "Microsoft.GamingServices".to_string(),
             "38.117.18001.0".to_string(),
-        )]))
+            "Neutral".to_string(),
+        )]), PackageArchitecture::X64)
         .expect("valid package snapshot");
 
         assert!(
@@ -1104,8 +1223,30 @@ mod tests {
     }
 
     #[test]
+    fn game_input_msi_requires_exact_native_x64_template() {
+        assert!(msi_template_matches_host("x64;1033", PackageArchitecture::X64));
+        assert!(!msi_template_matches_host("Intel;1033", PackageArchitecture::X64));
+        assert!(!msi_template_matches_host("Arm64;1033", PackageArchitecture::X64));
+        assert!(!msi_template_matches_host("x64,Arm64;1033", PackageArchitecture::X64));
+        assert!(!msi_template_matches_host("x64;1033", PackageArchitecture::Arm64));
+        assert!(!msi_template_matches_host("Arm64;1033", PackageArchitecture::Arm64));
+    }
+
+    #[test]
+    fn framework_architecture_is_not_host_architecture() {
+        assert!(architecture_matches("Arm64", PackageArchitecture::Arm64));
+        assert!(!architecture_matches("Arm", PackageArchitecture::Arm64));
+        assert!(!architecture_matches("x64", PackageArchitecture::Arm64));
+        assert!(architecture_matches("Neutral", PackageArchitecture::X64));
+        assert!(!architecture_matches("Neutral", PackageArchitecture::Unknown));
+        let rows = vec![("Microsoft.VCLibs.140.00".into(), "14.0.33519.0".into(), "Arm64".into())];
+        assert!(inspect_uwp_dependency("Microsoft.VCLibs.140.00", None, &rows, PackageArchitecture::X64).is_some());
+        assert!(inspect_uwp_dependency("Microsoft.VCLibs.140.00", None, &rows, PackageArchitecture::Arm64).is_none());
+    }
+
+    #[test]
     fn package_query_failure_is_not_treated_as_missing_packages() {
-        let result = collect_missing_uwp_dependencies(Err(anyhow!("package query failed")));
+        let result = collect_missing_uwp_dependencies(Err(anyhow!("package query failed")), PackageArchitecture::X64);
 
         assert!(result.is_err());
     }

@@ -110,3 +110,33 @@ fn deleted_default_skin_is_not_deployed_or_recreated_on_repeated_launch_preparat
     }
     Ok(())
 }
+#[test]
+fn uwp_native_arm_or_legacy_never_uses_embedded_x64_loader() {
+    use super::{effective_loader, PackageArchitecture};
+    use crate::core::version::settings::LoaderMode;
+    for package in [
+        PackageArchitecture::Arm32,
+        PackageArchitecture::Arm64,
+        PackageArchitecture::Unknown,
+        PackageArchitecture::X86,
+    ] {
+        assert_eq!(effective_loader(false, false, package, LoaderMode::BLoader), LoaderMode::Vanilla);
+    }
+    assert_eq!(effective_loader(false, false, PackageArchitecture::X64, LoaderMode::Vanilla), LoaderMode::BLoader);
+    assert_eq!(effective_loader(false, true, PackageArchitecture::X64, LoaderMode::BLoader), LoaderMode::Vanilla);
+    assert_eq!(effective_loader(true, false, PackageArchitecture::Arm64, LoaderMode::Vanilla), LoaderMode::Vanilla);
+    // Explicit GDK requests are retained for validation rather than silently
+    // changing a user's configured loader/data behavior.
+    assert_eq!(effective_loader(true, false, PackageArchitecture::Arm64, LoaderMode::BLoader), LoaderMode::BLoader);
+}
+
+#[test]
+fn native_game_isa_selects_bloader_and_levilamina_stays_x64_only() {
+    use super::{loader_matches_architecture, PackageArchitecture};
+    use crate::core::version::settings::LoaderMode;
+    assert!(loader_matches_architecture(LoaderMode::BLoader, PackageArchitecture::X64));
+    assert!(loader_matches_architecture(LoaderMode::BLoader, PackageArchitecture::Arm64));
+    assert!(!loader_matches_architecture(LoaderMode::PreLoader, PackageArchitecture::Arm64));
+    assert!(!loader_matches_architecture(LoaderMode::BLoader, PackageArchitecture::Arm32));
+    assert!(!loader_matches_architecture(LoaderMode::BLoader, PackageArchitecture::Unknown));
+}

@@ -723,12 +723,41 @@ impl MainWindowView {
             agreement_render_state,
             last_auth_blocked: None,
             startup_dialogs: startup_dialogs::Lane::default(),
+            #[cfg(any(windows, target_os = "linux"))]
+            bloader_update_offers: Vec::new(),
+            #[cfg(any(windows, target_os = "linux"))]
+            _bloader_update_listener: None,
             last_handled_game_launch: None,
             game_diagnostics_listener_installed: false,
         };
 
         if switching {
             this.startup_entrance.settle();
+        }
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            use crate::core::minecraft::launcher::bloader;
+            // Subscribe before taking the initial snapshot so an offer posted
+            // in between cannot be lost. Retain the task for this window's life.
+            let mut receiver = bloader::subscribe_updates();
+            this.bloader_update_offers = bloader::pending_updates();
+            this._bloader_update_listener = Some(cx.spawn(async move |handle, cx| {
+                loop {
+                    match receiver.recv().await {
+                        Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                    let offers = bloader::pending_updates();
+                    if handle.update(cx, |this, cx| {
+                        if this.bloader_update_offers != offers {
+                            this.bloader_update_offers = offers;
+                            cx.notify();
+                        }
+                    }).is_err() {
+                        break;
+                    }
+                }
+            }));
         }
         this.install_reactors(cx);
         this._reactor_subscriptions.push(cx.observe_global::<AppChromeState>(|this, cx| {

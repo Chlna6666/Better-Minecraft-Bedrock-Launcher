@@ -42,7 +42,6 @@ chrono = "0.4.44"
 hex = "0.4.3"
 image = { version = "0.25.9", default-features = false, features = ["png"] }
 oxipng = { version = "9.1.5", default-features = false }
-pelite = "0.10.0"
 serde_json = "1.0.145"
 toml = "0.8.23"
 zstd = "0.14.0"

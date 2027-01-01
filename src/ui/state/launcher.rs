@@ -87,6 +87,15 @@ impl LauncherState {
         if version < self.task_log_version {
             return;
         }
+        if let Some(version) = logs.iter().rev().find_map(|line| {
+            let version = line.strip_prefix("BLoader: ")?;
+            let (number, architecture) = version.split_once(" (")?;
+            let architecture = architecture.strip_suffix(')')?;
+            (semver::Version::parse(number).is_ok() && matches!(architecture, "x64" | "arm64"))
+                .then_some(version)
+        }) {
+            self.loader_version = SharedString::from(version);
+        }
         self.task_logs = logs;
         self.task_log_version = version;
     }

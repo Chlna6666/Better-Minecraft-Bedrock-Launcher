@@ -694,70 +694,19 @@ pub fn start_launch_task(request: LaunchRequest) -> String {
     start_launch_task_observed(request).task_id
 }
 
-async fn inject_bloader(exe_path: &Path, task_id: &str) -> Result<(), String> {
-    let exe_dir = exe_path
-        .parent()
-        .ok_or_else(|| "无法确定游戏可执行文件目录".to_string())?;
-    let injector_path = exe_dir.join("BLoader.dll");
-    let injector_bytes = bloader::bytes()?;
-    let need_update = if injector_path.is_file() {
-        let disk_bytes = tokio::fs::read(&injector_path)
-            .await
-            .map_err(|error| format!("读取现有 BLoader.dll 失败：{error}"))?;
-        bloader::deployed_version_differs(&disk_bytes, injector_bytes)
-    } else {
-        true
-    };
-    if need_update {
-        tokio::fs::write(&injector_path, injector_bytes)
-            .await
-            .map_err(|error| format!("写入 BLoader.dll 失败：{error}"))?;
-        append_task_log(
-            task_id,
-            format!("部署 BLoader.dll：{}", injector_path.display()),
-        );
-    }
-    let crash_logger_path = exe_dir.join("BLoaderCrashLogger.exe");
-    let crash_logger_bytes = bloader::crash_logger_bytes()?;
-    let crash_logger_need_update = if crash_logger_path.is_file() {
-        let disk_bytes = tokio::fs::read(&crash_logger_path)
-            .await
-            .map_err(|error| format!("读取现有 BLoaderCrashLogger.exe 失败：{error}"))?;
-        bloader::deployed_version_differs(&disk_bytes, crash_logger_bytes)
-    } else {
-        true
-    };
-    if crash_logger_need_update {
-        tokio::fs::write(&crash_logger_path, crash_logger_bytes)
-            .await
-            .map_err(|error| format!("写入 BLoaderCrashLogger.exe 失败：{error}"))?;
-        append_task_log(
-            task_id,
-            format!(
-                "部署 BLoaderCrashLogger.exe：{}",
-                crash_logger_path.display()
-            ),
-        );
-    }
-    if crate::core::inject::pe::is_file_patched(exe_path) {
-        append_task_log(task_id, "游戏 EXE 已包含补丁标记，跳过注入".to_string());
-    } else {
-        let exe_path = exe_path.to_path_buf();
-        crate::tasks::runtime::blocking::run_io(move || {
-            crate::core::inject::pe::ensure_backup(&exe_path)
-                .map_err(|error| format!("创建 EXE 备份失败：{error}"))?;
-            crate::core::inject::pe::restore_original_pe(&exe_path)
-                .map_err(|error| format!("还原 PE 失败：{error}"))?;
-            crate::core::inject::pe::inject_dll_import(&exe_path, "BLoader.dll", None)
-                .map_err(|error| format!("PE 注入失败：{error}"))
-        })
-        .await
-        .map_err(|error| format!("BLoader 注入任务失败：{error}"))??;
-        append_task_log(task_id, "BLoader.dll 已注入游戏 EXE".to_string());
-    }
-    Ok(())
+async fn inject_bloader(exe_path: &Path, task_id: &str) -> Result<String, String> {
+    let version = bloader::prepare(exe_path, Some(task_id)).await?;
+    if crate::tasks::task_manager::is_cancelled(task_id) { return Err("BLoader preparation cancelled".into()); }
+    let exe_path = exe_path.to_path_buf();
+    crate::tasks::runtime::blocking::run_io(move || {
+        crate::core::inject::pe::select_import(&exe_path, Some("BLoader.dll"))
+            .map_err(|error| format!("PE 注入失败：{error}"))
+    })
+    .await
+    .map_err(|error| format!("BLoader 注入任务失败：{error}"))??;
+    append_task_log(task_id, "游戏 EXE 已验证 BLoader 导入".to_string());
+    Ok(version)
 }
-
 async fn launch_game(
     request: &LaunchRequest,
     task_id: &str,
@@ -814,7 +763,7 @@ async fn launch_game(
     // Inject BLoader.dll into the game EXE, matching the Windows launcher.
     // Without this, the Windows App Runtime bootstrapper fails to find
     // runtime 1.8 and the game exits with code 3.
-    inject_bloader(&game_executable, task_id).await?;
+    let bloader_version = inject_bloader(&game_executable, task_id).await?;
     let prefix_path = proton_prefix_path(request.folder_name.as_ref())?;
     tokio::fs::create_dir_all(&prefix_path)
         .await
@@ -849,7 +798,7 @@ async fn launch_game(
         }
     }
 
-    apply_roundmcdev_game_fixes(&runner, &game_executable, task_id).await?;
+    apply_roundmcdev_game_fixes(&runner, &game_executable, &bloader_version, task_id).await?;
     if runner.kind == RunnerKind::Umu {
         let wine_prefix = proton_wine_prefix_path(&prefix_path);
         deploy_linux_xgameruntime(&runner, &wine_prefix, task_id).await?;
@@ -1772,6 +1721,7 @@ fn pe_export_file_offset(data: &[u8], export_name: &str) -> Option<usize> {
 async fn apply_roundmcdev_game_fixes(
     runner: &crate::core::linux_runtime::Runner,
     game_executable: &Path,
+    bloader_version: &str,
     task_id: &str,
 ) -> Result<(), String> {
     let Some(bundle_root) = crate::core::linux_runtime::roundmcdev_bundle_root(runner) else {
@@ -1786,6 +1736,7 @@ async fn apply_roundmcdev_game_fixes(
         .to_path_buf();
     let game_directory_for_log = game_directory.clone();
     let bundle_root_for_log = bundle_root.clone();
+    let bloader_version = bloader_version.to_owned();
     let stdio_workaround_enabled = crate::tasks::runtime::blocking::run_io(move || {
         copy_directory_contents(&game_fix, &game_directory)
             .map_err(|error| format!("复制 RoundMCDev gameFix 失败：{error}"))?;
@@ -1796,7 +1747,7 @@ async fn apply_roundmcdev_game_fixes(
             ROUNDMCDEV_BLOADER_MOD_VERSION,
         )?;
         remove_legacy_roundmcdev_preload(&game_directory)?;
-        configure_stdout_capture_blocker(&game_directory, bloader::embedded_version_string())
+        configure_stdout_capture_blocker(&game_directory, &bloader_version)
     })
     .await
     .map_err(|error| format!("应用 RoundMCDev 游戏修复任务失败：{error}"))??;
@@ -2607,7 +2558,7 @@ fn append_command_output(task_id: &str, output: &[u8], output_stream: CommandOut
     }
 }
 
-fn resolve_game_executable(package_path: &Path) -> Result<PathBuf, String> {
+pub(crate) fn resolve_game_executable(package_path: &Path) -> Result<PathBuf, String> {
     if package_path.is_file()
         && package_path
             .extension()

@@ -1,3 +1,4 @@
+use crate::core::minecraft::package_architecture::{self, Compatibility, PackageArchitecture};
 use crate::config::settings::read;
 use crate::http::proxy::clients::client;
 use crate::http::request::{GLOBAL_CLIENT, RequestOptions, send};
@@ -18,8 +19,8 @@ use tracing::debug;
 
 const CACHE_TTL: Duration = Duration::from_secs(60 * 60 * 12);
 const CACHE_FILE_NAME: &str = "appx_api_cache.json";
-// Version 7 binds the one public-index snapshot to its configured source.
-const CACHE_SCHEMA_VERSION: u32 = 7;
+// Version 8 binds the selected package architecture to its source and OS capability profile.
+const CACHE_SCHEMA_VERSION: u32 = 8;
 static REQUEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const REMOTE_VERSIONS_MAX_ATTEMPTS: usize = 3;
 const REMOTE_VERSIONS_RETRY_DELAY_MS: u64 = 250;
@@ -40,6 +41,8 @@ pub struct RemoteMinecraftVersion {
     pub meta_present: bool,
     pub md5: Option<String>,
     pub is_gdk: bool,
+    #[serde(default)]
+    pub architecture: PackageArchitecture,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -188,10 +191,41 @@ enum RemoteMetaData {
     Other(Value),
 }
 
-fn pick_x64_variation<'a>(vars: &'a [RemoteVariation]) -> Option<&'a RemoteVariation> {
-    vars.iter()
-        .find(|v| v.arch.eq_ignore_ascii_case("x64"))
-        .or_else(|| vars.first())
+// Prefer an actually downloadable compatible variant, with native before
+// emulation. Preserve one catalog entry per release and bind its metadata
+// to the selected variant instead of guessing the architecture from the ID.
+fn pick_variation_by(
+    vars: &[RemoteVariation],
+    item_status: Option<i32>,
+    classify: impl Fn(PackageArchitecture) -> Compatibility,
+) -> Option<&RemoteVariation> {
+    vars.iter().min_by_key(|variant| {
+        let architecture = PackageArchitecture::parse(&variant.arch);
+        let mode = classify(architecture);
+        let availability = !meta_to_first_string(&variant.meta_data)
+            .is_some_and(|meta| !meta.trim().is_empty())
+            || matches!(variant.archival_status.or(item_status), Some(0 | 1));
+        let group = match mode {
+            Compatibility::Native | Compatibility::Emulated => 0,
+            Compatibility::Unknown => 1,
+            Compatibility::Unsupported => 2,
+        };
+        (group, availability, mode != Compatibility::Native,
+         architecture != PackageArchitecture::X64)
+    })
+}
+
+fn pick_variation(vars: &[RemoteVariation], item_status: Option<i32>) -> Option<&RemoteVariation> {
+    #[cfg(windows)]
+    return pick_variation_by(vars, item_status, package_architecture::compatibility);
+    #[cfg(not(windows))]
+    {
+        // Wine/GDK's current distribution path remains x64; no native claim
+        // is made for Windows packages on non-Windows platforms.
+        let _ = item_status;
+        vars.iter().find(|v| PackageArchitecture::parse(&v.arch) == PackageArchitecture::X64)
+            .or_else(|| vars.first())
+    }
 }
 
 fn meta_to_first_string(meta: &Option<RemoteMetaData>) -> Option<&str> {
@@ -235,7 +269,7 @@ fn push_remote_version(
     let build_type = item.build_type.clone();
     let is_gdk = build_type.eq_ignore_ascii_case("gdk");
 
-    let Some(variation) = pick_x64_variation(&item.variations) else {
+    let Some(variation) = pick_variation(&item.variations, item.archival_status) else {
         return;
     };
 
@@ -270,6 +304,7 @@ fn push_remote_version(
         meta_present,
         md5,
         is_gdk,
+        architecture: PackageArchitecture::parse(&variation.arch),
     });
 }
 
@@ -382,7 +417,13 @@ pub(crate) fn configured_source_key() -> String {
 }
 
 pub(crate) fn source_digest(source: &str) -> String {
-    hex::encode(Sha256::digest(source.as_bytes()))
+    // A cached selected variant cannot be shared across different host
+    // architecture / guest-support profiles.
+    let mut hasher = Sha256::new();
+    hasher.update(source.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(package_architecture::catalog_cache_key().as_bytes());
+    hex::encode(hasher.finalize())
 }
 
 pub(crate) async fn cached_catalog(source: &str) -> Option<Vec<RemoteMinecraftVersion>> {
@@ -502,7 +543,42 @@ pub(crate) async fn load_source(source: &str, force_refresh: bool) -> Result<Vec
 
 #[cfg(test)]
 mod tests {
-    use super::parse_api_body_streaming;
+    use super::*;
+
+    #[test]
+    fn variant_selection_prefers_available_native_then_supported_emulation() {
+        let item: RemoteItem = serde_json::from_str(r#"{
+            "Type":"Release","BuildType":"UWP","ID":"1.2.3",
+            "Variations":[
+                {"Arch":"x64","ArchivalStatus":3,"MetaData":["x64-id"],"MD5":"11111111111111111111111111111111"},
+                {"Arch":"ARM64","ArchivalStatus":3,"MetaData":["arm64-id"],"MD5":"22222222222222222222222222222222"},
+                {"Arch":"arm","ArchivalStatus":3,"MetaData":["arm32-id"]}
+            ]
+        }"#).unwrap();
+        let classify = |arch| match arch {
+            PackageArchitecture::Arm64 => Compatibility::Native,
+            PackageArchitecture::X64 => Compatibility::Emulated,
+            _ => Compatibility::Unsupported,
+        };
+        let selected = pick_variation_by(&item.variations, None, classify).unwrap();
+        assert_eq!(selected.arch, "ARM64");
+        assert_eq!(meta_to_first_string(&selected.meta_data), Some("arm64-id"));
+        assert_eq!(selected.md5.as_deref(), Some("22222222222222222222222222222222"));
+        let mut vars = item.variations;
+        vars[1].archival_status = Some(0);
+        let selected = pick_variation_by(&vars, None, classify).unwrap();
+        assert_eq!(selected.arch, "x64");
+        assert_eq!(meta_to_first_string(&selected.meta_data), Some("x64-id"));
+    }
+
+    #[test]
+    fn missing_architecture_is_not_native_or_x64_by_default() {
+        let item: RemoteItem = serde_json::from_str(r#"{
+            "Variations":[{"MetaData":["unknown-id"]},{"Arch":"arm","MetaData":["arm32-id"]}]
+        }"#).unwrap();
+        let selected = pick_variation_by(&item.variations, None, |_| Compatibility::Unknown).unwrap();
+        assert_eq!(PackageArchitecture::parse(&selected.arch), PackageArchitecture::Unknown);
+    }
 
     #[test]
     fn parses_uppercase_md5_and_id_from_mcappx_schema() {

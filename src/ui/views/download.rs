@@ -823,7 +823,7 @@ pub fn render_download_overlay(
                 dialog.clone(),
                 state.game_dialog_folder_input.as_ref(),
                 &state.game_dialog_scroll,
-                window.viewport_size(),
+                window,
                 state.game_dialog_install_parent.clone(),
                 &state.game_dialog_data_location,
                 state.game_dialog_cdn_loading,
@@ -832,7 +832,8 @@ pub fn render_download_overlay(
                 state.game_dialog_selected_cdn_base.clone(),
                 state.game_dialog_cdn_expanded,
                 dialog.levilamina_versions(&state.levilamina_support),
-                state.game_dialog_install_levilamina,
+                state.game_dialog_loader_mode,
+                state.install_levilamina(),
                 state.game_dialog_selected_levilamina_version.clone(),
                 state.game_dialog_keep_package,
             )
@@ -1066,7 +1067,7 @@ mod catalog_swr_tests {
             repository: String::new(), author: String::new(), tags: vec![], files: BTreeMap::new() }
     }
     fn version(id: &str, title: &str) -> DownloadRemoteVersion {
-        DownloadRemoteVersion { date: None, package_version: None, version: title.to_owned().into(),
+        DownloadRemoteVersion { architecture: Default::default(), date: None, package_version: None, version: title.to_owned().into(),
             package_id: id.to_owned().into(), version_type: 0, build_type: "release".into(),
             archival_status: None, meta_present: true, md5: None, is_gdk: true }
     }

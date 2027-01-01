@@ -75,9 +75,8 @@ Minecraft Bedrock Edition 桌面启动器。当前版本已经从 Tauri / WebVie
 
 ## 版本与发布
 
-- 稳定版本使用 `v<major>.<minor>.<patch>` tag，并由 GitHub Actions 自动构建
-  Windows x86_64 发布附件。
-- Windows 手动下载：在正式版或 Nightly 发布说明中选择便携 ZIP（解压后运行 `BMCBL.exe`）或安装版（可选目录，不要求管理员权限）。`.windows.zst` 仅供启动器自动更新，不含游戏、实例和存档。
+- 稳定版本使用 `v<major>.<minor>.<patch>` tag。Windows 发布附件区分 x64 和实验性 ARM64；ARM64 尚未完成实机游戏兼容性验证。
+- Windows 手动下载：在正式版或 Nightly 发布说明中选择对应架构的便携 ZIP（解压后运行 `BMCBL.exe`）或安装版（可选目录，不要求管理员权限）。`.windows.x64.zst` 和 `.windows.arm64.zst` 仅供同架构启动器自动更新，不含游戏、实例和存档。在 ARM64 系统上运行的 x64 启动器仍使用 x64 更新包。
 - 仅正式版 `v0.3.0` 为旧启动器提供裸 EXE 过渡入口。错过过渡的旧版和旧 Nightly 请用便携 ZIP 手动更新。
 - Nightly 用于测试，不代表稳定版本。
 - GitHub Release 的说明会根据提交记录自动生成；主分支推送后也会自动更新
@@ -247,9 +246,15 @@ gpui/nova-gfx 边界约束见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
   Proton / Wine 启动适配均在本仓库中以 Rust 模块独立实现。
 - 本项目不是对其他启动器页面或业务代码的 1:1 搬运；BedrockBoot、BedrockLauncher.Core
   等项目只作为协议、文件格式和兼容性研究参考，BMCBL 的代码和模块结构独立维护。
-- BMCBL 使用自有的 [BLoader](https://github.com/Chlna6666/BLoader) 原生加载器项目，构建时
-  嵌入 `BLoader.dll`。BLoader 负责原生 Mod 加载以及 Windows Win32 GDK 的 XUser Bridge，
-  BMCBL 负责启动编排、配置、账号会话准备和 UI 集成。
+- BMCBL 使用自有的 [BLoader](https://github.com/Chlna6666/BLoader) 原生加载器项目。
+  BLoader 负责原生 Mod 加载以及 Windows Win32 GDK 的 XUser Bridge，BMCBL 负责启动编排、
+  配置、账号会话准备和 UI 集成。启动器构建不再嵌入 BLoader 或崩溃记录器。
+  启动器启动后台、管理中启用 BLoader、安装或实际启动需要 BLoader 的游戏时，按游戏 EXE 架构
+  从官方 BLoader Release 检查并下载
+  `*.windows.x64.zst` 或 `*.windows.arm64.zst`；Linux/Wine 同样以 Windows 游戏架构为准。
+  普通 ZIP 仅供其他开发者使用，不参与启动器自动更新。
+  每种游戏架构只保留一份当前运行时，离线仅使用已验证的当前版本；旧内嵌整对文件可首次校验迁移，
+  不保留历史回退版本。新安装需先有对应的机器更新包。
 
 ## 开发环境
 
@@ -286,7 +291,7 @@ cargo run --bin BMCBL --no-default-features
 cargo run --bin BMCBL --no-default-features --features gpui-opengl
 ```
 
-`build.rs` 会嵌入 Windows 图标、manifest、字体、本地化、图片和 `BLoader.dll`。
+`build.rs` 会嵌入 Windows 图标、manifest、字体、本地化和图片；不在构建时下载或嵌入 BLoader。
 
 ### 常用检查
 

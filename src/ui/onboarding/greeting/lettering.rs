@@ -19,9 +19,9 @@ use xmltree::Element;
 
 use crate::i18n::Locale;
 
-const CN: &str = include_str!("../../../../assets/artwork/welcome/zh-cn.svg");
-const TW: &str = include_str!("../../../../assets/artwork/welcome/zh-tw.svg");
-const EN: &str = include_str!("../../../../assets/artwork/welcome/en.svg");
+const CN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/zh-cn.svg.zst"));
+const TW: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/zh-tw.svg.zst"));
+const EN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/en.svg.zst"));
 
 pub(super) fn for_locale(locale: Locale) -> Option<&'static Lettering> {
     static SIMPLIFIED: LazyLock<Lettering> = LazyLock::new(|| Lettering::from_svg(CN));
@@ -156,8 +156,9 @@ impl Stroke {
 }
 
 impl Lettering {
-    fn from_svg(source: &str) -> Self {
-        let root = Element::parse(source.as_bytes()).expect("embedded handwriting SVG");
+    fn from_svg(packed: &[u8]) -> Self {
+        let svg = zstd::stream::decode_all(packed).expect("decompress handwriting SVG");
+        let root = Element::parse(svg.as_slice()).expect("embedded handwriting SVG");
         let view: Vec<f32> = root.attributes["viewBox"]
             .split_ascii_whitespace()
             .map(|v| v.parse().unwrap())
@@ -347,9 +348,13 @@ mod tests {
     #[test]
     fn visible_svg_preserves_original_outlines_and_antialiases_at_physical_dpi() {
         let renderer = SvgRenderer::new(Arc::new(()));
-        for source in [CN, TW, EN] {
+        for (source, original) in [
+            (CN, include_str!("../../../../assets/artwork/welcome/zh-cn.svg")),
+            (TW, include_str!("../../../../assets/artwork/welcome/zh-tw.svg")),
+            (EN, include_str!("../../../../assets/artwork/welcome/en.svg")),
+        ] {
             let artwork = Lettering::from_svg(source);
-            let original = Element::parse(source.as_bytes()).unwrap();
+            let original = Element::parse(original.as_bytes()).unwrap();
             let complete = Element::parse(artwork.visible_svg(1.).as_bytes()).unwrap();
             let paths = |root: &Element| {
                 root.children

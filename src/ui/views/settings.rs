@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 mod about;
 mod common;
+pub(crate) mod bloader_preference;
 pub(crate) use common::{commit_background_preview, persist_download_api_key};
 
 pub(crate) fn open_installed_plugin(cx: &mut App, id: SharedString) {
@@ -70,6 +71,12 @@ pub(crate) fn open_diagnostics_game_history(cx: &mut App) {
 }
 
 pub(crate) fn close_diagnostics_tools(cx: &mut App) {
+    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+    {
+        use crate::ui::views::tools::emulation;
+        emulation::close(emulation::INSTANCE_SCOPE, cx);
+        emulation::close(emulation::HOST_SCOPE, cx);
+    }
     #[cfg(target_os = "windows")]
     cx.update_global(|s: &mut crate::ui::state::diagnostics::DiagnosticsState, _| {
         s.tools_preflight = None;

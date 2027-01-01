@@ -22,6 +22,11 @@ pub fn run_updater_child(src: &Path, dst: &Path, timeout: Duration) -> Result<()
     ensure!(src.parent() == Some(dir) && src != dst && src.file_name()
         .and_then(|n|n.to_str()).is_some_and(|n|n.starts_with(super::updater::STAGE_PREFIX) && n.ends_with(".tmp")),
         "expected a verified local update staging file");
+    // Recheck both PE machines in the runner as well. The staged path and
+    // destination may have changed since the parent verified the download.
+    super::updater::verify_current_image(src).context("staged executable architecture mismatch")?;
+    super::updater::verify_current_image(dst)
+        .context("installed executable architecture mismatch")?;
     let staged = tempfile::TempPath::try_from_path(src.to_path_buf())?;
     replace_and_launch(&staged, dst, timeout, |path| {
         Command::new(path).current_dir(dir).spawn().map(|_| ())

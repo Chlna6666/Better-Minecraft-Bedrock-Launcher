@@ -1,3 +1,4 @@
+use crate::core::minecraft::package_architecture::PackageArchitecture;
 use crate::tasks::TaskStage;
 use std::path::{Path, PathBuf};
 
@@ -11,7 +12,7 @@ use tokio::time::Duration;
 use tracing::{info, warn};
 
 use super::{
-    DependencyEvent, download_file, emit_log, emit_progress, is_installed,
+    DependencyEvent, download_file, emit_log, emit_progress, is_architecture_specific_installed,
     start_dependency_install_task, wait_for_condition,
 };
 
@@ -72,6 +73,7 @@ pub struct InstallPlan {
     pub installer_path: PathBuf,
     pub source: InstallerSource,
     pub version_label: &'static str,
+    pub architecture: PackageArchitecture,
 }
 
 pub(crate) fn start(plan: InstallPlan) -> Result<String, String> {
@@ -84,41 +86,39 @@ pub(crate) fn start(plan: InstallPlan) -> Result<String, String> {
     )
 }
 
-pub fn is_runtime_installed() -> bool {
+pub fn is_runtime_installed(architecture: PackageArchitecture) -> bool {
     if !cfg!(windows) {
         return true;
     }
 
-    is_installed(WINDOWS_APP_SDK_RUNTIME_PACKAGE_PREFIX, None)
+    is_architecture_specific_installed(WINDOWS_APP_SDK_RUNTIME_PACKAGE_PREFIX, architecture)
 }
 
-pub fn plan_install(package_folder: &str) -> Option<InstallPlan> {
-    if is_runtime_installed() {
+pub fn plan_install(package_folder: &str, architecture: PackageArchitecture) -> Option<InstallPlan> {
+    if is_runtime_installed(architecture) {
         info!("Windows App SDK Runtime 1.8 已存在，无需安装");
         return None;
     }
 
-    if installer_download_sources().is_none() {
+    if installer_download_sources(architecture).is_none() {
         warn!("当前目标架构不支持 Windows App SDK Runtime 1.8 自动下载");
         return None;
     }
-    let Some(installer_file_name) = installer_file_name() else {
+    let Some(installer_file_name) = installer_file_name(architecture) else {
         warn!("当前目标架构不支持 Windows App SDK Runtime 1.8 安装器命名");
         return None;
     };
-    let installer_path = Path::new(package_folder)
-        .join("Installers")
-        .join(installer_file_name);
-    let source = if installer_path.exists() {
-        InstallerSource::Local
-    } else {
-        InstallerSource::Download
-    };
+    // A filename alone cannot prove which runtime payload an EXE contains.
+    // Never execute an unverified local SDK installer; use the selected
+    // official target download, isolated from locally cached game installers.
+    let installer_path = std::env::temp_dir().join(format!("bmcbl-{}-{installer_file_name}", uuid::Uuid::new_v4()));
+    let source = InstallerSource::Download;
 
     let plan = InstallPlan {
         installer_path,
         source,
         version_label: WINDOWS_APP_SDK_RUNTIME_VERSION_LABEL,
+        architecture,
     };
     info!(
         package_folder,
@@ -165,7 +165,7 @@ pub async fn install_runtime(
     wait_for_condition(
         Duration::from_secs(90),
         Duration::from_secs(1),
-        is_runtime_installed,
+        || is_runtime_installed(plan.architecture),
     )
     .await
     .context("安装后未检测到 Windows App SDK Runtime 1.8")?;
@@ -187,9 +187,7 @@ async fn download_windows_app_sdk_installer(
     installer_name: &str,
     sender: Option<&UnboundedSender<DependencyEvent>>,
 ) -> Result<()> {
-    if matches!(plan.source, InstallerSource::Local) {
-        return Ok(());
-    }
+    anyhow::ensure!(matches!(plan.source, InstallerSource::Download), "unverified local SDK installer refused");
 
     emit_log(
         sender,
@@ -198,7 +196,7 @@ async fn download_windows_app_sdk_installer(
             name = installer_name.to_string(),
         ),
     );
-    let Some(download_sources) = installer_download_sources() else {
+    let Some(download_sources) = installer_download_sources(plan.architecture) else {
         return Err(anyhow::anyhow!(
             "当前目标架构不支持 Windows App SDK Runtime 1.8 自动下载"
         ));
@@ -250,12 +248,12 @@ async fn download_windows_app_sdk_installer(
         .unwrap_or_else(|| anyhow::anyhow!("没有可用的 Windows App SDK Runtime 1.8 下载源")))
 }
 
-fn installer_file_name() -> Option<String> {
-    target_arch().map(|arch| format!("{WINDOWS_APP_SDK_INSTALLER_BASE_NAME}-{arch}.exe"))
+fn installer_file_name(architecture: PackageArchitecture) -> Option<String> {
+    target_arch(architecture).map(|arch| format!("{WINDOWS_APP_SDK_INSTALLER_BASE_NAME}-{arch}.exe"))
 }
 
-fn installer_download_sources() -> Option<&'static [WindowsAppSdkDownloadSource]> {
-    match target_arch()? {
+fn installer_download_sources(architecture: PackageArchitecture) -> Option<&'static [WindowsAppSdkDownloadSource]> {
+    match target_arch(architecture)? {
         "x86" => Some(WINDOWS_APP_SDK_X86_DOWNLOAD_SOURCES),
         "arm64" => Some(WINDOWS_APP_SDK_ARM64_DOWNLOAD_SOURCES),
         "x64" => Some(WINDOWS_APP_SDK_X64_DOWNLOAD_SOURCES),
@@ -290,15 +288,16 @@ async fn remove_partial_installer(installer_path: &Path) {
     }
 }
 
-fn target_arch() -> Option<&'static str> {
-    if cfg!(target_arch = "x86") {
-        Some("x86")
-    } else if cfg!(target_arch = "x86_64") {
-        Some("x64")
-    } else if cfg!(target_arch = "aarch64") {
-        Some("arm64")
-    } else {
-        None
+pub(crate) fn supports_runtime(architecture: PackageArchitecture) -> bool {
+    target_arch(architecture).is_some()
+}
+
+fn target_arch(architecture: PackageArchitecture) -> Option<&'static str> {
+    match architecture {
+        PackageArchitecture::X86 => Some("x86"),
+        PackageArchitecture::X64 => Some("x64"),
+        PackageArchitecture::Arm64 => Some("arm64"),
+        PackageArchitecture::Arm32 | PackageArchitecture::Unknown => None,
     }
 }
 
@@ -377,10 +376,11 @@ mod tests {
         installer_download_sources, installer_file_name,
     };
     use reqwest::header::USER_AGENT;
+    use super::PackageArchitecture;
 
     #[test]
     fn installer_file_name_matches_target_architecture() {
-        let file_name = installer_file_name()
+        let file_name = installer_file_name(PackageArchitecture::X64)
             .expect("test target should map to a supported Windows App SDK architecture");
 
         assert!(file_name.starts_with("windowsappruntimeinstall-"));
@@ -389,7 +389,7 @@ mod tests {
 
     #[test]
     fn first_installer_url_points_to_supported_runtime_installer() {
-        let sources = installer_download_sources()
+        let sources = installer_download_sources(PackageArchitecture::X64)
             .expect("test target should map to supported Windows App SDK download sources");
         let Some(first_source) = sources.first() else {
             panic!("supported architecture should have at least one download source");
@@ -411,7 +411,7 @@ mod tests {
             return;
         }
 
-        let sources = installer_download_sources()
+        let sources = installer_download_sources(PackageArchitecture::X64)
             .expect("x64 target should have Windows App SDK download sources");
 
         assert_eq!(
@@ -424,6 +424,14 @@ mod tests {
                 .any(|source| source.url == WINDOWS_APP_SDK_X64_GITHUB_DOWNLOAD_URL)
         );
         assert_eq!(sources.len(), 3);
+    }
+
+    #[test]
+    fn sdk_uses_explicit_game_architecture_and_rejects_unknown() {
+        assert_eq!(installer_file_name(PackageArchitecture::Arm64).as_deref(), Some("windowsappruntimeinstall-arm64.exe"));
+        assert_eq!(installer_file_name(PackageArchitecture::X64).as_deref(), Some("windowsappruntimeinstall-x64.exe"));
+        assert!(installer_file_name(PackageArchitecture::Unknown).is_none());
+        assert!(installer_download_sources(PackageArchitecture::Arm32).is_none());
     }
 
     #[test]

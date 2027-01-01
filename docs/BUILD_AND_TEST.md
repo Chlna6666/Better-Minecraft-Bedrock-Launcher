@@ -28,7 +28,8 @@ cargo build --release --bin BMCBL
 ### 2.1 Release 体积报告
 
 `build.rs` 在每次构建时写入 `resource_size_report.json` 与 `resource_size_report.txt`，
-统计图片/图标（含内容去重与 release 期 PNG 无损重编码）、语言包和 BLoader 的原始与嵌入字节。
+统计图片/图标（含内容去重与 release 期 PNG 无损重编码）和语言包；BLoader 的历史体积字段保留兼容，
+标记 `delivery: remote`、原始和嵌入字节均为 0，不计入资源体积。
 链接完成后再用脚本补充最终 EXE 大小：
 
 ```powershell
@@ -39,6 +40,24 @@ pwsh -File scripts/size-report.ps1 -NoBuild
 脚本默认使用与 Windows 发布相同的 DX11-only 构建参数；`-NoBuild` 只读取现有产物。可用
 `-Baseline <json>` 对比包含 `exe_bytes` 的基线 JSON。资源与 EXE 的原始数据只写入
 `target/`，不提交到仓库。
+
+### BLoader 发布与运行时更新
+
+BMCBL 构建、正式发布及夜间构建均不下载、不嵌入 BLoader。BLoader 的独立发布流程先上传
+`BLoader-v{semver}.windows.x64.zst`、`BLoader-v{semver}.windows.arm64.zst`，并提供同名
+`.sha256` 校验文件；开发者另可下载普通 ZIP。BMCBL 只消费正式发行中的对应 ZST 包，
+不解压开发者 ZIP 作为更新来源。更新格式及校验见 [BLOADER_PLUGIN_MODS](BLOADER_PLUGIN_MODS.md)。
+
+发布 BMCBL 的运行时下载实现之前，必须先发布匹配的 BLoader 机器更新包。只有旧式 ZIP 的
+发行版本无法用于首次自动下载。每种架构仅保留一份已校验的当前运行时，离线仅能使用当前版本；
+旧内嵌整对文件只能首次校验迁移，不作为历史回退版本。发布 CI 离线检查构建产物的 BLoader 嵌入字节为 0，
+并通过针对性测试验证发行契约。
+
+```powershell
+python scripts/check_bloader_delivery.py
+cargo test --locked -p bmcbl --lib core::minecraft::launcher::bloader::package::tests
+cargo test --locked -p bmcbl --lib core::inject::pe::tests
+```
 
 ### Linux 桌面图标
 
@@ -68,8 +87,14 @@ target 专属 gpui_3d 依赖负责各平台的基础后端，并将同一选择�
 `--no-default-features` 只保留 target 专属后端（Windows：DX11；Linux：Vulkan），
 正式版与 Nightly 使用同一组发布参数，和开发默认值分开：
 
-- Windows：`cargo build --release --bin BMCBL --locked --no-default-features`，仅编译 DX11。正式与 Nightly 均从同一 EXE 构建自动更新包 `BMCBL-x86_64-<tag>.windows.zst`、便携 ZIP 和可选目录的当前用户安装程序。
+- Windows：`cargo build --release --bin BMCBL --locked --no-default-features --target <target>`，仅编译 DX11。正式与 Nightly 均构建 x86_64（`x86_64-pc-windows-msvc`）和实验性 ARM64（`aarch64-pc-windows-msvc`），按架构生成自动更新包 `BMCBL-x86_64-<tag>.windows.x64.zst` / `BMCBL-aarch64-<tag>.windows.arm64.zst`、便携 ZIP 和可选目录的当前用户安装程序。ARM64 仅完成交叉编译与静态打包验证，尚未验证原生硬件上的游戏运行兼容性。
 - Linux：`cargo build --release --bin BMCBL --locked --no-default-features --features gpui-opengl`，同一个二进制内置 Vulkan 和 OpenGL；DEB、RPM、AppImage、Flatpak 只在包装方式上不同。
+
+Windows on ARM 的宿主、启动器进程与游戏包架构分别检测。普通 x64 GDK 的 BLoader
+使用静态 PE 导入及命名管道，不依赖跨进程写入 ARM/x64 指令；其 ARM 实机运行仍未验证。
+旧 UWP 的远程 DLL 注入仅允许已验证的原生 x64 Windows 与匹配的 x64 进程、DLL。
+原生 ARM UWP 使用系统原版启动；存在未验证的数据重定向或自定义云存档时拒绝静默回退。
+混合 ARM64EC/ARM64X 的已识别 PE 和不匹配的加载器/插件 DLL 不进入普通架构加载或更新链路。
 
 打包前 CI 检查本次构建的渲染 crate 以及 GPUI、GPUI 3D 和地图编辑器实际引用的着色器。
 以下命令可按需启用其他后端：
@@ -98,11 +123,15 @@ Linux 的 COLRv1 彩色字体使用可选的系统 Cairo（1.18 或更高、启�
 后端实现状态：`gfx-webgl` 为 stub；`gfx-metal` 的离屏渲染尚未实现；DX11/DX12/Vulkan/OpenGL
 为当前主要维护后端。
 
-Windows 打包使用 Python 3.14+ 和 NSIS 3（旧 Python 可安装 `zstd` 命令）。例如：
+Windows 打包使用 Python 3.14+、NSIS 3 与 7-Zip（旧 Python 可使用 `zstandard` 模块或 `zstd` 命令）。ARM64 交叉编译需要 MSVC ARM64 工具链与 Windows SDK，并将 LLVM 的 `clang` 加入 PATH，设置 `AR_aarch64_pc_windows_msvc` 到 LLVM 的 `llvm-lib.exe`。例如：
 ```powershell
-python scripts/package_windows.py --binary target/release/BMCBL.exe --output-dir dist/windows --tag v0.3.0 --channel stable --makensis "${env:ProgramFiles(x86)}/NSIS/makensis.exe"
+rustup target add aarch64-pc-windows-msvc
+$env:Path = "C:\Program Files\LLVM\bin;$env:Path"
+$env:AR_aarch64_pc_windows_msvc = "C:\Program Files\LLVM\bin\llvm-lib.exe"
+cargo build --release --bin BMCBL --locked --no-default-features --target aarch64-pc-windows-msvc
+python scripts/package_windows.py --binary target/aarch64-pc-windows-msvc/release/BMCBL.exe --output-dir dist/windows-arm64 --tag v0.3.1 --channel stable --arch aarch64 --makensis "${env:ProgramFiles(x86)}/NSIS/makensis.exe"
 ```
-输出目录必须为空。更新包是带校验和、明确解压长度的单个 Zstandard 帧；压缩后逐字节内容通过 SHA-256 回读校验。客户端按 GitHub API 的 asset 大小和 SHA-256 验证镜像下载，不接受 ZIP 或安装程序。手动下载放在 `windows-downloads-v0_3_0` 这类非语义化标签的配套 Release；主 Release 正文提供直接链接。只在正式版 `v0.3.0` 的主 Release 上传旧更新器需要的裸 EXE。不要把安装器或 ZIP 上传到主 Release。
+输出目录必须为空。x64 与 ARM64 打包分别使用 `--arch x86_64` 和 `--arch aarch64`，打包前核验 PE Machine，安装程序与 ZIP 的内部 BMCBL.exe 必须与对应架构构建产物 SHA-256 一致。发布前再次校验压缩包、架构、NSIS 内部载荷及精确命名的 SHA-256 sidecar。旧 v0.3.0 客户端可能跳过迁移版本，因此正式与 Nightly 暂时提供 x64 的 `.windows.zst` 原字节别名，不重复压缩，也不为 ARM64 提供旧格式；只有明确接受旧客户端手动升级后，才将 `scripts/package_windows.py` 中默认开启的 `LEGACY_X64_UPDATE_ALIAS` 改为 `False`，以节省发布储存空间。实验性 ARM64 Setup 使用独立安装项，不在 x64 主机执行安装。更新包是带校验和、明确解压长度的单个 Zstandard 帧；压缩后逐字节内容通过 SHA-256 回读校验。客户端按 GitHub API 的 asset 大小和 SHA-256 验证镜像下载，不接受 ZIP 或安装程序。手动下载放在 `windows-downloads-v0_3_0` 这类非语义化标签的配套 Release；主 Release 正文提供直接链接。只在正式版 `v0.3.0` 的主 Release 上传旧更新器需要的裸 EXE。不要把安装器或 ZIP 上传到主 Release。
 
 ## 4. 测试分级
 
@@ -211,3 +240,9 @@ pwsh -File scripts/check-naming.ps1
 
 - 测试输出、benchmark 原始数据、截图和日志不进入 `docs/`。
 - 文档中的命令必须能在当前工作区直接执行；修改 feature/后端后同步更新本文。
+
+### Windows on ARM 第三方转译组件
+
+- 工具箱 → 诊断支持管理 Box64EC（x64 guest）和 WOWBox64（x86 guest）的官方稳定 WoA 组件；无游戏实例也可使用。启动依赖检查复用同一组件状态。
+- 下载/更新/修复仅准备经 SHA-256 验证的 BMCBL 私有运行时组件；不会自动替换 Prism、写入系统注册表或修改 System32。系统登记的提供者与已准备路径匹配不等同于实际激活。
+- Prism 通过 Windows Update 更新；Box64 的启用、恢复只能由用户依照项目文档手动处理。FEX 仍仅提供实验文档入口。ARM 硬件上的游戏兼容性尚未验证。

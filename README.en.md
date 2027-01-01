@@ -63,7 +63,7 @@ are no longer part of the main UI path.
   renderer/adapter selection and diagnostics.
 
 ## Windows downloads
-Use the **Portable ZIP** (extract and run `BMCBL.exe`) or the **Installer** link in the stable or nightly release notes. The installer runs per user and lets you choose the directory. The standalone `.windows.zst` is for the launcher's automatic updates, not a game download. Only stable `v0.3.0` also provides a raw EXE to migrate old launchers. Older launchers that skip it, including old nightlies, can update manually using the ZIP.
+Use the **Portable ZIP** (extract and run `BMCBL.exe`) or the **Installer** matching your architecture in the stable or nightly release notes. Windows x64 is supported; ARM64 builds are experimental and have not been tested for game compatibility on native hardware. The installer runs per user and lets you choose the directory. The `.windows.x64.zst` and `.windows.arm64.zst` files are for automatic updates of the corresponding launcher architecture, not game downloads. A translated x64 launcher on Windows ARM still uses the x64 update. Only stable `v0.3.0` also provides a raw EXE to migrate old launchers. Older launchers that skip it, including old nightlies, can update manually using the ZIP.
 
 ## Accounts and online services
 
@@ -133,6 +133,19 @@ crates/bmcbl-plugin-api  plugin ABI and packing tools
 
 See [docs/ARCHITECTURE.en.md](docs/ARCHITECTURE.en.md) and [docs/CRATES.en.md](docs/CRATES.en.md)
 for the full layering, crate catalog and the gpui/nova-gfx boundary rules.
+
+## Loader delivery
+
+BMCBL uses its own [BLoader](https://github.com/Chlna6666/BLoader) native loader for
+native mods and the Windows Win32 GDK XUser Bridge. BMCBL builds do not download or embed
+BLoader or its crash logger. At launcher startup for enabled games, when enabling BLoader
+in instance management, and when installing or launching a game that needs it, BMCBL
+checks the official BLoader release for `*.windows.x64.zst` or `*.windows.arm64.zst` based on the
+game executable's architecture, including Windows games under Linux/Wine. Standard ZIP files
+are for developers and are not automatic update payloads. Only one verified current runtime is
+retained per game architecture. Offline use is limited to that current runtime; known legacy
+embedded pairs can be verified and migrated once, not retained as historical fallback.
+First-time installations need the matching machine update package to have been published.
 
 ## Build and run
 

@@ -46,6 +46,17 @@ impl Module {
     }
 
     unsafe fn resolve(path: &Path) -> Result<Self, PluginError> {
+        #[cfg(windows)]
+        {
+            use crate::utils::windows_pe;
+            let image = windows_pe::inspect_path(path)
+                .map_err(|error| PluginError::invalid_input(format!("invalid native PE library: {error}")))?;
+            if !image.dll || image.hybrid || image.machine != windows_pe::process_machine() {
+                return Err(PluginError::invalid_input(
+                    "native DLL architecture must match the launcher process; hybrid ARM64EC/ARM64X modules are not verified",
+                ));
+            }
+        }
         // SAFETY: the caller validated and approved this specific absolute module path.
         let library =
             unsafe { open_library(path) }.map_err(|error| PluginError::app(error.to_string()))?;

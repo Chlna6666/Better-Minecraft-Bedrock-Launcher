@@ -8,22 +8,37 @@ pub(crate) async fn resolve_target(
     requirements: Requirements,
 ) -> Result<(RemoteMinecraftVersion, Version)> {
     let catalog = remote_versions::load(false).await?;
-    if let Some(target) = select_target(&catalog, requirements) {
+    let executable_here = |remote: &RemoteMinecraftVersion| {
+        #[cfg(windows)]
+        {
+            use crate::core::minecraft::package_architecture::{compatibility, Compatibility};
+            matches!(compatibility(remote.architecture), Compatibility::Native | Compatibility::Emulated)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = remote;
+            true
+        }
+    };
+    if let Some(target) = select_target(&catalog, requirements, executable_here) {
         return Ok(target);
     }
-    select_target(&remote_versions::load(true).await?, requirements)
+    select_target(&remote_versions::load(true).await?, requirements, executable_here)
         .context(t!("Import.download_unavailable").to_string())
 }
 
 fn select_target(
     catalog: &[RemoteMinecraftVersion],
     requirements: Requirements,
+    executable_here: impl Fn(&RemoteMinecraftVersion) -> bool,
 ) -> Option<(RemoteMinecraftVersion, Version)> {
     let target = requirements.target_version()?;
     catalog
         .iter()
         .filter_map(|remote| {
-            if !remote.meta_present || matches!(remote.archival_status, Some(0 | 1)) {
+            if !remote.meta_present || matches!(remote.archival_status, Some(0 | 1))
+                || !executable_here(remote)
+            {
                 return None;
             }
             let source = GamePackageSource::catalog(&remote.package_id, remote.is_gdk).ok()?;
@@ -71,6 +86,7 @@ mod tests {
             meta_present: true,
             md5: None,
             is_gdk: true,
+            architecture: crate::core::minecraft::package_architecture::PackageArchitecture::X64,
         };
         let catalog = [gdk("26.60", "1.26.6005.0"), gdk("26.65", "1.26.6501.0")];
         let requirements = Requirements {
@@ -79,16 +95,17 @@ mod tests {
             ..Requirements::default()
         };
         assert_eq!(
-            select_target(&catalog, requirements)
+            select_target(&catalog, requirements, |_| true)
                 .map(|(entry, _)| entry.version)
                 .as_deref(),
             Some("26.65")
         );
         assert_eq!(
-            select_target(&catalog[..1], requirements)
+            select_target(&catalog[..1], requirements, |_| true)
                 .map(|(entry, _)| entry.version)
                 .as_deref(),
             Some("26.60")
         );
+        assert!(select_target(&catalog, requirements, |_| false).is_none());
     }
 }

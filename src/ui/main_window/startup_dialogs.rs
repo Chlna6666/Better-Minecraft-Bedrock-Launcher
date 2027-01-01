@@ -4,6 +4,7 @@
 pub(super) enum Dialog {
     Dependencies,
     Update,
+    BLoaderUpdate,
     LaunchPrerequisite,
     Launcher,
 }
@@ -12,6 +13,7 @@ pub(super) enum Dialog {
 pub(super) struct Requests {
     pub dependencies: bool,
     pub update: bool,
+    pub bloader_update: bool,
     pub launch_prerequisite: bool,
     pub launcher: bool,
 }
@@ -33,6 +35,7 @@ impl Lane {
         if self.optional_owner.is_some_and(|owner| match owner {
             Dialog::Dependencies => !requests.dependencies,
             Dialog::Update => !requests.update,
+            Dialog::BLoaderUpdate => !requests.bloader_update,
             _ => true,
         }) {
             self.optional_owner = None;
@@ -56,6 +59,8 @@ impl Lane {
                 Some(Dialog::Dependencies)
             } else if requests.update {
                 Some(Dialog::Update)
+            } else if requests.bloader_update {
+                Some(Dialog::BLoaderUpdate)
             } else {
                 None
             };
@@ -127,5 +132,36 @@ mod tests {
         assert_eq!(lane.choose(false, false, Requests::default()), None);
         assert_eq!(lane.choose(false, false, Requests { dependencies: true, ..Default::default() }), Some(Dependencies));
         assert_eq!(lane.choose(false, false, Requests::default()), None);
+    }
+
+    #[test]
+    fn bloader_offer_waits_for_onboarding_dependencies_and_launcher_update() {
+        let mut lane = Lane::default();
+        let all = Requests { dependencies: true, update: true, bloader_update: true, ..Default::default() };
+        assert_eq!(lane.choose(true, false, all), None);
+        assert_eq!(lane.choose(false, true, all), None);
+        assert_eq!(lane.choose(false, false, all), Some(Dependencies));
+        let without_dependencies = Requests { dependencies: false, ..all };
+        assert_eq!(lane.choose(false, false, without_dependencies), Some(Update));
+        let only_bloader = Requests { update: false, ..without_dependencies };
+        assert_eq!(lane.choose(false, false, only_bloader), Some(BLoaderUpdate));
+        // Later / successful handoff removes only this source.
+        assert_eq!(lane.choose(false, false, Requests::default()), None);
+    }
+
+    #[test]
+    fn visible_bloader_offer_survives_manual_work_without_reappearing_after_resolution() {
+        let mut lane = Lane::default();
+        let only = Requests { bloader_update: true, ..Default::default() };
+        let later = Requests { dependencies: true, update: true, ..only };
+        assert_eq!(lane.choose(false, false, only), Some(BLoaderUpdate));
+        // A second architecture is represented by the same pending source.
+        assert_eq!(lane.choose(false, false, later), Some(BLoaderUpdate));
+        assert_eq!(lane.choose(false, true, later), None);
+        assert_eq!(lane.choose(false, false, Requests { launcher: true, ..later }), Some(Launcher));
+        assert_eq!(lane.choose(false, false, Requests { launch_prerequisite: true, ..later }), Some(LaunchPrerequisite));
+        assert_eq!(lane.choose(false, false, later), Some(BLoaderUpdate));
+        let resolved = Requests { bloader_update: false, ..later };
+        assert_eq!(lane.choose(false, false, resolved), Some(Dependencies));
     }
 }

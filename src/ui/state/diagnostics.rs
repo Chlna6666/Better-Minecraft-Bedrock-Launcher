@@ -19,6 +19,8 @@ pub struct DiagnosticsState {
     pub tools_preflight: Option<PreflightInspection>,
     #[cfg(target_os = "windows")]
     pub tools_preflight_generation: u64,
+    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+    pub(crate) emulation: crate::ui::views::tools::emulation::State,
     recent_operation_reports: VecDeque<DiagnosticsReport>,
     active_operation_report_id: Option<String>,
 }

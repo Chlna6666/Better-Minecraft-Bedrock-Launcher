@@ -105,6 +105,10 @@ impl ManagePageView {
         let custom_cloud_isolate = modal_state.custom_cloud_isolate;
         let icon_source_path = modal_state.icon_source_path.clone();
         let previous = &cx.global::<ManagePageState>().version_config;
+        #[cfg(any(windows, target_os = "linux"))]
+        let check_bloader = version.is_gdk()
+            && previous.loader_mode != crate::core::version::settings::LoaderMode::BLoader
+            && config.loader_mode == crate::core::version::settings::LoaderMode::BLoader;
         let update_runtime = icon_source_path.is_some()
             || previous.enable_redirection != config.enable_redirection
             || previous.game_data_directory != config.game_data_directory;
@@ -162,6 +166,12 @@ impl ManagePageView {
                 });
                 match result {
                     Ok(()) => {
+                        #[cfg(any(windows, target_os = "linux"))]
+                        if check_bloader {
+                            crate::core::minecraft::launcher::bloader_checks::schedule_instance(
+                                std::path::PathBuf::from(version.path.as_ref()), false,
+                            );
+                        }
                         toast::success(cx, t!("ManagePage.settings_saved"));
                         if same_dialog
                             && cx.global::<ManagePageState>().tab != ManageTab::VersionSettings

@@ -135,7 +135,7 @@ mod keyboard_tests {
         visual.update(|_, cx| {
             cx.update_global(|pre: &mut LaunchPrereqState, _| {
                 pre.set_check_if_matches(generation, LaunchPrerequisiteCheck {
-                    platform: LaunchPlatform::Uwp, developer_mode_required: true,
+                    architecture: Default::default(), platform: LaunchPlatform::Uwp, developer_mode_required: true,
                     missing_uwp_dependencies: vec![], game_input_plan: None, windows_app_sdk_plan: None
                 });
             });

@@ -77,6 +77,8 @@ pub enum ManageAssetKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ManageVersionConfig {
     pub virtual_mods: std::collections::BTreeMap<String, String>,
+    /// Read-only snapshot of the persisted mode; legacy UI does not change it.
+    pub loader_mode: Option<crate::core::version::settings::LoaderMode>,
     pub enable_debug_console: bool,
     pub enable_redirection: bool,
     pub game_data_directory: Option<std::path::PathBuf>,
@@ -94,6 +96,7 @@ impl Default for ManageVersionConfig {
     fn default() -> Self {
         Self {
             virtual_mods: Default::default(),
+            loader_mode: None,
             enable_debug_console: false,
             enable_redirection: false,
             game_data_directory: None,

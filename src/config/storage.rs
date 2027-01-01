@@ -112,6 +112,31 @@ pub(super) fn persist_preference(change: impl FnOnce(&mut Config)) -> io::Result
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut candidate = read_cached().ok_or_else(cache_not_initialized_error)?;
     change(&mut candidate);
+    commit_preference(candidate)
+}
+
+/// Save only an actual BLoader preference change. Hold the same write serialization
+/// lock as normal config updates, but do not publish a new cache value until the
+/// atomic settings-file replacement succeeds.
+pub(super) fn persist_bloader_auto_update(enabled: bool) -> io::Result<bool> {
+    let _sync_guard = SYNC_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut candidate = {
+        let cache = CACHE.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let config = cache.as_ref().ok_or_else(cache_not_initialized_error)?;
+        if config.launcher.bloader_auto_update == enabled {
+            return Ok(false);
+        }
+        config.clone()
+    };
+    candidate.launcher.bloader_auto_update = enabled;
+    commit_preference(candidate)?;
+    Ok(true)
+}
+
+// Callers hold SYNC_LOCK until the settings file and cache are consistent.
+fn commit_preference(candidate: Config) -> io::Result<()> {
     persist_to_disk(&candidate)?;
     store_cached(&candidate);
 
@@ -196,6 +221,16 @@ fn read_cached() -> Option<Config> {
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone()
+}
+
+/// Read the independent BLoader update preference without cloning the configuration.
+pub(super) fn read_bloader_auto_update() -> io::Result<bool> {
+    CACHE
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+        .map(|config| config.launcher.bloader_auto_update)
+        .ok_or_else(cache_not_initialized_error)
 }
 
 /// 只读取代理配置：只在缓存读锁内克隆小结构，避免为读一个字段深拷贝整个 Config。

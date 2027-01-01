@@ -8,7 +8,7 @@ use super::super::bloader;
 use super::super::preloader::resolve_bootstrap;
 use crate::config::settings::read;
 use crate::core::inject::pe::{
-    ensure_backup, inject_dll_import, is_file_patched, restore_original_pe,
+    is_file_patched, restore_original_pe, select_import,
 };
 use crate::core::inject::runtime::{
     grant_all_application_packages_access, inject_existing_process, launch_win32,
@@ -20,6 +20,10 @@ use crate::core::minecraft::launcher::start::{
     launch_uwp_command_only, wait_for_process_exit, wait_for_uwp_pid,
 };
 use crate::core::minecraft::mouse_lock::start_window_monitor;
+use crate::core::minecraft::package_architecture::{
+    Compatibility, PackageArchitecture, find_game_executable, host_architecture,
+    inspect_dll, inspect_executable, inspect_instance, remote_injection_supported,
+};
 use crate::core::minecraft::uwp_minimize_fix::enable_debugging_for_package;
 use crate::core::version::platform::{self, BloaderSupport};
 use crate::core::version::settings::read_version_config;
@@ -365,16 +369,6 @@ fn remove_readonly(path: &Path) {
     }
 }
 
-fn ensure_file_in_dir(dir: &Path, filename: &str, content: &[u8]) -> Result<PathBuf, String> {
-    let target = dir.join(filename);
-    if target.exists() {
-        remove_readonly(&target);
-    }
-    fs::write(&target, content).map_err(|error| format!("写入 {filename} 失败: {error}"))?;
-    let _ = grant_all_application_packages_access(&target);
-    Ok(target)
-}
-
 fn write_bloader_config(
     dir: &Path,
     settings: &crate::core::version::settings::VersionConfig,
@@ -475,39 +469,56 @@ fn identity_to_aumid(identity: &str) -> String {
     .to_string()
 }
 
-fn find_launch_executable(package_folder: &str, identity_name: &str) -> Option<PathBuf> {
-    let folder = Path::new(package_folder);
-    let common_names = [
-        "Minecraft.Windows.exe",
-        "Minecraft.Education.exe",
-        &format!("{identity_name}.exe"),
-    ];
-    for name in common_names {
-        let path = folder.join(name);
-        if path.exists() {
-            return Some(path);
+fn loader_matches_architecture(mode: crate::core::version::settings::LoaderMode, architecture: PackageArchitecture) -> bool {
+    use crate::core::version::settings::LoaderMode;
+    match mode {
+        LoaderMode::Vanilla => true,
+        LoaderMode::PreLoader => architecture == PackageArchitecture::X64,
+        LoaderMode::BLoader => matches!(architecture, PackageArchitecture::X64 | PackageArchitecture::Arm64),
+    }
+}
+
+pub(crate) async fn prepare_loader(
+    exe: &Path,
+    mode: crate::core::version::settings::LoaderMode,
+    task_id: Option<&str>,
+) -> Result<(), String> {
+    use crate::core::version::settings::LoaderMode;
+    let directory = exe.parent().ok_or("无效的游戏目录")?.to_owned();
+    let architecture = inspect_executable(exe);
+    if !loader_matches_architecture(mode, architecture) {
+        return Err(t!("LaunchPrereq.architecture.loaderMismatch").to_string());
+    }
+    if mode == LoaderMode::PreLoader {
+        let installation = crate::core::levilamina::inspect_installation(directory.clone()).await?;
+        if installation.loader_version.is_none() || installation.preloader_version.is_none() {
+            return Err(t!("LoaderMode.repair").to_string());
+        }
+        if inspect_dll(&directory.join("mods/PreLoader/PreLoader.dll")) != PackageArchitecture::X64 {
+            return Err("PreLoader.dll 不是匹配当前游戏的普通 x64 DLL，请修复模组加载器".into());
         }
     }
-
-    let entries = fs::read_dir(folder).ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(ext) = path.extension() else {
-            continue;
-        };
-        if !ext.eq_ignore_ascii_case("exe") {
-            continue;
-        }
-
-        let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        if !file_name.contains("CrashSender") && !file_name.contains("Report") {
-            return Some(path);
-        }
+    if mode == LoaderMode::BLoader {
+        bloader::prepare(exe, task_id).await?;
     }
-
-    None
+    if task_id.is_some_and(is_cancelled) { return Err("BLoader preparation cancelled".into()); }
+    let exe = exe.to_owned();
+    crate::tasks::runtime::blocking::run_io(move || {
+        if mode != LoaderMode::Vanilla && inspect_executable(&exe) != architecture {
+            return Err("准备期间游戏 EXE 架构变化，已取消修改".into());
+        }
+        let target = match mode {
+            LoaderMode::BLoader => {
+                let _ = grant_all_application_packages_access(&directory.join("BLoader.dll"));
+                let _ = grant_all_application_packages_access(&directory.join("BLoaderCrashLogger.exe"));
+                Some("BLoader.dll")
+            }
+            LoaderMode::PreLoader => Some(r"mods\PreLoader\PreLoader.dll"),
+            LoaderMode::Vanilla => None,
+        };
+        remove_readonly(&exe);
+        select_import(&exe, target)
+    }).await?
 }
 
 fn get_registered_path(family_name: &str) -> Option<PathBuf> {
@@ -553,8 +564,20 @@ fn is_legacy_uwp_runtime_injection_only(version: &str, is_win32: bool) -> bool {
     !is_win32 && platform::is_legacy_uwp(version)
 }
 
-pub fn embedded_dll_version_string() -> Option<String> {
-    Some(bloader::embedded_version_string().to_string())
+fn effective_loader(
+    is_win32: bool,
+    legacy_uwp: bool,
+    package: PackageArchitecture,
+    requested: crate::core::version::settings::LoaderMode,
+) -> crate::core::version::settings::LoaderMode {
+    use crate::core::version::settings::LoaderMode;
+    if is_win32 {
+        requested
+    } else if !legacy_uwp && package == PackageArchitecture::X64 {
+        LoaderMode::BLoader
+    } else {
+        LoaderMode::Vanilla
+    }
 }
 
 async fn prepare_direct_win32_auth(
@@ -630,21 +653,54 @@ async fn launch_game(
     );
 
     append_log(task_id, format!("版本目录: {package_folder}"));
-    let injector_version = bloader::embedded_version_string();
-    append_log(task_id, format!("预加载器版本: {injector_version}"));
 
     let (identity_name, identity_version) =
         read_manifest_identity(std::path::Path::new(package_folder))
             .await
             .map_err(|error| format!("Manifest 解析失败: {error}"))?;
     let is_win32 = platform::is_win32_version(&identity_version);
-    if request.world_account.is_some() && !is_win32 {
+    use crate::core::version::settings::LoaderMode;
+    let legacy_uwp_runtime_injection_only =
+        is_legacy_uwp_runtime_injection_only(&identity_version, is_win32);
+    let architecture = inspect_instance(Path::new(package_folder));
+    if architecture.compatibility == Compatibility::Unsupported {
+        return Err(t!("LaunchPrereq.architecture.unsupported").to_string());
+    }
+    let game_executable = find_game_executable(Path::new(package_folder));
+    let loader = effective_loader(
+        is_win32, legacy_uwp_runtime_injection_only, architecture.package, version_config.loader_mode,
+    );
+    let use_bloader = loader == LoaderMode::BLoader;
+    let static_loader = loader != LoaderMode::Vanilla;
+    if request.auto_start && static_loader
+        && !game_executable.as_deref().is_some_and(|exe| loader_matches_architecture(loader, inspect_executable(exe)))
+    {
+        return Err(t!("LaunchPrereq.architecture.loaderMismatch").to_string());
+    }
+    if request.auto_start && !is_win32 && !legacy_uwp_runtime_injection_only && !use_bloader {
+        // Do not silently switch an isolated world or custom cloud-save
+        // setup to the system's default data directory when the loader cannot run.
+        let custom_cloud_saves = crate::core::version::settings::read_json_object(
+            &Path::new(package_folder).join("config.json"),
+        ).map(|config| config.get("enable_custom_cloud_saves").and_then(Value::as_bool) == Some(true))?;
+        if version_config.enable_redirection || !version_config.effective_file_redirections(Path::new(package_folder)).is_empty()
+            || custom_cloud_saves
+        {
+            return Err(t!("LaunchPrereq.architecture.dataRedirectUnsupported").to_string());
+        }
+        append_log(task_id, t!("LaunchPrereq.architecture.vanillaOnly").to_string());
+    }
+    if request.auto_start && static_loader && host_architecture() == PackageArchitecture::Arm64 {
+        append_log(task_id, "Windows on ARM：按游戏 PE 架构部署 BLoader，使用静态导入及本机命名管道；未验证真实 ARM 硬件上的模拟、模组或登录兼容性，不执行旧远程注入");
+    }
+    if !use_bloader {
+        append_log(task_id, format!("加载方式: {loader:?} · 使用游戏内登录"));
+    }
+    if request.world_account.is_some() && (!is_win32 || !use_bloader) {
         return Err("此地图的账号选择不适用于当前安装类型".into());
     }
     *detected_platform = if is_win32 { "gdk" } else { "uwp" };
     let bloader_support = platform::bloader_support(&identity_version);
-    let legacy_uwp_runtime_injection_only =
-        is_legacy_uwp_runtime_injection_only(&identity_version, is_win32);
     info!(
         task_id = %task_id,
         identity_name = %identity_name,
@@ -674,7 +730,7 @@ async fn launch_game(
     if legacy_uwp_runtime_injection_only {
         append_log(
             task_id,
-            "检测到 1.21 以下 UWP：禁用 BLoader 静态部署与 PE 修补，仅使用运行时 DLL 注入"
+            "检测到 1.21 以下 UWP：禁用 BLoader 静态部署与 PE 修补，仅在已验证的原生 x64 Windows 上允许旧模组运行时注入"
                 .to_string(),
         );
     }
@@ -702,7 +758,7 @@ async fn launch_game(
     // Never move/delete PreLoader files during game startup. Installation
     // repair runs as an explicit, logged installer operation instead. A
     // launch must not mutate third-party Mod directories.
-    // Modern GDK/UWP: BLoader boots mods/PreLoader (preloader-bootstrap)
+    // In BLoader mode, BLoader boots mods/PreLoader (preloader-bootstrap)
     // and owns its independent BLoader/mods runtime. PreLoader manages
     // preload-native, and LeviLamina manages native in mods/.
     // None of these DLLs belongs in BMCBL's launcher-side injection list.
@@ -717,6 +773,12 @@ async fn launch_game(
             .await
             .map_err(|error| format!("获取旧版 UWP PreLoader 启动路径失败: {error}"))?
         {
+            if !remote_injection_supported()
+                || architecture.package != PackageArchitecture::X64
+                || inspect_dll(&path) != PackageArchitecture::X64
+            {
+                return Err(t!("LaunchPrereq.architecture.remoteUnsupported").to_string());
+            }
             let path_string = path.to_string_lossy().into_owned();
             let _ = grant_all_application_packages_access(&path);
             startup_mods_direct_paths.push(path_string);
@@ -742,7 +804,7 @@ async fn launch_game(
 
     check_cancelled(task_id)?;
     if request.auto_start
-        && let Some(exe_path) = find_launch_executable(package_folder, &identity_name)
+        && let Some(exe_path) = game_executable.as_ref()
     {
         debug!(
             task_id = %task_id,
@@ -767,6 +829,14 @@ async fn launch_game(
                 task_id,
                 "1.21 以下 UWP 已跳过 BLoader.dll/config.json 部署和 PE 静态导入修补".to_string(),
             );
+        } else if !use_bloader && is_win32 {
+            prepare_loader(&exe_path, loader, Some(task_id)).await?;
+        } else if !use_bloader {
+            // A native/unsupported UWP loader must never be patched with
+            // an architecture-mismatched loader. Recover an existing launcher patch only.
+            if is_file_patched(&exe_path) {
+                prepare_loader(&exe_path, LoaderMode::Vanilla, Some(task_id)).await?;
+            }
         } else {
             let exe_dir = exe_path.parent().ok_or("无效的游戏目录".to_string())?;
             let local_data_root = if version_config.enable_redirection {
@@ -784,43 +854,6 @@ async fn launch_game(
             } else {
                 None
             };
-
-            let injector_name = "BLoader.dll";
-            let injector_target_path = exe_dir.join(injector_name);
-            let injector_bytes = bloader::bytes()?;
-            let need_update = if injector_target_path.exists() {
-                remove_readonly(&injector_target_path);
-                match fs::read(&injector_target_path) {
-                    Ok(disk_bytes) => {
-                        bloader::deployed_version_differs(&disk_bytes, injector_bytes)
-                    }
-                    Err(_) => true,
-                }
-            } else {
-                true
-            };
-
-            if need_update {
-                ensure_file_in_dir(exe_dir, injector_name, injector_bytes)?;
-            }
-
-            let crash_logger_name = "BLoaderCrashLogger.exe";
-            let crash_logger_target_path = exe_dir.join(crash_logger_name);
-            let crash_logger_bytes = bloader::crash_logger_bytes()?;
-            let crash_logger_need_update = if crash_logger_target_path.exists() {
-                remove_readonly(&crash_logger_target_path);
-                match fs::read(&crash_logger_target_path) {
-                    Ok(disk_bytes) => {
-                        bloader::deployed_version_differs(&disk_bytes, crash_logger_bytes)
-                    }
-                    Err(_) => true,
-                }
-            } else {
-                true
-            };
-            if crash_logger_need_update {
-                ensure_file_in_dir(exe_dir, crash_logger_name, crash_logger_bytes)?;
-            }
 
             let file_redirections =
                 version_config.effective_file_redirections(Path::new(package_folder));
@@ -840,19 +873,7 @@ async fn launch_game(
             )?;
             remove_legacy_preloader_config(exe_dir);
 
-            if let Err(error) = ensure_backup(&exe_path) {
-                warn!("无法创建 EXE 备份，将继续使用自标记还原机制: {error}");
-            }
-
-            if is_file_patched(&exe_path) {
-                append_log(task_id, "检测到 PE 已包含补丁标记，跳过修补".to_string());
-            } else {
-                let _ = restore_original_pe(&exe_path);
-                remove_readonly(&exe_path);
-                inject_dll_import(&exe_path, injector_name, None)
-                    .map_err(|error| format!("PE 修改失败: {error}"))?;
-                append_log(task_id, "静态注入环境已部署".to_string());
-            }
+            prepare_loader(&exe_path, LoaderMode::BLoader, Some(task_id)).await?;
         }
     }
     advance_step(task_id, TaskStage::PATCHING, "启动环境准备完成".to_string());
@@ -936,8 +957,18 @@ async fn launch_game(
     }
 
     let launch_gamertag: Option<String>;
-    let pid = if is_win32 {
-        let exe_path = find_launch_executable(package_folder, &identity_name)
+    let pid = if is_win32 && !use_bloader {
+        use std::os::windows::process::CommandExt;
+        let exe = game_executable.as_ref()
+            .ok_or("未找到游戏 EXE")?;
+        let mut command = std::process::Command::new(exe);
+        command.current_dir(package_folder);
+        if let Some(args) = final_launch_args.as_deref() {
+            command.raw_arg(args);
+        }
+        command.spawn().map_err(|error| format!("启动失败: {error}"))?.id()
+    } else if is_win32 {
+        let exe_path = game_executable.as_ref()
             .ok_or("未找到游戏 EXE".to_string())?;
         let exe_path = exe_path
             .to_str()
@@ -971,6 +1002,9 @@ async fn launch_game(
         // Only the launcher process selects an activated, version-approved DLL.
         // This is a shared BMCBL/plugins path, not a copy into a game Mod folder.
         let virtual_mod_plan = if version_config.disable_mod_loading {
+            None
+        } else if cfg!(not(target_arch = "x86_64")) {
+            append_log(task_id, "原生 ARM64 启动器的虚拟 Mod 管道尚未实机验证，本次不启用虚拟 Mod");
             None
         } else {
             match super::super::virtual_mods::plan_for_launch(request.folder_name.as_ref(), &identity_version) {

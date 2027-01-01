@@ -242,6 +242,7 @@ fn header_and_record_layout_is_compact() {
     assert_eq!(KEY_LEN, 3);
     assert_eq!(VALUE_LEN, 7);
     assert_eq!(PART_LEN, 6);
+    assert_eq!(super::super::embedded(), EMBEDDED);
     assert_eq!(&EMBEDDED[..8], MAGIC);
     assert_eq!(integer(EMBEDDED, 28), Some(0));
 

@@ -231,10 +231,9 @@ fn persisted_sources(version: &str) -> Option<BTreeMap<String, Source>> {
     let index: Value = serde_json::from_str(embedded::INDEX).ok()?;
     let entry = index["versions"].get(version)?;
     let storage = i32::try_from(entry["storage_version"].as_i64()?).ok()?;
-    let mut reader = Reader(lookup_file(
-        embedded::MANIFESTS,
-        entry["manifest"].as_str()?,
-    )?);
+    let packed = lookup_file(embedded::MANIFESTS, entry["manifest"].as_str()?)?;
+    let manifest = zstd::stream::decode_all(packed).expect("decompress embedded block manifest");
+    let mut reader = Reader(&manifest);
     if reader.take(8)? != b"BMCBLP01" {
         return None;
     }

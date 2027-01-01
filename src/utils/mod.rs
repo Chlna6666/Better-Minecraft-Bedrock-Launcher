@@ -29,3 +29,5 @@ pub mod telemetry;
 pub(crate) mod ui_thread;
 pub mod updater;
 pub mod updater_child;
+#[cfg(any(windows, target_os = "linux", test))]
+pub(crate) mod windows_pe;

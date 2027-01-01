@@ -91,7 +91,16 @@ fn read_appx_version_entry(path: &Path, root: &Path) -> Option<LaunchVersionEntr
         None => manifest_version.clone(),
     };
 
+    #[cfg(windows)]
+    let architecture = {
+        use crate::core::minecraft::package_architecture::{inspect_executable, inspect_instance, PackageArchitecture};
+        let actual = inspect_executable(&executable_path);
+        if actual == PackageArchitecture::Unknown { inspect_instance(path).package } else { actual }
+    };
+    #[cfg(not(windows))]
+    let architecture = Default::default();
     Some(LaunchVersionEntry {
+        architecture,
         folder: Arc::<str>::from(folder),
         name: Arc::<str>::from(name),
         version,

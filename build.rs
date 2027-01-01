@@ -1,16 +1,9 @@
-#![expect(
-    unsafe_code,
-    reason = "Windows version-resource APIs expose fixed file info through a native pointer"
-)]
-
 use std::collections::{BTreeMap, HashMap, hash_map::DefaultHasher};
 use std::env;
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-
-use pelite::pe64::{Pe, PeFile};
 
 mod build {
     pub mod entity_avatar;
@@ -23,24 +16,6 @@ const CIK_MIN_BYTES: usize = 0x30;
 const RELEASE_CIK_GUID_BYTES_LE_HEX: &str = "91e7b9bd7cc93437e1a8bc602552df06";
 const PREVIEW_CIK_GUID_BYTES_LE_HEX: &str = "3fd6491ff58b8d1fed7edbd89477dad9";
 const UTF8_REPLACEMENT_BYTES: &[u8] = &[0xef, 0xbf, 0xbd];
-
-#[repr(C)]
-#[allow(non_snake_case)]
-struct VsFixedFileInfoWin32 {
-    dwSignature: u32,
-    dwStrucVersion: u32,
-    dwFileVersionMS: u32,
-    dwFileVersionLS: u32,
-    dwProductVersionMS: u32,
-    dwProductVersionLS: u32,
-    dwFileFlagsMask: u32,
-    dwFileFlags: u32,
-    dwFileOS: u32,
-    dwFileType: u32,
-    dwFileSubtype: u32,
-    dwFileDateMS: u32,
-    dwFileDateLS: u32,
-}
 
 fn resolve_build_version() -> String {
     let version = env::var("BMCBL_BUILD_VERSION")
@@ -191,6 +166,12 @@ struct BundleReport {
     embedded_bytes: u64,
 }
 
+fn compress_asset(path: &Path, output: &Path) {
+    let source = fs::read(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    let packed = zstd::bulk::compress(&source, 15).expect("compress embedded asset");
+    write_if_changed(output, &packed);
+}
+
 fn content_hash(bytes: &[u8]) -> u64 {
     let mut hasher = DefaultHasher::new();
     bytes.hash(&mut hasher);
@@ -257,6 +238,10 @@ fn generate_embedded_assets_rs(options: EmbeddedAssetsOptions<'_>) -> BundleRepo
     let mut assets: Vec<(String, PathBuf)> = Vec::new();
     collect_assets_recursive(assets_root, assets_root, &mut assets);
 
+    // Windows already embeds the multi-resolution ICO as a native resource.
+    if virtual_prefix == "icons" && env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        assets.retain(|(path, _)| path != "icon.ico");
+    }
     assets.sort_by(|left, right| left.0.cmp(&right.0));
 
     struct UniqueAsset {
@@ -398,85 +383,6 @@ fn generate_asset_bundles_rs() -> (BundleReport, BundleReport) {
     (images, icons)
 }
 
-fn generate_embedded_bloader() -> u64 {
-    let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
-    let source_path = manifest_dir.join("assets").join("bin").join("BLoader.dll");
-    let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
-    let compressed_path = out_dir.join("BLoader.dll.zst");
-
-    println!("cargo:rerun-if-changed={}", source_path.display());
-    let source = fs::read(&source_path)
-        .unwrap_or_else(|error| panic!("failed to read {}: {error}", source_path.display()));
-    let file = PeFile::from_bytes(&source)
-        .unwrap_or_else(|error| panic!("failed to parse {} as PE: {error}", source_path.display()));
-    let resources = file.resources().unwrap_or_else(|error| {
-        panic!(
-            "failed to read resources from {}: {error}",
-            source_path.display()
-        )
-    });
-    let version_info = resources.version_info().unwrap_or_else(|error| {
-        panic!(
-            "failed to read version info from {}: {error}",
-            source_path.display()
-        )
-    });
-    let fixed = version_info
-        .fixed()
-        .unwrap_or_else(|| panic!("missing fixed version info in {}", source_path.display()));
-    // SAFETY: pelite returns a valid VS_FIXEDFILEINFO-compatible resource blob.
-    let info = unsafe { &*(fixed as *const _ as *const VsFixedFileInfoWin32) };
-    let version = [
-        ((info.dwFileVersionMS >> 16) & 0xFFFF) as u64,
-        (info.dwFileVersionMS & 0xFFFF) as u64,
-        ((info.dwFileVersionLS >> 16) & 0xFFFF) as u64,
-        (info.dwFileVersionLS & 0xFFFF) as u64,
-    ];
-    let version_string = version
-        .iter()
-        .map(u64::to_string)
-        .collect::<Vec<_>>()
-        .join(".");
-    println!("cargo:rustc-env=BMCBL_BLOADER_VERSION={version_string}");
-
-    let compressed = zstd::stream::encode_all(source.as_slice(), 19)
-        .unwrap_or_else(|error| panic!("failed to compress {}: {error}", source_path.display()));
-    let compressed_len = compressed.len() as u64;
-    fs::write(&compressed_path, compressed).unwrap_or_else(|error| {
-        panic!(
-            "failed to write embedded BLoader payload {}: {error}",
-            compressed_path.display()
-        )
-    });
-    compressed_len
-}
-
-fn generate_embedded_bloader_crash_logger() -> u64 {
-    let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
-    let source_path = manifest_dir
-        .join("assets")
-        .join("bin")
-        .join("BLoaderCrashLogger.exe");
-    let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
-    let compressed_path = out_dir.join("BLoaderCrashLogger.exe.zst");
-
-    println!("cargo:rerun-if-changed={}", source_path.display());
-    let source = fs::read(&source_path).unwrap_or_else(|error| {
-        panic!("failed to read {}: {error}", source_path.display())
-    });
-    let compressed = zstd::stream::encode_all(source.as_slice(), 19).unwrap_or_else(|error| {
-        panic!("failed to compress {}: {error}", source_path.display())
-    });
-    let compressed_len = compressed.len() as u64;
-    fs::write(&compressed_path, compressed).unwrap_or_else(|error| {
-        panic!(
-            "failed to write embedded BLoader crash logger payload {}: {error}",
-            compressed_path.display()
-        )
-    });
-    compressed_len
-}
-
 fn file_bytes(path: &Path) -> u64 {
     fs::metadata(path)
         .map(|metadata| metadata.len())
@@ -512,7 +418,6 @@ struct ResourceSizeReport<'a> {
     manifest_dir: &'a Path,
     images: &'a BundleReport,
     icons: &'a BundleReport,
-    bloader_embedded: u64,
 }
 
 fn write_resource_size_report(report: ResourceSizeReport<'_>) {
@@ -521,12 +426,9 @@ fn write_resource_size_report(report: ResourceSizeReport<'_>) {
         manifest_dir,
         images,
         icons,
-        bloader_embedded,
     } = report;
     let (locale_source_files, locale_source_bytes) = locale_source_stats(manifest_dir);
-    let locales_embedded = file_bytes(&out_dir.join("locales.bin"));
-    let bloader_source_bytes =
-        file_bytes(&manifest_dir.join("assets").join("bin").join("BLoader.dll"));
+    let locales_embedded = file_bytes(&out_dir.join("locales.bin.zst"));
     let images_dedup_saved = images
         .source_bytes
         .saturating_sub(images.unique_source_bytes);
@@ -537,17 +439,14 @@ fn write_resource_size_report(report: ResourceSizeReport<'_>) {
     let icons_optimized_saved = icons
         .unique_source_bytes
         .saturating_sub(icons.embedded_bytes);
-    let bloader_compressed_saved = bloader_source_bytes.saturating_sub(bloader_embedded);
     let source_total = images
         .source_bytes
         .saturating_add(icons.source_bytes)
-        .saturating_add(locale_source_bytes)
-        .saturating_add(bloader_source_bytes);
+        .saturating_add(locale_source_bytes);
     let embedded_total = images
         .embedded_bytes
         .saturating_add(icons.embedded_bytes)
-        .saturating_add(locales_embedded)
-        .saturating_add(bloader_embedded);
+        .saturating_add(locales_embedded);
 
     let report = serde_json::json!({
         "profile": env::var("PROFILE").unwrap_or_default(),
@@ -579,16 +478,17 @@ fn write_resource_size_report(report: ResourceSizeReport<'_>) {
             "embedded_bytes": locales_embedded,
         },
         "bloader": {
-            "source_bytes": bloader_source_bytes,
-            "embedded_bytes": bloader_embedded,
-            "compressed_saved_bytes": bloader_compressed_saved,
+            "delivery": "remote",
+            "source_bytes": 0,
+            "embedded_bytes": 0,
+            "compressed_saved_bytes": 0,
         },
         "totals": {
             "source_bytes": source_total,
             "embedded_bytes": embedded_total,
             "deduplicated_saved_bytes": images_dedup_saved.saturating_add(icons_dedup_saved),
             "optimized_saved_bytes": images_optimized_saved.saturating_add(icons_optimized_saved),
-            "bloader_compressed_saved_bytes": bloader_compressed_saved,
+            "bloader_compressed_saved_bytes": 0,
         },
         "final_exe_bytes": null,
         "final_exe_note": "Measured after link by scripts/size-report.ps1."
@@ -602,7 +502,7 @@ fn write_resource_size_report(report: ResourceSizeReport<'_>) {
          images: {} files -> {} unique, {} -> {} bytes (dedupe {}, optimize {})\n\
          icons: {} files -> {} unique, {} -> {} bytes (dedupe {}, optimize {})\n\
          locales: {} files, {} -> {} bytes\n\
-         bloader: {} -> {} bytes (compressed {})\n\
+         bloader: remote (0 embedded bytes)\n\
          total: {} -> {} embedded bytes\n\
          final EXE: measured after link by scripts/size-report.ps1\n",
         env::var("PROFILE").unwrap_or_default(),
@@ -621,9 +521,6 @@ fn write_resource_size_report(report: ResourceSizeReport<'_>) {
         locale_source_files,
         locale_source_bytes,
         locales_embedded,
-        bloader_source_bytes,
-        bloader_embedded,
-        bloader_compressed_saved,
         source_total,
         embedded_total,
     );
@@ -1099,12 +996,17 @@ fn main() {
 
     let (image_report, icon_report) = generate_asset_bundles_rs();
     build::entity_avatar::generate();
-    let bloader_embedded = generate_embedded_bloader();
-    let _bloader_crash_logger_embedded = generate_embedded_bloader_crash_logger();
 
     generate_dependency_metadata_rs();
 
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    println!("cargo:rerun-if-changed=assets/artwork/welcome");
+    for name in ["zh-cn", "zh-tw", "en"] {
+        compress_asset(
+            &PathBuf::from(format!("assets/artwork/welcome/{name}.svg")),
+            &out_dir.join(format!("{name}.svg.zst")),
+        );
+    }
     let catalog_root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap())
         .join("crates/bedrock-world/data/block-catalog");
     let mut catalog = format!("pub const INDEX: &str = include_str!({:?});\n",
@@ -1118,8 +1020,13 @@ fn main() {
         files.sort();
         catalog.push_str(&format!("pub const {name}: &[(&str, &[u8])] = &[\n"));
         for file in files {
+            let mut payload = file.clone();
+            if folder == "manifests" {
+                payload = out_dir.join(file.file_name().unwrap()).with_extension("bin.zst");
+                compress_asset(&file, &payload);
+            }
             catalog.push_str(&format!("({:?}, include_bytes!({:?})),\n",
-                file.file_stem().unwrap().to_str().unwrap(), file));
+                file.file_stem().unwrap().to_str().unwrap(), payload));
         }
         catalog.push_str("];\n");
     }
@@ -1129,8 +1036,10 @@ fn main() {
 
     let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let target_os = env::var("CARGO_CFG_TARGET_OS").expect("Cargo target OS");
-    build::locales::generate(&manifest_dir, &out_dir, &target_os)
+    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").expect("Cargo target architecture");
+    build::locales::generate(&manifest_dir, &out_dir, &target_os, &target_arch)
         .expect("failed to pack embedded language files");
+    compress_asset(&out_dir.join("locales.bin"), &out_dir.join("locales.bin.zst"));
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
         build::linux_desktop::generate(&manifest_dir, &out_dir)
             .expect("failed to compile Linux desktop icons");
@@ -1140,7 +1049,6 @@ fn main() {
         manifest_dir: &manifest_dir,
         images: &image_report,
         icons: &icon_report,
-        bloader_embedded,
     });
     let key_dir = manifest_dir
         .join("src")

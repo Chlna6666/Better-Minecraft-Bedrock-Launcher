@@ -67,6 +67,7 @@ pub enum GameDialogKind {
 
 #[derive(Clone, Debug)]
 pub struct GameDialogState {
+    pub architecture: crate::core::minecraft::package_architecture::PackageArchitecture,
     pub kind: GameDialogKind,
     pub version: SharedString,
     pub package_id: SharedString,
@@ -84,7 +85,7 @@ impl GameDialogState {
         &self,
         support: &crate::core::levilamina::support::Database,
     ) -> Vec<String> {
-        if self.is_gdk {
+        if self.architecture == crate::core::minecraft::package_architecture::PackageArchitecture::X64 && self.is_gdk {
             support.loader_versions(self.version.as_ref())
         } else {
             Vec::new()
@@ -108,6 +109,7 @@ pub struct GameDialogCdnResult {
 
 #[derive(Clone, Debug)]
 pub struct DownloadRemoteVersion {
+    pub architecture: crate::core::minecraft::package_architecture::PackageArchitecture,
     pub version: SharedString,
     pub package_id: SharedString,
     pub version_type: i32,
@@ -715,6 +717,7 @@ mod tests {
     fn cached_game_versions_do_not_force_route_release() {
         let mut state = DownloadPageState::default();
         state.versions.push(DownloadRemoteVersion {
+            architecture: Default::default(),
             version: SharedString::from("1.21.0"),
             package_id: SharedString::from("package"),
             version_type: 0,

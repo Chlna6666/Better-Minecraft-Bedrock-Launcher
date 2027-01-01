@@ -248,7 +248,7 @@ impl RenderOnce for GameInstallExample {
         use crate::ui::components::game_install as view;
         let Self { colors: c, choice, step, handle } = self;
         let has_data = cfg!(windows);
-        let layout = view::Layout::new(window.viewport_size(), true, false, has_data);
+        let layout = view::Layout::new(window.viewport_size(), true, has_data);
         let scroll_state = window.use_keyed_state("preview-version-install-scroll", cx, |_, _| ScrollHandle::new());
         let scroll = scroll_state.read(cx).clone();
         let location = step & 1;
@@ -257,9 +257,9 @@ impl RenderOnce for GameInstallExample {
         let expanded = step & 128 != 0;
         let (version, size) = if step & 16 == 0 { ("1.21.132", "1.24 GB") }
             else { ("1.21.130", "1.18 GB") };
-        let summary = layout.summary(
-            &c, "images/minecraft/Release.png", format!("Minecraft {version}").into(),
-            format!("{} · GDK · {size}", t!("Catalog.channel_release")).into(),
+        let summary = layout.heading(
+            &c, img("images/minecraft/Release.png").size(px(42.)).rounded(px(12.)), t!("TopNav.install_game_version"),
+            format!("Minecraft {version} · {} · GDK · {size}", t!("Catalog.channel_release")).into(),
         );
         let vertical = |label: SharedString, control: Dropdown| {
             v_stack().gap(px(6.)).min_w(px(0.))
@@ -289,9 +289,9 @@ impl RenderOnce for GameInstallExample {
         let (host, speed) = nodes[selected];
         let reveal = scroll.clone();
         let body = v_stack().flex_none().gap(px(10.))
-            .child(view::options(&c)
+            .child(v_stack().gap(px(10.))
                 .child(view::option_row(&c, t!("DownloadPage.install_instance_label"), SampleName(version, layout.control_width), true))
-                .child(layout.form_locations(&c, install, path, data))
+                .child(layout.form_locations(install, path, data))
                 .child(view::option_row(&c, t!("DownloadPage.install_loader_section"), fixture_picker(
                     "preview-install-loader", layout.control_width,
                     vec![t!("DownloadPage.install_vanilla_loader"), "LeviLamina 1.7.0".into(), "LeviLamina 1.6.2".into()],
@@ -302,15 +302,13 @@ impl RenderOnce for GameInstallExample {
                         move |cx| open(choice, step ^ 8, cx)), false)))
             .child(v_stack().gap(px(6.))
                 .child(h_stack().items_center().gap(px(10.)).min_w(px(0.))
-                    .child(view::cdn_disclosure(&c, "preview-install-cdn-expand", expanded)
+                    .child(view::cdn_disclosure(&c, format!("{host} · {speed}").into())
                         .on_click(move |event, _, cx| {
                             if event.standard_click() {
-                                view::reveal_nodes(&reveal, !expanded);
+                                reveal.set_offset(point(px(0.), px(0.)));
                                 open(choice, step ^ 128, cx);
                             }
                         }))
-                    .child(div().flex_1().min_w(px(0.)).truncate().text_right().text_size(px(12.))
-                        .text_color(c.text_secondary).child(format!("{host} · {speed}")))
                     .when(expanded, |bar| bar.child(
                         ghost_button(&c, "preview-install-cdn-retest", t!("DownloadPage.cdn_retest"))
                             .h(px(30.)).on_click(|_, _, cx| notify(cx)))))

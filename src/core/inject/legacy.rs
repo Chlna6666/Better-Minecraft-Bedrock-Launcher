@@ -10,8 +10,6 @@ use std::ffi::{OsStr, OsString, c_void};
 use std::mem;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::path::Path;
-use std::process::Command;
 use std::ptr;
 use std::sync::{
     Arc, Mutex, OnceLock,
@@ -20,19 +18,11 @@ use std::sync::{
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::CloseHandle;
-use windows::Win32::System::Diagnostics::Debug::{
-    CONTEXT, CONTEXT_FLAGS, GetThreadContext, SetThreadContext, WriteProcessMemory,
-};
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-use windows::Win32::System::Memory::{
-    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAllocEx, VirtualFreeEx,
-};
 use windows::Win32::System::Threading::{
     CREATE_NEW_CONSOLE, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
-    CreateRemoteThread, INFINITE, PROCESS_INFORMATION, ResumeThread, STARTUPINFOW,
-    TerminateProcess, WaitForSingleObject,
+    PROCESS_INFORMATION, ResumeThread, STARTUPINFOW, TerminateProcess,
 };
-use windows::core::{PCSTR, PWSTR};
+use windows::core::PWSTR;
 
 pub type InjectProgressCb = Arc<dyn Fn(String) + Send + Sync>;
 
@@ -254,25 +244,6 @@ fn build_child_environment(terminal_host_pid: Option<u32>) -> Option<Vec<u16>> {
     Some(block)
 }
 
-pub fn grant_all_application_packages_access(path: &Path) -> anyhow::Result<()> {
-    let output = Command::new("icacls")
-        .arg(path)
-        .arg("/grant")
-        .arg("*S-1-15-2-1:(OI)(CI)M")
-        .arg("/grant")
-        .arg("*S-1-5-32-545:(OI)(CI)F")
-        .arg("/T")
-        .arg("/Q")
-        .output()
-        .map_err(|error| anyhow::Error::msg(format!("Failed to execute icacls: {error}")))?;
-
-    if !output.status.success() {
-        let error = String::from_utf8_lossy(&output.stderr);
-        eprintln!("Warning: icacls warning for {:?}: {}", path, error);
-    }
-    Ok(())
-}
-
 pub async fn launch_win32(
     exe_path: &str,
     args: Option<&str>,
@@ -282,6 +253,12 @@ pub async fn launch_win32(
     enable_console: bool,
     on_progress: Option<InjectProgressCb>,
 ) -> Result<u32> {
+    // All current Win32 call sites use an already prepared static import
+    // (or no loader). Do not reintroduce dormant x64 shellcode/thread-context
+    // injection, which is not valid for Windows on ARM.
+    if !dll_paths.is_empty() {
+        return Err(anyhow!("Startup DLL shellcode injection is not supported; use the verified static import path."));
+    }
     let exe_path_owned = exe_path.to_string();
     let args_owned = args.map(ToOwned::to_owned);
     let callback = on_progress.clone();
@@ -379,86 +356,12 @@ pub async fn launch_win32(
                 log(&format!("Virtual Mod session unavailable; game continues: {error}"));
             }
 
-            if !dll_paths.is_empty() {
-                let kernel = GetModuleHandleW(windows::core::w!("kernel32.dll"))?;
-                let load_library = GetProcAddress(kernel, PCSTR(b"LoadLibraryW\0".as_ptr()))
-                    .ok_or_else(|| anyhow!("LoadLibraryW not found"))?
-                    as u64;
-
-                let mut path_addresses = Vec::new();
-                for path in &dll_paths {
-                    let wide_path: Vec<u16> =
-                        OsStr::new(path).encode_wide().chain(Some(0)).collect();
-                    let length = wide_path.len() * 2;
-                    let remote = VirtualAllocEx(
-                        process,
-                        None,
-                        length,
-                        MEM_COMMIT | MEM_RESERVE,
-                        PAGE_EXECUTE_READWRITE,
-                    );
-                    if !remote.is_null() {
-                        WriteProcessMemory(
-                            process,
-                            remote,
-                            wide_path.as_ptr().cast(),
-                            length,
-                            None,
-                        )?;
-                        path_addresses.push(remote as u64);
-                        log(&format!("注入准备: {path}"));
-                    }
-                }
-
-                let mut context: CONTEXT = mem::zeroed();
-                context.ContextFlags = CONTEXT_FLAGS(0x100001);
-                GetThreadContext(main_thread, &mut context)?;
-
-                let mut shellcode = Vec::new();
-                shellcode.extend_from_slice(&[
-                    0x48, 0x83, 0xEC, 0x28, 0x50, 0x53, 0x51, 0x52, 0x41, 0x50, 0x41, 0x51, 0x41,
-                    0x52, 0x41, 0x53,
-                ]);
-                for address in path_addresses {
-                    shellcode.extend_from_slice(&[0x48, 0xB9]);
-                    shellcode.extend_from_slice(&address.to_le_bytes());
-                    shellcode.extend_from_slice(&[0x48, 0xB8]);
-                    shellcode.extend_from_slice(&load_library.to_le_bytes());
-                    shellcode.extend_from_slice(&[0xFF, 0xD0]);
-                }
-                shellcode.extend_from_slice(&[
-                    0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58, 0x5A, 0x59, 0x5B, 0x58, 0x48,
-                    0x83, 0xC4, 0x28,
-                ]);
-                shellcode.extend_from_slice(&[0x48, 0xB8]);
-                shellcode.extend_from_slice(&context.Rip.to_le_bytes());
-                shellcode.extend_from_slice(&[0xFF, 0xE0]);
-
-                let shellcode_memory = VirtualAllocEx(
-                    process,
-                    None,
-                    shellcode.len(),
-                    MEM_COMMIT | MEM_RESERVE,
-                    PAGE_EXECUTE_READWRITE,
-                );
-                if shellcode_memory.is_null() {
-                    let _ = TerminateProcess(process, 1);
-                    let _ = CloseHandle(process);
-                    let _ = CloseHandle(main_thread);
-                    return Err(anyhow!("VirtualAllocEx failed for startup shellcode"));
-                }
-                WriteProcessMemory(
-                    process,
-                    shellcode_memory,
-                    shellcode.as_ptr().cast(),
-                    shellcode.len(),
-                    None,
-                )?;
-                context.Rip = shellcode_memory as u64;
-                SetThreadContext(main_thread, &context)?;
+            if ResumeThread(main_thread) == u32::MAX {
+                let _ = TerminateProcess(process, 1);
+                let _ = CloseHandle(process);
+                let _ = CloseHandle(main_thread);
+                return Err(anyhow!("ResumeThread failed"));
             }
-
-            ResumeThread(main_thread);
 
             if let Some(pending_xuser) = pending_xuser
                 && let Err(error) = pending_xuser.serve()
@@ -654,117 +557,4 @@ fn now_epoch() -> u64 {
 
 fn wide(value: &str) -> Vec<u16> {
     OsStr::new(value).encode_wide().chain(Some(0)).collect()
-}
-
-pub async fn inject_existing_process(
-    pid: u32,
-    dll_path: String,
-    on_progress: Option<InjectProgressCb>,
-    skip_acl: bool,
-    enable_console: bool,
-) -> Result<()> {
-    let callback = on_progress.clone();
-
-    crate::tasks::runtime::blocking::run_io(move || -> Result<()> {
-        unsafe {
-            let log = |message: &str| {
-                if let Some(callback) = &callback {
-                    callback(message.to_string());
-                }
-            };
-
-            if !skip_acl {
-                let path = Path::new(&dll_path);
-                let _ = grant_all_application_packages_access(path);
-            }
-
-            let process = windows::Win32::System::Threading::OpenProcess(
-                windows::Win32::System::Threading::PROCESS_ALL_ACCESS,
-                false,
-                pid,
-            )
-            .map_err(|error| anyhow!("OpenProcess failed: {error:?}"))?;
-
-            if enable_console {
-                let kernel = GetModuleHandleW(windows::core::w!("kernel32.dll"))?;
-
-                if let Some(free_console) = GetProcAddress(kernel, PCSTR(b"FreeConsole\0".as_ptr()))
-                {
-                    if let Ok(remote_thread) = CreateRemoteThread(
-                        process,
-                        None,
-                        0,
-                        Some(mem::transmute(free_console)),
-                        None,
-                        0,
-                        None,
-                    ) {
-                        WaitForSingleObject(remote_thread, 1000);
-                        let _ = CloseHandle(remote_thread);
-                    }
-                }
-
-                if let Some(alloc_console) =
-                    GetProcAddress(kernel, PCSTR(b"AllocConsole\0".as_ptr()))
-                {
-                    if let Ok(remote_thread) = CreateRemoteThread(
-                        process,
-                        None,
-                        0,
-                        Some(mem::transmute(alloc_console)),
-                        None,
-                        0,
-                        None,
-                    ) {
-                        WaitForSingleObject(remote_thread, INFINITE);
-                        let _ = CloseHandle(remote_thread);
-                    }
-                }
-            }
-
-            let wide_path: Vec<u16> = OsStr::new(&dll_path).encode_wide().chain(Some(0)).collect();
-            let length = wide_path.len() * 2;
-            let remote_memory = VirtualAllocEx(
-                process,
-                None,
-                length,
-                MEM_COMMIT | MEM_RESERVE,
-                PAGE_EXECUTE_READWRITE,
-            );
-            if remote_memory.is_null() {
-                let _ = CloseHandle(process);
-                return Err(anyhow!("VirtualAllocEx failed"));
-            }
-            WriteProcessMemory(
-                process,
-                remote_memory,
-                wide_path.as_ptr().cast(),
-                length,
-                None,
-            )?;
-
-            let kernel = GetModuleHandleW(windows::core::w!("kernel32.dll"))?;
-            let load_library = GetProcAddress(kernel, PCSTR(b"LoadLibraryW\0".as_ptr()))
-                .ok_or_else(|| anyhow!("LoadLibraryW not found"))?;
-            let remote_thread = CreateRemoteThread(
-                process,
-                None,
-                0,
-                Some(mem::transmute(load_library)),
-                Some(remote_memory),
-                0,
-                None,
-            )
-            .map_err(|error| anyhow!("CreateRemoteThread failed: {error:?}"))?;
-
-            WaitForSingleObject(remote_thread, INFINITE);
-            let _ = VirtualFreeEx(process, remote_memory, 0, MEM_RELEASE);
-            let _ = CloseHandle(remote_thread);
-            let _ = CloseHandle(process);
-            log(&format!("注入完成: {dll_path}"));
-            Ok(())
-        }
-    })
-    .await
-    .map_err(anyhow::Error::msg)?
 }

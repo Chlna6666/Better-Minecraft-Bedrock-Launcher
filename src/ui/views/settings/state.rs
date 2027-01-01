@@ -121,6 +121,8 @@ pub struct SettingsPageState {
     pub error_report_sentry_auto: bool,
     pub update_channel_nightly: bool,
     pub auto_check_updates: bool,
+    pub bloader_auto_update: bool,
+    pub(crate) bloader_auto_update_saving: bool,
     pub log_retention_days: u32,
     pub log_active_file_size_mb: u32,
     pub log_max_archive_files: u32,
@@ -324,6 +326,8 @@ impl SettingsPageState {
             error_report_sentry_auto: false,
             update_channel_nightly: false,
             auto_check_updates: false,
+            bloader_auto_update: true,
+            bloader_auto_update_saving: crate::ui::views::settings::bloader_preference::pending(),
             log_retention_days: 7,
             log_active_file_size_mb: 16,
             log_max_archive_files: 64,
@@ -483,6 +487,7 @@ impl SettingsPageState {
             crate::config::settings::UpdateChannel::Nightly
         );
         self.auto_check_updates = config.launcher.auto_check_updates;
+        self.bloader_auto_update = config.launcher.bloader_auto_update;
         let log_management = config.launcher.log_management.normalized();
         self.log_retention_days = log_management.retention_days;
         self.log_active_file_size_mb = log_management.active_file_size_mb;
@@ -781,6 +786,7 @@ mod tests {
         );
         assert_eq!(state.modify_appx_manifest, config.game.modify_appx_manifest);
         assert_eq!(state.auto_check_updates, config.launcher.auto_check_updates);
+        assert_eq!(state.bloader_auto_update, config.launcher.bloader_auto_update);
         assert_eq!(state.theme_color.as_ref(), config.custom_style.theme_color);
         assert_eq!(
             state.background_option.as_ref(),

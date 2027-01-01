@@ -741,9 +741,36 @@ impl MainWindowView {
             last_auth_blocked: None,
             last_handled_game_launch: None,
             game_diagnostics_listener_installed: false,
+            #[cfg(any(windows, target_os = "linux"))]
+            bloader_update_offers: Vec::new(),
+            #[cfg(any(windows, target_os = "linux"))]
+            _bloader_update_listener: None,
             easter_egg: easter_egg::EasterEggState::default(),
         };
 
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            use crate::core::minecraft::launcher::bloader;
+            let mut receiver = bloader::subscribe_updates();
+            this.bloader_update_offers = bloader::pending_updates();
+            this._bloader_update_listener = Some(cx.spawn(async move |handle, cx| {
+                loop {
+                    match receiver.recv().await {
+                        Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                    let offers = bloader::pending_updates();
+                    if handle.update(cx, |this, cx| {
+                        if this.bloader_update_offers != offers {
+                            this.bloader_update_offers = offers;
+                            cx.notify();
+                        }
+                    }).is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
         this.install_reactors(cx);
         this.install_window_observers(window, cx);
         let _ = this.ensure_download_prefs_loaded(cx);

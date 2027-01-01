@@ -19,6 +19,23 @@ mod connectivity;
 mod download;
 pub(super) mod logs;
 
+fn bloader_auto_update_row(colors: &ThemeColors, state: &SettingsPageState) -> impl IntoElement {
+    super::common::inline_card(colors, "settings-bloader-autoupdate")
+        .child(super::common::card_text(
+            colors,
+            t!("LauncherSettings.bloader_auto_update"),
+            t!("LauncherSettings.bloader_auto_update_desc"),
+        ))
+        .child(div().flex_shrink_0().pt(px(4.))
+            .opacity(if state.bloader_auto_update_saving { 0.55 } else { 1.0 })
+            .child(ToggleSwitch::new(
+                "settings-bloader-autoupdate-toggle",
+                colors,
+                state.bloader_auto_update,
+                |cx| crate::ui::views::settings::bloader_preference::toggle(cx, true),
+            )))
+}
+
 pub(super) fn render_launcher_tab(
     colors: &ThemeColors,
     i18n: &I18n,
@@ -88,6 +105,19 @@ pub(super) fn render_launcher_tab(
             state.launcher_connectivity_running,
         ))
         .child(auto_update_group(colors, i18n, state))
+        .child(bloader_auto_update_row(colors, state))
+        .child(
+            card(colors, "settings-bloader-check-updates")
+                .child(sub_row(
+                    colors,
+                    t!("LauncherSettings.bloader_check_updates"),
+                    action_button(colors, t!("LauncherSettings.bloader_check_now"), true)
+                        .on_mouse_down(MouseButton::Left, |_event, _, cx| {
+                            let versions = cx.global::<crate::ui::state::local_versions::LocalVersionsState>().versions.clone();
+                            crate::core::minecraft::launcher::bloader_checks::schedule_manual(versions);
+                        }),
+                )),
+        )
         .child(download::render_download_settings(colors, i18n, state))
 }
 

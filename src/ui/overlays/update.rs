@@ -1,32 +1,22 @@
 use crate::tasks::TaskStage;
 use crate::tasks::task_manager::{self, TaskSnapshot};
 use crate::ui::animation::repeating_linear_motion;
-use crate::ui::components::adaptive::{ModalSpec, WindowMetrics, modal_size};
-use crate::ui::components::markdown::{
-    Document, Item, render_list,
+use crate::ui::components::markdown::{Document, Item, render_item, render_list};
+use crate::ui::components::{
+    button, dialog, modal, progress, scroll::ScrollableElement, tooltip::Tooltip,
 };
-use crate::ui::components::modal;
 use crate::ui::state::i18n::I18n;
 use crate::ui::state::update::UpdateState;
 use crate::ui::theme::ThemeColors;
 use crate::utils::format_bytes::{format, per_second};
 use crate::utils::updater::ReleaseSummary;
-use gpui::AnimationExt;
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const UPDATE_MODAL_MARGIN_PX: f32 = 40.0;
-const UPDATE_MODAL_MIN_WIDTH_PX: f32 = 340.0;
-const UPDATE_MODAL_MAX_WIDTH_PX: f32 = 472.0;
-const UPDATE_MODAL_MIN_HEIGHT_PX: f32 = 300.0;
-const UPDATE_INFO_MAX_HEIGHT_PX: f32 = 560.0;
-const UPDATE_DOWNLOAD_MAX_HEIGHT_PX: f32 = 240.0;
-const UPDATE_DOWNLOAD_ERROR_MAX_HEIGHT_PX: f32 = 280.0;
-const UPDATE_INFO_FIXED_CHROME_PX: f32 = 180.0;
-const UPDATE_CHANGELOG_MIN_SCROLL_PX: f32 = 120.0;
-const UPDATE_CHANGELOG_MAX_SCROLL_PX: f32 = 340.0;
+const UPDATE_MODAL_MAX_WIDTH_PX: f32 = 472.;
+const UPDATE_INFO_MAX_HEIGHT_PX: f32 = 560.;
 
 pub struct UpdateMarkdownView {
     release_tag: String,
@@ -105,7 +95,7 @@ impl Render for UpdateMarkdownView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         if self.items.is_empty() {
             return div()
-                .size_full()
+                .py(px(16.))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -115,43 +105,51 @@ impl Render for UpdateMarkdownView {
                 .into_any_element();
         }
 
-        let items = self.items.clone();
-        let document = self.document.clone();
-        let colors = self.colors;
-        let is_dark = self.dark;
-
-        render_list(document, items, self.list_state.clone(), colors, is_dark)
+        // Short notes can size the sheet naturally. Keep large releases virtualized.
+        if self.items.len() <= 16 {
+            return v_stack()
+                .id("update-notes")
+                .min_h(px(0.))
+                .flex_shrink()
+                .overflow_y_scrollbar()
+                .scrollbar_width(px(5.))
+                .children(self.items.iter().enumerate().map(|(index, item)| {
+                    div()
+                        .id(("update-note", index))
+                        .flex_none()
+                        .child(render_item(&self.document, *item, &self.colors, self.dark))
+                }))
+                .into_any_element();
+        }
+        div()
+            .h(px(UPDATE_INFO_MAX_HEIGHT_PX))
+            .min_h(px(0.))
+            .flex_shrink()
+            .child(render_list(
+                self.document.clone(),
+                self.items.clone(),
+                self.list_state.clone(),
+                self.colors,
+                self.dark,
+            ))
             .into_any_element()
     }
 }
 
-fn render_markdown_view(view: Entity<UpdateMarkdownView>) -> AnyElement {
-    view.into_any_element()
-}
-
-fn format_date(iso: Option<String>, _i18n: &I18n) -> SharedString {
-    let Some(s) = iso else {
+fn format_date(iso: Option<&str>) -> SharedString {
+    use chrono::Datelike;
+    let Some(date) = iso
+        .and_then(|s| s.get(..10))
+        .and_then(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+    else {
         return t!("UpdateModal.date.unknown");
     };
-    let d = if s.len() >= 10 { &s[0..10] } else { s.as_str() };
-    let mut it = d.split('-');
-    let y = it.next().unwrap_or(d);
-    let m = it.next().unwrap_or("");
-    let dd = it.next().unwrap_or("");
-    if !m.is_empty() && !dd.is_empty() {
-        let month = m.trim_start_matches('0');
-        let day = dd.trim_start_matches('0');
-        t!("UpdateModal.date.full", month = y, day = month, year = day)
-    } else {
-        SharedString::from(d.to_string())
-    }
-}
-
-fn with_alpha(color: Hsla, alpha: f32) -> Hsla {
-    Hsla {
-        a: alpha.clamp(0.0, 1.0),
-        ..color
-    }
+    t!(
+        "UpdateModal.date.full",
+        year = date.year(),
+        month = date.month(),
+        day = date.day()
+    )
 }
 
 pub(crate) fn dismiss_if_idle(cx: &mut App) {
@@ -176,216 +174,51 @@ pub fn render_modal(
     theme_factor: f32,
     modal_duration: std::time::Duration,
     accent_override: Option<Hsla>,
-    i18n: &I18n,
+    _i18n: &I18n,
 ) -> impl IntoElement + use<> {
     let tag = release.tag.clone();
     let title = release
         .name
         .clone()
         .unwrap_or_else(|| t!("UpdateModal.default_title", tag = &tag).to_string());
-    let date = format_date(release.published_at.clone(), i18n);
-    let size = release
-        .asset_size
-        .map(format)
-        .unwrap_or_else(|| t!("UpdateModal.size.unknown").to_string());
     let colors = crate::ui::theme::ThemeColors::new(theme_factor, accent_override);
-    let panel_edge_color = if theme_factor > 0.5 {
-        Hsla {
-            h: colors.bg.h,
-            s: colors.bg.s,
-            l: (colors.bg.l + 0.08).min(1.0),
-            a: 0.75,
-        }
+    let card_w = px(UPDATE_MODAL_MAX_WIDTH_PX).min((window_width - px(32.)).max(px(0.)));
+    let inset = if window_width <= px(760.) {
+        px(16.)
     } else {
-        colors.border
+        px(24.)
     };
+    let header = if downloading {
+        dialog::header(&colors, title, None::<SharedString>).px(inset)
+    } else {
+        dialog::title_bar(&colors, title, dismiss_if_idle).pl(inset)
+    };
+    let card = dialog::container(&colors, card_w)
+        .w(card_w)
+        .max_h((window_height * 0.90).min(px(UPDATE_INFO_MAX_HEIGHT_PX)))
+        .occlude()
+        .child(header.flex_none());
 
-    let (channel_label, channel_bg, channel_fg) = if release.prerelease {
-        (
-            t!("common.preview"),
-            colors.badge_beta_bg,
-            colors.badge_beta_text,
-        )
-    } else {
-        (
-            t!("common.release"),
-            colors.accent_wash,
-            colors.accent_text,
-        )
-    };
-
-    let window_metrics = WindowMetrics::new(window_width, window_height);
-    let max_height = if downloading {
-        if download_error.is_some() {
-            UPDATE_DOWNLOAD_ERROR_MAX_HEIGHT_PX
-        } else {
-            UPDATE_DOWNLOAD_MAX_HEIGHT_PX
-        }
-    } else {
-        UPDATE_INFO_MAX_HEIGHT_PX
-    };
-    let modal_size = modal_size(
-        window_metrics,
-        ModalSpec {
-            min_width: UPDATE_MODAL_MIN_WIDTH_PX,
-            max_width: UPDATE_MODAL_MAX_WIDTH_PX,
-            min_height: UPDATE_MODAL_MIN_HEIGHT_PX,
-            max_height,
-            margin: UPDATE_MODAL_MARGIN_PX,
-        },
-    );
-    let card_w = modal_size.width;
-    let available_card_h = modal_size.height;
-    let changelog_scroll_height = if downloading {
-        px(0.0)
-    } else {
-        let raw_height = ((available_card_h / px(1.0)) - UPDATE_INFO_FIXED_CHROME_PX).clamp(
-            UPDATE_CHANGELOG_MIN_SCROLL_PX,
-            UPDATE_CHANGELOG_MAX_SCROLL_PX,
-        );
-        px((raw_height / 24.0).floor() * 24.0)
-    };
-    let card_h = if downloading {
-        let target_h = if download_error.is_some() {
-            UPDATE_DOWNLOAD_ERROR_MAX_HEIGHT_PX
-        } else {
-            UPDATE_DOWNLOAD_MAX_HEIGHT_PX
-        };
-        px(target_h.min(available_card_h / px(1.0)))
-    } else {
-        px(
-            (UPDATE_INFO_FIXED_CHROME_PX + changelog_scroll_height / px(1.0))
-                .min(available_card_h / px(1.0))
-                .max(UPDATE_MODAL_MIN_HEIGHT_PX.min(available_card_h / px(1.0))),
-        )
-    };
-    let asset_url = release.asset_url.clone();
-    let asset_name = release.asset_name.clone();
-    let manual_url = release.release_url.clone();
-
-    // ========== Header 区域 ==========
-    let header = div()
-        .flex()
-        .items_start()
-        .justify_between()
-        .gap(px(12.))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(4.))
-                .flex_1()
-                .min_w(px(0.))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .text_size(px(18.))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(colors.text_primary)
-                                .child(title),
-                        )
-                        .child(
-                            div()
-                                .px(px(7.))
-                                .py(px(2.))
-                                .rounded(px(crate::ui::theme::tokens::radius::FULL))
-                                .bg(channel_bg)
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(channel_fg)
-                                .child(channel_label),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(colors.text_muted)
-                        .child(format!("{} · {}", date, size)),
-                ),
-        )
-        .child(
-            // 关闭按钮
-            div().id("update-close")
-                .bg(colors.surface)
-                .w(px(28.))
-                .h(px(28.))
-                .rounded_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_color(colors.text_muted)
-                .when(downloading, |this| {
-                    this.opacity(0.35).cursor(CursorStyle::OperationNotAllowed)
-                })
-                .when(!downloading, |this| {
-                    this.tab_index(0)
-                        .focus_visible(|style| style.bg(colors.surface_hover))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(colors.surface_hover).text_color(colors.text_primary))
-                        .on_click(|_, _window, cx| {
-                            let now = Instant::now();
-                            cx.update_global(|u: &mut UpdateState, _cx| {
-                                u.set_show_modal(false, now);
-                            });
-                        })
-                })
-                .child(
-                    svg()
-                        .path(lucide_gpui::icon!(x))
-                        .w(px(15.))
-                        .h(px(15.))
-                        .text_color(colors.text_muted),
-                ),
-        );
-
-    // ========== 下载状态 UI ==========
-    let downloading_body = {
-        let snap = snapshot.clone();
+    let card = if downloading {
+        let snap = snapshot.as_deref();
+        let is_extracting = snap.is_some_and(|task| task.stage == TaskStage::EXTRACTING);
         let percent = snap
-            .as_ref()
-            .and_then(|s| s.percent)
-            .unwrap_or(0.0)
-            .clamp(0.0, 100.0);
-        let pct_label = format!("{:.0}%", percent);
-        let is_extracting = snap
-            .as_ref()
-            .is_some_and(|snapshot| snapshot.stage == TaskStage::EXTRACTING);
-        let eta = snap
-            .as_ref()
-            .map(|s| s.eta.as_ref())
-            .filter(|eta| !eta.eq_ignore_ascii_case("unknown"))
-            .map(str::to_string)
-            .unwrap_or_else(|| "--:--".to_string());
-        let speed = snap.as_ref().map(|s| s.speed_bytes_per_sec).unwrap_or(0.0);
-        let done = snap.as_ref().map(|s| s.done).unwrap_or(0);
-        let snapshot_total = snap.as_ref().and_then(|s| s.total).unwrap_or(0);
-        let display_total = if snapshot_total == 0 {
-            release.asset_size.unwrap_or(0)
-        } else {
-            snapshot_total
-        };
-        let total_label = if display_total == 0 {
-            t!("UpdateModal.no_file").to_string()
-        } else {
-            format(display_total)
-        };
-        let is_indeterminate = snapshot_total == 0;
-        let progress_ratio = ((percent as f32) / 100.0).clamp(0.0, 1.0);
-        let progress_width = if progress_ratio > 0.0 {
-            progress_ratio.max(0.02)
-        } else {
-            0.0
-        };
+            .and_then(|task| {
+                task.percent.or_else(|| {
+                    task.total
+                        .filter(|n| *n > 0)
+                        .map(|n| task.done as f64 * 100. / n as f64)
+                })
+            })
+            .filter(|p| p.is_finite())
+            .map(|p| p.clamp(0., 100.));
+        let total = snap.and_then(|task| task.total).filter(|total| *total > 0);
         let (stage_title, stage_detail) = if is_extracting {
             (
                 t!("UpdateModal.summary.extracting_title"),
                 t!("UpdateModal.summary.extracting_detail", tag = &tag),
             )
-        } else if is_indeterminate {
+        } else if total.is_none() && percent.is_none() {
             (
                 t!("UpdateModal.summary.downloading_title"),
                 t!("UpdateModal.progress.connecting_source"),
@@ -397,28 +230,9 @@ pub fn render_modal(
             )
         };
 
-        let cancel_btn = div()
-            .id("update-cancel")
-            .tab_index(0)
-            .focus_visible(|style| style.underline())
-            .px(px(16.))
-            .py(px(7.))
-            .rounded(px(crate::ui::theme::tokens::radius::SM))
-            .cursor_pointer()
-            .text_size(px(13.))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(colors.text_secondary)
-            .bg(colors.surface)
-            .border_1()
-            .border_color(panel_edge_color)
-            .hover(|this| {
-                this.bg(with_alpha(colors.danger, 0.10))
-                    .text_color(colors.danger)
-                    .border_color(with_alpha(colors.danger, 0.25))
-            })
-            .active(|this| this.scale(crate::ui::theme::tokens::motion::PRESS_SCALE))
+        let cancel_btn = button::command(&colors, "update-cancel", false)
             .on_click({
-                let id = task_id.clone();
+                let id = task_id;
                 move |_, _window, cx| {
                     if let Some(id) = id.clone() {
                         if let Err(error) = crate::tasks::runtime::spawn_io(async move {
@@ -434,379 +248,281 @@ pub fn render_modal(
                     });
                 }
             })
-            .child(t!("UpdateModal.cancel_download"));
+            .child(if is_extracting {
+                t!("common.cancel")
+            } else {
+                t!("UpdateModal.cancel_download")
+            });
 
-        div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(14.))
-            .pt(px(4.))
-            .child(
-                // Phase row: icon + title + percent
+        let meter = if let Some(p) = percent {
+            progress::meter(&colors, p as f32 / 100., px(5.))
+        } else {
+            progress::track(&colors, px(5.)).relative().child(
                 div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.))
-                            .child(
-                                div()
-                                    .size(px(28.))
-                                    .rounded_full()
-                                    .bg(with_alpha(colors.accent, 0.12))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(
-                                        svg()
-                                            .path(if is_extracting {
-                                                lucide_gpui::icon!(package)
-                                            } else {
-                                                lucide_gpui::icon!(download)
-                                            })
-                                            .size(px(14.))
-                                            .text_color(colors.accent),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .child(
-                                        div()
-                                            .text_size(px(13.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(colors.text_primary)
-                                            .child(stage_title),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .text_color(colors.text_muted)
-                                            .child(stage_detail),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(15.))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(colors.accent)
-                            .child(pct_label),
-                    ),
-            )
-            .child(
-                // Progress Bar
-                div()
-                    .h(px(6.))
-                    .w_full()
+                    .absolute()
+                    .top(px(0.))
+                    .bottom(px(0.))
+                    .left(relative(-0.36))
+                    .w(relative(0.36))
                     .rounded_full()
-                    .bg(with_alpha(colors.accent, 0.12))
-                    .relative()
-                    .overflow_hidden()
-                    .child(if is_indeterminate {
+                    .bg(colors.progress_fill)
+                    .with_visual_animation(
+                        "update-download-indeterminate",
+                        repeating_linear_motion(Duration::from_millis(1200)).with_property(
+                            AnimationProperty::relative_translation(
+                                Point::default(),
+                                point(1.42 / 0.36, 0.),
+                            ),
+                        ),
+                    )
+                    .expect("animation declares presentation properties"),
+            )
+        };
+        let body = v_stack()
+            .px(inset)
+            .pb(px(16.))
+            .gap(px(10.))
+            .child(
+                h_stack()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
                         div()
-                            .absolute()
-                            .top(px(0.))
-                            .bottom(px(0.))
-                            .left(relative(-0.36))
-                            .w(relative(0.36))
-                            .rounded_full()
-                            .bg(colors.accent)
-                            .with_visual_animation(
-                                "update-download-indeterminate",
-                                repeating_linear_motion(Duration::from_millis(1200)).with_property(
-                                    AnimationProperty::relative_translation(
-                                        Point::default(),
-                                        point(1.42 / 0.36, 0.0),
-                                    ),
-                                ),
-                            )
-                            .expect("animation declares presentation properties")
-                            .into_any_element()
-                    } else {
-                        div()
-                            .relative()
-                            .h_full()
-                            .w(relative(progress_width))
-                            .rounded_full()
-                            .bg(colors.accent)
-                            .into_any_element()
+                            .min_w(px(0.))
+                            .flex_1()
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(stage_title),
+                    )
+                    .when_some(percent, |row, p| {
+                        row.child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(colors.text_secondary)
+                                .child(format!("{p:.0}%")),
+                        )
                     }),
             )
-            .child(
-                // Metrics row: Clean typographic metrics
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .text_size(px(12.))
-                    .text_color(colors.text_secondary)
-                    .child(div().child(format!("{} / {}", format(done), total_label)))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(12.))
-                            .child(
-                                div()
-                                    .text_color(colors.text_muted)
-                                    .child(per_second(speed)),
-                            )
-                            .child(div().text_color(colors.text_muted).child(format!(
-                                "{}: {}",
-                                t!("UpdateModal.progress.eta"),
-                                eta
-                            ))),
-                    ),
-            )
-            .children(download_error.clone().map(|e| {
-                div()
-                    .flex_none()
-                    .rounded(px(crate::ui::theme::tokens::radius::SM))
-                    .border_1()
-                    .border_color(with_alpha(colors.danger, 0.20))
-                    .bg(with_alpha(colors.danger, 0.08))
-                    .px(px(12.))
-                    .py(px(8.))
-                    .text_size(px(12.))
-                    .line_height(px(17.))
-                    .text_color(colors.danger)
-                    .whitespace_normal()
-                    .child(e)
-            }))
-            .child(div().flex().justify_end().pt(px(2.)).child(cancel_btn))
-    };
-
-    // ========== 更新日志 / 信息状态 UI ==========
-    let external = {
-        let mut el = div()
-            .id("update-external")
-            .flex()
-            .items_center()
-            .gap(px(5.))
-            .cursor_pointer()
-            .text_size(px(12.5))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(colors.accent)
-            .hover(|this| this.text_color(colors.accent_hover));
-        if let Some(url) = manual_url {
-            el = el.tab_index(0).focus_visible(|style| style.underline()).on_click(move |_, _window, cx| {
-                cx.open_url(&url);
-            });
-        } else {
-            el = el.opacity(0.6);
-        }
-        el.child(
-            svg()
-                .path(lucide_gpui::icon!(external_link))
-                .w(px(13.))
-                .h(px(13.))
-                .text_color(colors.accent),
-        )
-        .child(t!("UpdateModal.browser_download"))
-    };
-
-    let later = div()
-        .id("update-later")
-        .tab_index(0)
-        .focus_visible(|style| style.underline())
-        .px(px(16.))
-        .py(px(7.))
-        .rounded(px(crate::ui::theme::tokens::radius::SM))
-        .cursor_pointer()
-        .text_size(px(13.))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(colors.text_secondary)
-        .hover(|this| this.bg(colors.surface).text_color(colors.text_primary))
-        .on_click(|_, _window, cx| {
-            let now = Instant::now();
-            cx.update_global(|u: &mut UpdateState, _cx| {
-                u.set_show_modal(false, now);
-            });
-        })
-        .child(t!("UpdateModal.later"));
-
-    let now_btn = {
-        let mut el = div()
-            .id("update-now")
-            .px(px(18.))
-            .py(px(7.))
-            .rounded(px(crate::ui::theme::tokens::radius::SM))
-            .cursor_pointer()
-            .text_size(px(13.))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(colors.btn_primary_text)
-            .bg(colors.accent)
-            .hover(|this| this.bg(colors.accent_hover))
-            .active(|this| this.scale(crate::ui::theme::tokens::motion::PRESS_SCALE));
-        if let Some(url) = asset_url.clone() {
-            let filename_hint = asset_name.clone();
-            let windows_update = release.windows_update.clone();
-            el = el.tab_index(0).focus_visible(|style| style.underline()).on_click(move |_, _window, cx| {
-                let url = url.clone();
-                let filename_hint = filename_hint.clone();
-                let windows_update = windows_update.clone();
-                let task_id = format!("update-task-{}", uuid::Uuid::new_v4().to_string());
-                cx.update_global(|u: &mut UpdateState, _cx| {
-                    u.begin_download(task_id.clone(), task_manager::subscribe_task_updates());
-                });
-                cx.spawn(async move |cx| {
-                    let args = crate::utils::updater::UpdateArgs {
-                        url,
-                        filename_hint,
-                        windows_update,
-                        target_exe_path: None,
-                        timeout_secs: Some(120),
-                        auto_quit: Some(true),
-                        task_id: Some(task_id),
+            .child(meter)
+            .when_some(
+                snap.filter(|task| !is_extracting && (total.is_some() || task.done > 0)),
+                |body, task| {
+                    let done = format(task.done);
+                    let amount = match total {
+                        Some(total) => format!("{done} / {}", format(total)),
+                        None => done,
                     };
-                    let result = cx
-                        .background_spawn(async move {
-                            crate::utils::updater::blocking::update(args)
-                        })
-                        .await;
-
-                    match result {
-                        Ok(value) => {
-                            if value
-                                .get("cancelled")
-                                .and_then(serde_json::Value::as_bool)
-                                .unwrap_or(false)
-                            {
-                                tracing::info!("update cancelled by user");
-                                let _ = cx.update_global(|u: &mut UpdateState, _cx| {
-                                    u.cancel_download();
-                                });
-                            }
-                        }
-                        Err(err) => {
-                            if crate::ui::state::update::is_cancelled_download_error(&err) {
-                                tracing::info!("update cancelled by user");
-                                let _ = cx.update_global(|u: &mut UpdateState, _cx| {
-                                    u.cancel_download();
-                                });
-                                return;
-                            }
-
-                            tracing::error!("update error: {err}");
-                            let _ = cx.update_global(|u: &mut UpdateState, _cx| {
-                                u.fail_download(err.to_string());
-                            });
-                        }
-                    }
-                })
-                .detach();
-            });
+                    body.child(
+                        h_stack()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(8.))
+                            .text_size(px(12.))
+                            .text_color(colors.text_secondary)
+                            .child(div().flex_1().child(amount))
+                            .when(task.speed_bytes_per_sec > 0., |row| {
+                                row.child(per_second(task.speed_bytes_per_sec))
+                            })
+                            .when(
+                                !task.eta.is_empty() && !task.eta.eq_ignore_ascii_case("unknown"),
+                                |row| {
+                                    row.child(format!(
+                                        "{} {}",
+                                        t!("UpdateModal.progress.eta"),
+                                        task.eta
+                                    ))
+                                },
+                            ),
+                    )
+                },
+            );
+        let detail = div()
+            .min_w(px(0.))
+            .flex_1()
+            .text_size(px(12.))
+            .text_color(colors.text_secondary)
+            .child(stage_detail);
+        card.child(body)
+            .child(dialog::actions(&colors, detail, cancel_btn).px(inset))
+    } else {
+        let date = format_date(release.published_at.as_deref());
+        let size = release
+            .asset_size
+            .map(format)
+            .unwrap_or_else(|| t!("UpdateModal.size.unknown").to_string());
+        let (channel_label, channel_bg, channel_fg) = if release.prerelease {
+            (
+                t!("common.preview"),
+                colors.badge_beta_bg,
+                colors.badge_beta_text,
+            )
         } else {
-            el = el.opacity(0.45).cursor(CursorStyle::OperationNotAllowed);
-        }
-        el.child(t!("UpdateModal.update_now"))
-    };
+            (t!("common.release"), colors.accent_wash, colors.accent_text)
+        };
 
-    let actions = div()
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(12.))
-        .child(external)
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .child(later)
-                .child(now_btn),
-        );
+        let asset_url = release.asset_url;
+        let asset_name = release.asset_name;
+        let manual_url = release.release_url;
 
-    let hint_row = div()
-        .text_size(px(11.))
-        .text_color(colors.text_muted)
-        .child(t!("UpdateModal.hint_auto_check"));
+        let metadata = h_stack()
+            .flex_none()
+            .items_center()
+            .gap(px(8.))
+            .px(inset)
+            .pb(px(12.))
+            .text_size(px(12.))
+            .text_color(colors.text_secondary)
+            .child(
+                div()
+                    .px(px(7.))
+                    .py(px(2.))
+                    .rounded_full()
+                    .bg(channel_bg)
+                    .text_color(channel_fg)
+                    .child(channel_label),
+            )
+            .child(format!("{date} · {size}"));
+        let external = manual_url.map(|url| {
+            button::ghost_control(&colors, "update-external")
+                .text_color(colors.accent_text)
+                .child(t!("UpdateModal.browser_download"))
+                .child(
+                    svg()
+                        .path(lucide_gpui::icon!(external_link))
+                        .size(px(14.))
+                        .text_color(colors.accent_text),
+                )
+                .on_click(move |_, _, cx| cx.open_url(&url))
+        });
+        let primary_label = if download_error.is_some() {
+            t!("common.retry")
+        } else {
+            t!("UpdateModal.update_now")
+        };
+        let later = button::secondary_button(&colors, "update-later", t!("UpdateModal.later"))
+            .on_click(|_, _, cx| dismiss_if_idle(cx));
 
-    let changelog_container = div()
-        .w_full()
-        .flex_1()
-        .min_h(changelog_scroll_height)
-        .h(changelog_scroll_height)
-        .rounded(px(crate::ui::theme::tokens::radius::SM))
-        .bg(colors.surface)
-        .border_1()
-        .border_color(panel_edge_color)
-        .overflow_hidden()
-        .px(px(14.))
-        .py(px(10.))
-        .child(markdown_view.map_or_else(
+        let now_btn = if let Some(url) = asset_url {
+            let filename_hint = asset_name;
+            let windows_update = release.windows_update;
+            button::primary_button(&colors, "update-now", primary_label)
+                .on_click(move |_, _window, cx| {
+                    let url = url.clone();
+                    let filename_hint = filename_hint.clone();
+                    let windows_update = windows_update.clone();
+                    let task_id = format!("update-task-{}", uuid::Uuid::new_v4().to_string());
+                    cx.update_global(|u: &mut UpdateState, _cx| {
+                        u.begin_download(task_id.clone(), task_manager::subscribe_task_updates());
+                    });
+                    cx.spawn(async move |cx| {
+                        let args = crate::utils::updater::UpdateArgs {
+                            url,
+                            filename_hint,
+                            windows_update,
+                            target_exe_path: None,
+                            timeout_secs: Some(120),
+                            auto_quit: Some(true),
+                            task_id: Some(task_id),
+                        };
+                        let result = cx
+                            .background_spawn(async move {
+                                crate::utils::updater::blocking::update(args)
+                            })
+                            .await;
+
+                        match result {
+                            Ok(value) => {
+                                if value
+                                    .get("cancelled")
+                                    .and_then(serde_json::Value::as_bool)
+                                    .unwrap_or(false)
+                                {
+                                    tracing::info!("update cancelled by user");
+                                    let _ = cx.update_global(|u: &mut UpdateState, _cx| {
+                                        u.cancel_download();
+                                    });
+                                }
+                            }
+                            Err(err) => {
+                                if crate::ui::state::update::is_cancelled_download_error(&err) {
+                                    tracing::info!("update cancelled by user");
+                                    let _ = cx.update_global(|u: &mut UpdateState, _cx| {
+                                        u.cancel_download();
+                                    });
+                                    return;
+                                }
+
+                                tracing::error!("update error: {err}");
+                                let _ = cx.update_global(|u: &mut UpdateState, _cx| {
+                                    u.fail_download(err.to_string());
+                                });
+                            }
+                        }
+                    })
+                    .detach();
+                })
+                .into_any_element()
+        } else {
+            button::disabled_command(&colors, primary_label, true, false).into_any_element()
+        };
+
+        let notes = markdown_view.map_or_else(
             || {
                 div()
-                    .size_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_color(colors.text_muted)
+                    .py(px(16.))
                     .text_size(px(13.))
+                    .text_color(colors.text_muted)
                     .child(t!("UpdateModal.preparing_changelog"))
                     .into_any_element()
             },
-            render_markdown_view,
-        ));
-
-    let info_body = div()
-        .flex_1()
-        .min_h(px(0.))
-        .flex()
-        .flex_col()
-        .gap(px(10.))
-        .child(changelog_container)
-        .child(hint_row)
-        .children(download_error.clone().map(|e| {
-            div()
-                .text_size(px(11.5))
-                .text_color(colors.danger)
-                .whitespace_normal()
-                .child(e)
-        }))
-        .child(actions);
-
-    // ========== 弹窗卡片主体 ==========
-    let card = crate::ui::components::dialog::container(&colors, card_w)
-        .w(card_w)
-        .h(card_h)
-        .max_h_full()
-        .occlude()
-        .border_color(panel_edge_color)
-        .child(
-            div()
-                .p(px(20.))
-                .flex()
-                .flex_col()
-                .gap(px(14.))
-                .size_full()
-                .child(header)
-                .child(if downloading {
-                    downloading_body.into_any_element()
-                } else {
-                    info_body.into_any_element()
-                }),
+            |view| view.into_any_element(),
         );
-
-    let card_shell = div()
-        .w(card_w)
-        .h(card_h)
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(card);
+        let actions = dialog::actions(
+            &colors,
+            div().children(external),
+            h_stack()
+                .flex_wrap()
+                .gap(px(8.))
+                .justify_end()
+                .child(later)
+                .child(now_btn),
+        )
+        .justify_between()
+        .px(inset);
+        card.child(metadata)
+            .child(
+                v_stack()
+                    .min_h(px(0.))
+                    .flex_shrink()
+                    .overflow_hidden()
+                    .px(inset)
+                    .pb(px(16.))
+                    .child(notes),
+            )
+            .when_some(download_error, |card, error| {
+                card.child(
+                    Tooltip::new(error.clone()).attach(
+                        div()
+                            .id("update-error")
+                            .px(inset)
+                            .pb(px(12.))
+                            .flex_none()
+                            .child(
+                                div()
+                                    .text_color(colors.danger)
+                                    .text_size(px(13.))
+                                    .line_height(px(19.))
+                                    .line_clamp(3)
+                                    .child(error),
+                            ),
+                    ),
+                )
+            })
+            .child(actions)
+    };
 
     modal::retained_layer(
-        card_shell,
+        card,
         colors.backdrop,
         modal_visible,
         "update-modal-motion",

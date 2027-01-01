@@ -467,7 +467,7 @@ mod tests {
         state.push_log_if_matches(first, "check");
         assert!(!state.needs_attention());
         let issues = LaunchPrerequisiteCheck {
-            platform: LaunchPlatform::Gdk, developer_mode_required: true,
+            architecture: Default::default(), platform: LaunchPlatform::Gdk, developer_mode_required: true,
             missing_uwp_dependencies: Vec::new(), game_input_plan: None, windows_app_sdk_plan: None
         };
         assert!(state.set_check_if_matches(first, issues));
@@ -525,7 +525,7 @@ mod tests {
         assert!(state.next_busy_animation_deadline(now).is_some());
 
         let check = crate::core::minecraft::launcher::preflight::LaunchPrerequisiteCheck {
-            platform: crate::core::minecraft::launcher::preflight::LaunchPlatform::Uwp,
+            architecture: Default::default(), platform: crate::core::minecraft::launcher::preflight::LaunchPlatform::Uwp,
             developer_mode_required: false,
             missing_uwp_dependencies: Vec::new(),
             game_input_plan: None,
@@ -542,7 +542,7 @@ mod tests {
         state.finish_onboarding();
         let request_id = state.begin(pending_version());
         let check = crate::core::minecraft::launcher::preflight::LaunchPrerequisiteCheck {
-            platform: crate::core::minecraft::launcher::preflight::LaunchPlatform::Uwp,
+            architecture: Default::default(), platform: crate::core::minecraft::launcher::preflight::LaunchPlatform::Uwp,
             developer_mode_required: false,
             missing_uwp_dependencies: Vec::new(),
             game_input_plan: None,

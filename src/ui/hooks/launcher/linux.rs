@@ -247,7 +247,7 @@ fn begin_launch_task(
             version.kind,
             version.path,
             version.launch_args,
-            SharedString::from("Proton / Wine"),
+            SharedString::default(),
             std::time::Instant::now(),
         );
         state.world_account = account;

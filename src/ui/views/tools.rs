@@ -10,6 +10,8 @@ use crate::ui::theme::ThemeColors;
 use gpui::*;
 
 mod console;
+#[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+pub(crate) mod emulation;
 pub(crate) use console::{close_console, render_console};
 
 #[derive(IntoElement)]
@@ -19,6 +21,7 @@ pub(crate) fn open_diagnostics(cx: &mut App, from_settings: bool) {
     use crate::ui::state::diagnostics::DiagnosticsState;
     cx.update_global(|state: &mut DiagnosticsState, _| state.tools_origin_settings = from_settings);
     navigation::navigate_target(cx, RouteTarget::Diagnostics);
+
 }
 
 fn back_from_diagnostics(cx: &mut App) {
@@ -377,6 +380,11 @@ fn preflight_line(c: &ThemeColors, cx: &mut App) -> Div {
 #[cfg(target_os = "windows")]
 fn start_diagnostics_preflight(name: SharedString, path: SharedString, kind: SharedString, cx: &mut App) {
     use crate::ui::state::diagnostics::{DiagnosticsState, PreflightInspection};
+    #[cfg(target_arch = "aarch64")]
+    {
+        emulation::close(emulation::INSTANCE_SCOPE, cx);
+        emulation::close(emulation::HOST_SCOPE, cx);
+    }
     let generation = cx.update_global(|state: &mut DiagnosticsState, _| {
         state.tools_preflight_generation = state.tools_preflight_generation.wrapping_add(1);
         state.tools_preflight = Some(PreflightInspection {
@@ -414,15 +422,28 @@ pub(crate) fn render_diagnostics_preflight(c: &ThemeColors, viewport: Size<Pixel
     use crate::core::minecraft::launcher::preflight::{LaunchPlatform, detect_platform};
     use crate::ui::components::{button, dialog, modal};
     use crate::ui::state::diagnostics::DiagnosticsState;
+    #[cfg(target_arch = "aarch64")]
+    if let Some(scope) = [emulation::INSTANCE_SCOPE, emulation::HOST_SCOPE]
+        .into_iter().find(|scope| emulation::is_open(scope, cx))
+    {
+        return Some(modal::dismissible_layer(
+            emulation::card(c, viewport, cx, scope), c.backdrop,
+            std::rc::Rc::new(move |cx| emulation::close(scope, cx)), modal::DismissOptions::default(),
+        ));
+    }
     let inspection = cx.global::<DiagnosticsState>().tools_preflight.as_ref()?;
     let platform = detect_platform(&inspection.kind);
+    #[cfg(target_arch = "aarch64")]
+    let row_height = px(38.);
+    #[cfg(not(target_arch = "aarch64"))]
+    let row_height = px(52.);
     let row = |label: SharedString, good: Option<bool>| {
         let (status, color) = match good {
             Some(true) => (t!("Diagnostics.center.preflight_ok"), c.stat_green_text),
             Some(false) => (t!("Diagnostics.center.preflight_issue"), c.danger),
             None => (t!("Diagnostics.center.checking"), c.text_secondary),
         };
-        h_stack().w_full().min_h(px(52.)).gap(px(10.)).px(px(12.))
+        h_stack().w_full().min_h(row_height).gap(px(10.)).px(px(12.))
             .items_center().justify_between().border_b_1().border_color(c.border)
             .text_size(px(13.))
             .child(div().flex_1().min_w(px(0.)).truncate().child(label))
@@ -446,6 +467,22 @@ pub(crate) fn render_diagnostics_preflight(c: &ThemeColors, viewport: Size<Pixel
         Some(Err(())) => rows = rows.child(div().py(px(12.)).text_size(px(13.)).text_color(c.danger)
             .child(t!("Diagnostics.center.check_failed"))),
         Some(Ok(check)) => {
+            use crate::ui::overlays::launch_prereq as architecture_ui;
+            #[cfg(not(target_arch = "aarch64"))]
+            if architecture_ui::architecture_visible(&check.architecture) {
+                rows = rows.child(v_stack().w_full().gap(px(8.)).py(px(10.))
+                    .child(div().text_size(px(13.)).child(t!("LaunchPrereq.architecture.title")))
+                    .child(div().text_size(px(12.)).text_color(c.text_secondary)
+                        .child(architecture_ui::architecture_description(&check.architecture))));
+            }
+            #[cfg(target_arch = "aarch64")]
+            if architecture_ui::architecture_visible(&check.architecture) {
+                rows = rows.child(architecture_ui::architecture_section(c, &check.architecture, emulation::INSTANCE_SCOPE, true).pb(px(8.)));
+            }
+            #[cfg(target_arch = "aarch64")]
+            if architecture_ui::third_party_emulation_visible(&check.architecture) {
+                rows = rows.child(emulation::entry(c, emulation::INSTANCE_SCOPE, true).pb(px(8.)));
+            }
             let issues = &check.missing_uwp_dependencies;
             let missing = |group: &dyn Fn(&str) -> bool| issues.iter().any(|dep| group(&dep.name));
             rows = rows.child(static_row("Gaming Services".into(), !missing(&gaming_services)))
@@ -454,10 +491,58 @@ pub(crate) fn render_diagnostics_preflight(c: &ThemeColors, viewport: Size<Pixel
                     !missing(&|name| !gaming_services(name) && !visual_cpp(name))));
             match check.platform {
                 LaunchPlatform::Uwp => rows = rows.child(static_row(t!("Diagnostics.center.preflight_developer"), !check.developer_mode_required)),
-                LaunchPlatform::Gdk => rows = rows.child(static_row("GameInput".into(), check.game_input_plan.is_none()))
-                    .child(static_row("Windows App SDK".into(), check.windows_app_sdk_plan.is_none())),
+                LaunchPlatform::Gdk => {
+                    if architecture_ui::manual_game_input(check) {
+                        #[cfg(target_arch = "aarch64")]
+                        {
+                            use crate::ui::components::tooltip::Tooltip;
+                            // The detailed warning remains available on the actual launch
+                            // prerequisite screen and here on the help control.
+                            rows = rows.child(h_stack().min_h(row_height).gap(px(8.)).px(px(12.)).py(px(4.))
+                                .items_center().justify_between().flex_wrap().border_b_1().border_color(c.border)
+                                .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).text_color(c.stat_orange_text)
+                                    .child(t!("LaunchPrereq.issueGameInput.manualTitle")))
+                                .child(Tooltip::new(t!("LaunchPrereq.issueGameInput.manualDescription")).attach(
+                                    button::secondary_button(&c.system_actions(), "diagnostics-gameinput-docs",
+                                        t!("LaunchPrereq.emulation.documentation")).h(px(32.))
+                                        .on_click(|_, _, cx| architecture_ui::open_game_input_docs(cx)))));
+                        }
+                        #[cfg(not(target_arch = "aarch64"))]
+                        {
+                        rows = rows.child(v_stack().gap(px(8.)).py(px(10.))
+                            .child(div().text_size(px(13.)).child(t!("LaunchPrereq.issueGameInput.manualTitle")))
+                            .child(div().text_size(px(12.)).text_color(c.text_secondary)
+                                .child(t!("LaunchPrereq.issueGameInput.manualDescription")))
+                            .child(button::secondary_button(&c.system_actions(), "diagnostics-gameinput-docs",
+                                t!("LaunchPrereq.emulation.documentation"))
+                                .on_click(|_, _, cx| architecture_ui::open_game_input_docs(cx))));
+                        }
+                    } else {
+                        rows = rows.child(static_row("GameInput".into(), check.game_input_plan.is_none()));
+                    }
+                    if crate::utils::mc_dependency::windows_app_sdk::supports_runtime(check.architecture.package) {
+                        rows = rows.child(static_row("Windows App SDK".into(), check.windows_app_sdk_plan.is_none()));
+                    } else {
+                        #[cfg(target_arch = "aarch64")]
+                        {
+                            rows = rows.child(h_stack().w_full().min_h(row_height).gap(px(10.)).px(px(12.))
+                                .items_center().justify_between().border_b_1().border_color(c.border)
+                                .text_size(px(13.)).child("Windows App SDK")
+                                .child(div().text_color(c.text_secondary).child(t!("LaunchPrereq.architecture.unknown"))));
+                        }
+                        #[cfg(not(target_arch = "aarch64"))]
+                        {
+                            rows = rows.child(v_stack().gap(px(8.)).py(px(10.))
+                                .child(div().text_size(px(13.)).child("Windows App SDK"))
+                                .child(div().text_size(px(12.)).text_color(c.text_secondary)
+                                    .child(t!("LaunchPrereq.architecture.unknown"))));
+                        }
+                    }
+                },
             }
-            rows = rows.children(check.missing_uwp_dependencies.iter().map(|dep| static_row(dep.name.clone().into(), false)));
+            if !issues.is_empty() {
+                rows = rows.child(crate::ui::overlays::launch_prereq::dependency_list(c, check, true).pt(px(12.)));
+            }
         }
     };
     let handle = modal::DismissHandle::new();
@@ -540,6 +625,10 @@ impl RenderOnce for DiagnosticsPage {
             ));
         #[cfg(target_os = "windows")]
         let status = status.child(preflight_line(&c, cx));
+        #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+        let status = status.when(emulation::supported(), |group| {
+            group.child(emulation::entry(&c, emulation::HOST_SCOPE, true).px(px(12.)).py(px(10.)))
+        });
         let reports = v_stack()
             .child(diag_line(
                 &c,

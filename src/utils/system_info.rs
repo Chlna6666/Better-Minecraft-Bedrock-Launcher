@@ -10,11 +10,6 @@
 use windows::Win32::Globalization::{
     GetACP, GetLocaleInfoW, GetUserDefaultUILanguage, LOCALE_SNAME,
 };
-#[cfg(target_os = "windows")]
-use windows::Win32::System::SystemInformation::{
-    GetSystemInfo, PROCESSOR_ARCHITECTURE_AMD64, PROCESSOR_ARCHITECTURE_ARM,
-    PROCESSOR_ARCHITECTURE_INTEL, SYSTEM_INFO,
-};
 
 /// 返回当前系统活动代码页（ANSI Code Page）
 #[cfg(target_os = "windows")]
@@ -118,19 +113,13 @@ fn normalize_unix_locale(locale: &str) -> Option<String> {
     })
 }
 
-/// 返回 CPU 架构字符串，如 "x86"/"x64"/"ARM"
+/// 返回宿主 CPU 架构；Windows on ARM 的 x64 启动器不是 x64 宿主。
 #[cfg(target_os = "windows")]
 pub fn cpu_architecture() -> String {
-    // SAFETY: `GetSystemInfo` initializes the provided `SYSTEM_INFO` buffer.
-    unsafe {
-        let mut info: SYSTEM_INFO = std::mem::zeroed();
-        GetSystemInfo(&mut info);
-        match info.Anonymous.Anonymous.wProcessorArchitecture {
-            PROCESSOR_ARCHITECTURE_INTEL => "x86".into(),
-            PROCESSOR_ARCHITECTURE_AMD64 => "x64".into(),
-            PROCESSOR_ARCHITECTURE_ARM => "ARM".into(),
-            _ => "Unknown".into(),
-        }
+    use crate::core::minecraft::package_architecture::{host_architecture, PackageArchitecture};
+    match host_architecture() {
+        PackageArchitecture::Unknown => "Unknown".into(),
+        architecture => architecture.label().into(),
     }
 }
 

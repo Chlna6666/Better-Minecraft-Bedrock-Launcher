@@ -66,6 +66,9 @@ pub enum GameDialogKind {
 
 #[derive(Clone, Debug)]
 pub struct GameDialogState {
+    pub(crate) icon: Option<&'static str>,
+    pub(crate) choosing_icon: bool,
+    pub architecture: crate::core::minecraft::package_architecture::PackageArchitecture,
     pub kind: GameDialogKind,
     pub version: SharedString,
     pub package_id: SharedString,
@@ -83,7 +86,7 @@ impl GameDialogState {
         &self,
         support: &crate::core::levilamina::support::Database,
     ) -> Vec<String> {
-        if self.is_gdk && self.version_type == 0 {
+        if self.architecture == crate::core::minecraft::package_architecture::PackageArchitecture::X64 && self.is_gdk && self.version_type == 0 {
             support.loader_versions(self.version.as_ref())
         } else {
             Vec::new()
@@ -99,6 +102,7 @@ pub(crate) struct ImportAfterInstall {
 
 #[derive(Clone, Debug)]
 pub struct GameDialogCdnResult {
+    pub sample_ms: u64,
     pub base: SharedString,
     pub url: SharedString,
     pub latency_ms: Option<u64>,
@@ -107,6 +111,7 @@ pub struct GameDialogCdnResult {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DownloadRemoteVersion {
+    pub architecture: crate::core::minecraft::package_architecture::PackageArchitecture,
     pub date: Option<SharedString>,
     pub package_version: Option<SharedString>,
     pub version: SharedString,
@@ -276,6 +281,8 @@ pub struct DownloadPageState {
     pub game_dialog_cdn_results: Vec<GameDialogCdnResult>,
     pub game_dialog_selected_cdn_base: Option<SharedString>,
     pub game_dialog_cdn_expanded: bool,
+    pub game_dialog_loader_mode: crate::core::version::settings::LoaderMode,
+    // BLoader preference, preserved while switching to direct loading or vanilla.
     pub game_dialog_install_levilamina: bool,
     pub game_dialog_selected_levilamina_version: SharedString,
     pub levilamina_support_loaded: bool,
@@ -457,6 +464,7 @@ impl Default for DownloadPageState {
             game_dialog_cdn_results: Vec::new(),
             game_dialog_selected_cdn_base: None,
             game_dialog_cdn_expanded: false,
+            game_dialog_loader_mode: Default::default(),
             game_dialog_install_levilamina: false,
             game_dialog_selected_levilamina_version: SharedString::from(""),
             levilamina_support_loaded: false,
@@ -591,6 +599,15 @@ impl Default for DownloadPageState {
 impl Global for DownloadPageState {}
 
 impl DownloadPageState {
+    pub(super) fn install_levilamina(&self) -> bool {
+        use crate::core::version::settings::LoaderMode;
+        match self.game_dialog_loader_mode {
+            LoaderMode::BLoader => self.game_dialog_install_levilamina,
+            LoaderMode::PreLoader => true,
+            LoaderMode::Vanilla => false,
+        }
+    }
+
     pub(crate) fn reset_mod_pagination(&mut self) {
         self.levilauncher_page_index = 0;
         self.mod_page_anchor = None;
@@ -730,6 +747,7 @@ impl DownloadPageState {
         self.game_dialog_cdn_results.clear();
         self.game_dialog_selected_cdn_base = None;
         self.game_dialog_cdn_expanded = false;
+        self.game_dialog_loader_mode = Default::default();
         self.game_dialog_install_levilamina = false;
         self.game_dialog_selected_levilamina_version = SharedString::from("");
         self.game_rows_scroll.set_offset(point(px(0.), px(0.)));
@@ -819,6 +837,7 @@ mod tests {
     fn cached_game_versions_do_not_force_route_release() {
         let mut state = DownloadPageState::default();
         state.versions.push(DownloadRemoteVersion {
+            architecture: Default::default(),
             date: None,
             package_version: None,
             version: SharedString::from("1.21.0"),

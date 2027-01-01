@@ -19,10 +19,13 @@ use windows::Win32::Storage::Packaging::Appx::GetPackageFamilyName;
 use windows::Win32::System::Diagnostics::Debug::WriteProcessMemory;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Memory::{
-    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAllocEx, VirtualFreeEx,
+    MEM_COMMIT, MEM_IMAGE, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION,
+    PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY,
+    PAGE_READWRITE, VirtualAllocEx, VirtualFreeEx, VirtualQuery, VirtualQueryEx,
 };
+use windows::Win32::System::ProcessStatus::GetMappedFileNameW;
 use windows::Win32::System::Threading::{
-    CreateRemoteThread, GetExitCodeThread, OpenProcess, PROCESS_CREATE_THREAD,
+    CreateRemoteThread, GetCurrentProcess, GetExitCodeThread, OpenProcess, PROCESS_CREATE_THREAD,
     PROCESS_QUERY_INFORMATION, PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE,
     WaitForSingleObject,
 };
@@ -64,6 +67,11 @@ struct RemoteAllocation {
 impl RemoteAllocation {
     fn new(process: HANDLE, address: *mut c_void) -> Self {
         Self { process, address }
+    }
+
+    fn keep_until_process_exit(&mut self) {
+        // A timed-out remote thread may still dereference this path.
+        self.address = std::ptr::null_mut();
     }
 }
 
@@ -175,11 +183,48 @@ pub fn grant_all_application_packages_access(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The existing native x64 path uses local kernel function addresses in a
+/// remote process. Even with the same ISA, ASLR/module forwarding can make
+/// those addresses invalid. Refuse a different mapping instead of executing
+/// an unverified pointer or trying to infer an ARM/ARM64EC entry point.
+pub(super) fn verify_remote_function(process: HANDLE, address: *const c_void) -> Result<()> {
+    use crate::core::minecraft::package_architecture::remote_target_is_x64;
+    anyhow::ensure!(remote_target_is_x64(process), "remote injection requires native x64 Windows and an x64 target");
+    let mut local = MEMORY_BASIC_INFORMATION::default();
+    let mut remote = MEMORY_BASIC_INFORMATION::default();
+    let size = mem::size_of::<MEMORY_BASIC_INFORMATION>();
+    anyhow::ensure!(
+        unsafe { VirtualQuery(Some(address), &mut local, size) } == size
+            && unsafe { VirtualQueryEx(process, Some(address), &mut remote, size) } == size,
+        "remote function is not mapped at the local address"
+    );
+    let executable = |region: &MEMORY_BASIC_INFORMATION| {
+        region.State == MEM_COMMIT && region.Type == MEM_IMAGE
+            && matches!(region.Protect, PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)
+    };
+    anyhow::ensure!(
+        executable(&local) && executable(&remote)
+            && local.AllocationBase == remote.AllocationBase,
+        "remote function has a different or non-executable image mapping"
+    );
+    let module = |process| {
+        let mut path = [0u16; 4096];
+        let count = unsafe { GetMappedFileNameW(process, address, &mut path) } as usize;
+        (count > 0 && count < path.len())
+            .then(|| String::from_utf16_lossy(&path[..count]).to_lowercase())
+    };
+    let local_module = module(unsafe { GetCurrentProcess() });
+    anyhow::ensure!(local_module.is_some() && local_module == module(process),
+        "remote function does not belong to the matching system image");
+    Ok(())
+}
+
 unsafe fn configure_remote_console(process: HANDLE, pid: u32, log: &dyn Fn(&str)) -> Result<()> {
     let kernel = unsafe { GetModuleHandleW(windows::core::w!("kernel32.dll")) }
         .map_err(|error| classify_windows_error("GetModuleHandleW(kernel32)", pid, error))?;
 
     if let Some(free_console) = unsafe { GetProcAddress(kernel, PCSTR(b"FreeConsole\0".as_ptr())) }
+        && verify_remote_function(process, free_console as *const c_void).is_ok()
     {
         match unsafe {
             CreateRemoteThread(
@@ -207,6 +252,7 @@ unsafe fn configure_remote_console(process: HANDLE, pid: u32, log: &dyn Fn(&str)
 
     if let Some(alloc_console) =
         unsafe { GetProcAddress(kernel, PCSTR(b"AllocConsole\0".as_ptr())) }
+        && verify_remote_function(process, alloc_console as *const c_void).is_ok()
     {
         match unsafe {
             CreateRemoteThread(
@@ -249,6 +295,12 @@ pub async fn inject_existing_process(
     skip_acl: bool,
     enable_console: bool,
 ) -> Result<()> {
+    // Remote LoadLibrary uses the calling process' ABI and function address.
+    // Native ARM64-to-emulated-x64 injection needs a matching-architecture
+    // helper; do not alter an existing game process until that is validated.
+    use crate::core::minecraft::package_architecture::{inspect_dll, remote_injection_supported, remote_target_is_x64, PackageArchitecture};
+    anyhow::ensure!(remote_injection_supported(),
+        "Remote DLL injection requires native x64 Windows; Windows on ARM is not verified for this legacy mode.");
     let callback = on_progress.clone();
 
     crate::tasks::runtime::blocking::run_io(move || -> Result<()> {
@@ -264,6 +316,8 @@ pub async fn inject_existing_process(
         if !metadata.is_file() {
             return Err(anyhow!("注入目标不是普通文件: {}", dll.display()));
         }
+        anyhow::ensure!(inspect_dll(dll) == PackageArchitecture::X64,
+            "remote injection DLL must be a non-hybrid x64 PE DLL");
 
         let desired_access = PROCESS_CREATE_THREAD
             | PROCESS_QUERY_INFORMATION
@@ -273,7 +327,14 @@ pub async fn inject_existing_process(
         let process = unsafe { OpenProcess(desired_access, false, pid) }
             .map_err(|error| classify_windows_error("OpenProcess(最小注入权限)", pid, error))?;
         let process = OwnedHandle(process);
+        anyhow::ensure!(remote_target_is_x64(process.raw()), "remote target is not a native x64 process");
         log(&format!("已使用最小注入权限打开目标进程 PID {pid}"));
+
+        let kernel = unsafe { GetModuleHandleW(windows::core::w!("kernel32.dll")) }
+            .map_err(|error| classify_windows_error("GetModuleHandleW(kernel32)", pid, error))?;
+        let load_library = unsafe { GetProcAddress(kernel, PCSTR(b"LoadLibraryW\0".as_ptr())) }
+            .ok_or_else(|| anyhow!("无法解析本机 kernel32!LoadLibraryW"))?;
+        verify_remote_function(process.raw(), load_library as *const c_void)?;
 
         let packaged = check_packaged_process(process.raw(), pid)?;
         if packaged {
@@ -310,7 +371,7 @@ pub async fn inject_existing_process(
             let code = unsafe { GetLastError() }.0;
             return Err(classify_last_error("VirtualAllocEx(DLL 路径)", pid, code));
         }
-        let remote_memory = RemoteAllocation::new(process.raw(), remote_memory);
+        let mut remote_memory = RemoteAllocation::new(process.raw(), remote_memory);
 
         unsafe {
             WriteProcessMemory(
@@ -322,11 +383,6 @@ pub async fn inject_existing_process(
             )
         }
         .map_err(|error| classify_windows_error("WriteProcessMemory(DLL 路径)", pid, error))?;
-
-        let kernel = unsafe { GetModuleHandleW(windows::core::w!("kernel32.dll")) }
-            .map_err(|error| classify_windows_error("GetModuleHandleW(kernel32)", pid, error))?;
-        let load_library = unsafe { GetProcAddress(kernel, PCSTR(b"LoadLibraryW\0".as_ptr())) }
-            .ok_or_else(|| anyhow!("无法解析本机 kernel32!LoadLibraryW"))?;
 
         let remote_thread = unsafe {
             CreateRemoteThread(
@@ -344,12 +400,14 @@ pub async fn inject_existing_process(
 
         let wait = unsafe { WaitForSingleObject(remote_thread.raw(), INJECT_THREAD_TIMEOUT_MS) };
         if wait == WAIT_TIMEOUT {
+            remote_memory.keep_until_process_exit();
             return Err(anyhow!(
                 "LoadLibraryW 远程线程等待超过 {} ms (PID {pid})；DLL DllMain 可能阻塞或目标进程已卡死",
                 INJECT_THREAD_TIMEOUT_MS
             ));
         }
         if wait == WAIT_FAILED {
+            remote_memory.keep_until_process_exit();
             let code = unsafe { GetLastError() }.0;
             return Err(classify_last_error(
                 "WaitForSingleObject(LoadLibraryW)",
@@ -358,6 +416,7 @@ pub async fn inject_existing_process(
             ));
         }
         if wait != WAIT_OBJECT_0 {
+            remote_memory.keep_until_process_exit();
             return Err(anyhow!(
                 "LoadLibraryW 远程线程返回未知等待状态 {:?} (PID {pid})",
                 wait

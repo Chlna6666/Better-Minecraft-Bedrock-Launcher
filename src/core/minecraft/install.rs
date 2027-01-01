@@ -20,10 +20,12 @@ static NEXT_GAME_INSTALL_ID: AtomicU64 = AtomicU64::new(1);
 const INSTALL_PROGRESS_TOTAL: u64 = 10_000;
 
 pub(crate) struct GameInstallRequest {
+    pub(crate) loader_mode: crate::core::version::settings::LoaderMode,
     pub(crate) package_key: String,
     pub(crate) version_label: String,
     pub(crate) install_folder: String,
     pub(crate) install_parent: Option<PathBuf>,
+    pub(crate) icon_png: Option<Arc<[u8]>>,
     pub(crate) data_location: GameDataLocation,
     pub(crate) package: Package,
     pub(crate) cache_policy: CachePolicy,
@@ -42,6 +44,15 @@ pub(crate) fn start(
     mut request: GameInstallRequest,
     launch_ready: Option<tokio::sync::oneshot::Sender<LaunchVersionEntry>>,
 ) -> Result<Arc<str>, String> {
+    use crate::core::version::settings::LoaderMode;
+    if request.loader_mode != LoaderMode::BLoader {
+        if !cfg!(windows) || !matches!(request.package.source, GamePackageSource::Gdk { .. })
+            || (request.loader_mode == LoaderMode::PreLoader) != request.levilamina_version.is_some()
+        {
+            return Err("Invalid game loader selection".into());
+        }
+        request.data_location = GameDataLocation::System;
+    }
     if request.levilamina_mod.is_some() && request.levilamina_version.is_none() {
         return Err("LeviLamina mod installation requires a loader version".to_string());
     }
@@ -257,7 +268,30 @@ async fn run(
     require_completed(&extract_snapshot, "安装")?;
     check_cancelled(operation_id)?;
     wait_workflow_active(operation_id).await?;
-    // The game directory now exists: release the LeviLamina install gate.
+    // The catalog is not proof of the extracted executable's ISA. Check the
+    // real file before any architecture-specific loader can modify it.
+    #[cfg(windows)]
+    if request.levilamina_version.is_some() || request.levilamina_mod.is_some()
+        || (matches!(request.package.source, GamePackageSource::Gdk { .. })
+            && request.loader_mode != crate::core::version::settings::LoaderMode::Vanilla)
+    {
+        use crate::core::minecraft::package_architecture::{find_game_executable, inspect_executable, PackageArchitecture};
+        let directory = crate::core::version::locations::directory(&request.install_folder);
+        let executable = find_game_executable(&directory);
+        let actual = executable.as_deref().map(inspect_executable).unwrap_or(PackageArchitecture::Unknown);
+        let needs_levilamina = request.levilamina_version.is_some()
+            || request.levilamina_mod.is_some()
+            || request.loader_mode == crate::core::version::settings::LoaderMode::PreLoader;
+        let matches = if needs_levilamina {
+            actual == PackageArchitecture::X64
+        } else {
+            matches!(actual, PackageArchitecture::X64 | PackageArchitecture::Arm64)
+        };
+        if !matches {
+            return Err(t!("LaunchPrereq.architecture.loaderMismatch").to_string());
+        }
+    }
+    // The game directory and its loader architecture are ready.
     let _ = game_ready_tx.send(true);
     if let Some(handle) = levilamina_handle {
         set_game_install_stage(
@@ -277,8 +311,45 @@ async fn run(
         set_active_child_task(active_child_task, None);
         require_completed(&loader_snapshot, "LeviLamina 安装")?;
     }
+    #[cfg(windows)]
+    if matches!(request.package.source, GamePackageSource::Gdk { .. }) {
+        use crate::core::version::settings::{read_version_config, save_version_config};
+        check_cancelled(operation_id)?;
+        let directory = crate::core::version::locations::directory(&request.install_folder);
+        let mut config = read_version_config(request.install_folder.clone()).await?;
+        if config.loader_mode != request.loader_mode {
+            config.loader_mode = request.loader_mode;
+            save_version_config(request.install_folder.clone(), config).await?;
+        }
+        if let Some(exe) = crate::core::minecraft::package_architecture::find_game_executable(&directory) {
+            super::launcher::task::prepare_loader(&exe, request.loader_mode, Some(operation_id)).await?;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if matches!(request.package.source, GamePackageSource::Gdk { .. })
+        && request.loader_mode == crate::core::version::settings::LoaderMode::BLoader
+    {
+        check_cancelled(operation_id)?;
+        let directory = crate::core::version::locations::directory(&request.install_folder);
+        let executable = crate::tasks::runtime::blocking::run_io(move || {
+            super::launcher::bloader_checks::game_executable(&directory)
+        })
+        .await?
+        .ok_or_else(|| t!("BLoaderRuntime.notReady").to_string())?;
+        super::launcher::bloader::check_game(&executable, Some(operation_id), false).await?;
+        check_cancelled(operation_id)?;
+    }
     if let Some(mod_install) = &request.levilamina_mod {
         install_levilamina_mod(request, mod_install, operation_id, active_child_task, import_weight, mod_weight).await?;
+    }
+    if let Some(icon) = request.icon_png.clone() {
+        check_cancelled(operation_id)?;
+        let directory = crate::core::version::locations::directory(&request.install_folder);
+        crate::tasks::runtime::blocking::run_io(move || {
+            crate::core::version::icons::write_custom_icon(&directory, Some(&icon))
+        })
+        .await?
+        .map_err(|error| format!("icon.png: {error}"))?;
     }
     let imported_version = if let Some(content) = &request.content_import {
         check_cancelled(operation_id)?;

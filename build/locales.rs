@@ -19,7 +19,12 @@ const OFFSET_SENTINEL: u32 = 0x00FF_FFFF;
 /// entries are appended after the primary catalog, so the normal last-key-wins parser can both add
 /// new keys and intentionally override an existing translation without rewriting the large base
 /// language files.
-pub fn generate(manifest_dir: &Path, out_dir: &Path, target_os: &str) -> io::Result<()> {
+pub fn generate(
+    manifest_dir: &Path,
+    out_dir: &Path,
+    target_os: &str,
+    target_arch: &str,
+) -> io::Result<()> {
     let paths = locale_paths(manifest_dir);
     let extra_paths = locale_extra_paths(manifest_dir);
     for path in paths.iter().chain(extra_paths.iter()) {
@@ -44,7 +49,7 @@ pub fn generate(manifest_dir: &Path, out_dir: &Path, target_os: &str) -> io::Res
         })
         .collect::<io::Result<Vec<_>>>()?;
     let source_refs = sources.iter().map(String::as_str).collect::<Vec<_>>();
-    let Pack { bytes, excluded } = pack(&source_refs, target_os)?;
+    let Pack { bytes, excluded } = pack(&source_refs, target_os, target_arch)?;
     write_if_changed(&out_dir.join("locales.bin"), &bytes)?;
     // This function is called only in a const block: omitted keys are checked
     // during compilation, not stored as a second dictionary in the launcher.
@@ -76,7 +81,7 @@ fn split_scope(key: &str) -> io::Result<(Option<&str>, &str)> {
     let (os, logical) = qualified
         .split_once('.')
         .ok_or_else(|| io_error(format!("invalid scoped key: {key}")))?;
-    if !matches!(os, "windows" | "linux" | "macos")
+    if !matches!(os, "windows" | "linux" | "macos" | "windows-arm64")
         || logical.is_empty()
         || !logical
             .bytes()
@@ -100,7 +105,7 @@ fn parameters(mut text: &str) -> Vec<&str> {
     names
 }
 
-fn pack<'a>(sources: &[&'a str], target_os: &str) -> io::Result<Pack<'a>> {
+fn pack<'a>(sources: &[&'a str], target_os: &str, target_arch: &str) -> io::Result<Pack<'a>> {
     let raw: Vec<_> = sources.iter().map(|s| parse(s)).collect();
     let mut selected = vec![Entries::new(); sources.len()];
     let mut scoped_names = BTreeSet::new();
@@ -141,16 +146,15 @@ fn pack<'a>(sources: &[&'a str], target_os: &str) -> io::Result<Pack<'a>> {
             }
         }
     }
-    // Overlay the one selected target after shared values regardless of source
-    // ordering. Within each identical raw key, extra still overrides base.
-    for (src, dest) in raw.iter().zip(&mut selected) {
-        for (&key, &value) in src.range("@"..) {
-            if !key.starts_with('@') {
-                break;
-            }
-            let (scope, logical) = split_scope(key)?;
-            if scope == Some(target_os) {
-                dest.insert(logical, value);
+    // Select by Cargo's target, not the build host. More specific values override OS and shared values.
+    let specific = (target_os == "windows" && target_arch == "aarch64").then_some("windows-arm64");
+    for selected_scope in [Some(target_os), specific].into_iter().flatten() {
+        for (src, dest) in raw.iter().zip(&mut selected) {
+            for (&key, &value) in src.range("@"..).take_while(|(key, _)| key.starts_with('@')) {
+                let (scope, logical) = split_scope(key)?;
+                if scope == Some(selected_scope) {
+                    dest.insert(logical, value);
+                }
             }
         }
     }
@@ -426,7 +430,7 @@ mod tests {
     use super::*;
 
     fn encode(sources: &[&str]) -> io::Result<Vec<u8>> {
-        Ok(pack(sources, "linux")?.bytes)
+        Ok(pack(sources, "linux", "x86_64")?.bytes)
     }
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -482,7 +486,7 @@ mod tests {
             ("macos", Some("MAC-ONLY")),
             ("freebsd", None),
         ] {
-            let result = pack(&[source; 5], os).unwrap();
+            let result = pack(&[source; 5], os, "x86_64").unwrap();
             for locale in 0..5 {
                 assert_eq!(
                     value(&result.bytes, "shared", locale),
@@ -508,7 +512,23 @@ mod tests {
             if os != "linux" {
                 assert!(!result.bytes.windows(9).any(|s| s == b"WINE-ONLY"));
             }
-            assert_eq!(result.bytes, pack(&[source; 5], os).unwrap().bytes);
+            assert_eq!(
+                result.bytes,
+                pack(&[source; 5], os, "x86_64").unwrap().bytes
+            );
+        }
+    }
+
+    #[test]
+    fn architecture_override_has_precedence_and_does_not_affect_other_targets() {
+        let source = "label=shared\n@windows-arm64.label=arm\n@windows.label=windows";
+        for (os, arch, expected) in [
+            ("windows", "aarch64", "arm"),
+            ("windows", "x86_64", "windows"),
+            ("linux", "aarch64", "shared"),
+        ] {
+            let output = pack(&[source; 5], os, arch).unwrap();
+            assert_eq!(value(&output.bytes, "label", 0), Some(expected));
         }
     }
 
@@ -521,12 +541,19 @@ mod tests {
             "@.bad",
             "@linux.bad key",
         ] {
-            assert!(pack(&[&format!("{k}=x")], "windows").is_err());
+            assert!(pack(&[&format!("{k}=x")], "windows", "x86_64").is_err());
         }
-        assert!(pack(&["@linux.key=hi", ""], "windows").is_err());
-        assert!(pack(&["@linux.key={{a}}", "@linux.key={{b}}"], "windows").is_err());
-        assert!(pack(&["@linux.key={{a}}\nkey={{b}}"], "linux").is_err());
-        assert!(pack(&["@linux.key={{a}}\n@windows.key={{b}}"], "linux").is_err());
+        assert!(pack(&["@linux.key=hi", ""], "windows", "x86_64").is_err());
+        assert!(
+            pack(
+                &["@linux.key={{a}}", "@linux.key={{b}}"],
+                "windows",
+                "x86_64"
+            )
+            .is_err()
+        );
+        assert!(pack(&["@linux.key={{a}}\nkey={{b}}"], "linux", "x86_64").is_err());
+        assert!(pack(&["@linux.key={{a}}\n@windows.key={{b}}"], "linux", "x86_64").is_err());
     }
 
     #[test]
@@ -547,10 +574,34 @@ mod tests {
             .collect();
         let sources: Vec<_> = sources.iter().map(String::as_str).collect();
         let raw: Vec<_> = sources.iter().map(|s| parse(s)).collect();
-        for os in ["windows", "linux", "macos", "freebsd"] {
-            let packed = pack(&sources, os).expect("valid real catalog");
+        for (os, arch) in [
+            ("windows", "x86_64"),
+            ("windows", "aarch64"),
+            ("linux", "aarch64"),
+            ("linux", "x86_64"),
+            ("macos", "aarch64"),
+            ("freebsd", "x86_64"),
+        ] {
+            let packed = pack(&sources, os, arch).expect("valid real catalog");
             assert_eq!(read_u32(&packed.bytes, 12), 5);
+            let arm_windows = os == "windows" && arch == "aarch64";
             for (i, source) in raw.iter().enumerate() {
+                for (&key, &text) in source
+                    .iter()
+                    .filter(|(key, _)| key.starts_with("@windows-arm64."))
+                {
+                    let logical = key.trim_start_matches("@windows-arm64.");
+                    assert_eq!(
+                        value(&packed.bytes, logical, i),
+                        arm_windows.then_some(text),
+                        "{os}-{arch}:{logical}"
+                    );
+                    assert_eq!(packed.excluded.contains(logical), !arm_windows);
+                }
+                assert_eq!(
+                    value(&packed.bytes, "LaunchPrereq.emulation.documentation", i).is_some(),
+                    os == "windows"
+                );
                 for shared in [
                     "common.cancel",
                     "UwpSafety.cancel_launch",
@@ -580,7 +631,7 @@ mod tests {
                 }
             }
             println!(
-                "{os}: {} keys, {} excluded, {} bytes",
+                "{os}-{arch}: {} keys, {} excluded, {} bytes",
                 read_u32(&packed.bytes, 8),
                 packed.excluded.len(),
                 packed.bytes.len()

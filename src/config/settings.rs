@@ -53,6 +53,16 @@ pub fn read() -> std::io::Result<Config> {
     super::storage::read()
 }
 
+/// Read the BLoader update switch from the initialized config cache.
+pub fn read_bloader_auto_update() -> std::io::Result<bool> {
+    super::storage::read_bloader_auto_update()
+}
+
+/// Save the preference atomically, returning whether it actually changed.
+pub fn persist_bloader_auto_update(enabled: bool) -> std::io::Result<bool> {
+    super::storage::persist_bloader_auto_update(enabled)
+}
+
 /// 只读取代理配置（避免深拷贝整个 Config）。
 pub fn read_proxy() -> std::io::Result<ProxyConfig> {
     super::storage::read_proxy()
@@ -541,7 +551,7 @@ pub const fn default_frame_rate_limit() -> u32 {
     120
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Launcher {
     pub debug: bool,
     /// Opt-in detailed GPUI/Nova compositor tracing, independent of the debug window.
@@ -582,6 +592,9 @@ pub struct Launcher {
     pub update_channel: UpdateChannel, // "stable" 或 "nightly"
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
+    /// Automatically check and update the shared BLoader runtime independently of launcher updates.
+    #[serde(default = "default_true")]
+    pub bloader_auto_update: bool,
     #[serde(default, skip_serializing)]
     pub check_on_start: bool,
     #[serde(default = "default_update_check_interval_minutes")]
@@ -594,6 +607,39 @@ pub struct Launcher {
     #[cfg(target_os = "linux")]
     #[serde(default)]
     pub proton_gdk_runner: String,
+}
+
+impl Default for Launcher {
+    fn default() -> Self {
+        Self {
+            debug: false,
+            gpui_trace: false,
+            frame_rate_mode: String::new(),
+            frame_rate_limit: 0,
+            debug_port: 0,
+            language: String::new(),
+            renderer_backend: String::new(),
+            gpu_adapter_name: String::new(),
+            stats_upload: false,
+            telemetry_endpoint: String::new(),
+            telemetry_key: String::new(),
+            error_report_sentry_enabled: false,
+            error_report_sentry_dsn: String::new(),
+            error_report_sentry_auto: false,
+            custom_appx_api: String::new(),
+            download: Default::default(),
+            update_channel: Default::default(),
+            auto_check_updates: false,
+            bloader_auto_update: true,
+            check_on_start: false,
+            update_check_interval_minutes: 0,
+            log_management: Default::default(),
+            #[cfg(target_os = "linux")]
+            proton_gdk_source: String::new(),
+            #[cfg(target_os = "linux")]
+            proton_gdk_runner: String::new(),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]

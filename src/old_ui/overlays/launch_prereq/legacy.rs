@@ -223,6 +223,60 @@ fn render_issue_sections(
 
     let mut sections = div().flex().flex_col().gap(px(12.));
 
+    if crate::ui::overlays::launch_prereq::architecture_visible(&check.architecture) {
+        use crate::ui::overlays::launch_prereq as architecture_ui;
+        #[cfg(not(target_arch = "aarch64"))]
+        let buttons = Vec::new();
+        #[cfg(target_arch = "aarch64")]
+        let mut buttons = Vec::new();
+        #[cfg(target_arch = "aarch64")]
+        if architecture_ui::windows_update_recommended(&check.architecture) {
+            let mut update = secondary_button(colors, t!("LaunchPrereq.prism.openUpdate"), close_enabled);
+            if close_enabled {
+                update = update.on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    if let Err(error) = crate::core::minecraft::package_architecture::open_windows_update() {
+                        crate::old_ui::components::toast::error(cx, format!("{}: {}", t!("LaunchPrereq.prism.openFailed"), error).into());
+                    }
+                });
+            }
+            buttons.push(update.into_any_element());
+        }
+        sections = sections.child(issue_card(
+            colors, lucide_gpui::icon!(wrench), colors.stat_orange_text,
+            t!("LaunchPrereq.architecture.title"),
+            architecture_ui::architecture_description(&check.architecture),
+            buttons,
+        ));
+    }
+    {
+        use crate::ui::overlays::launch_prereq as architecture_ui;
+        #[cfg(target_arch = "aarch64")]
+        if architecture_ui::third_party_emulation_visible(&check.architecture) {
+            let mut box64 = secondary_button(colors, "Box64EC / WOWBox64".into(), close_enabled);
+            let mut fex = secondary_button(colors, "FEX".into(), close_enabled);
+            if close_enabled {
+                box64 = box64.on_mouse_down(MouseButton::Left, |_, _, cx| architecture_ui::open_box64_docs(cx));
+                fex = fex.on_mouse_down(MouseButton::Left, |_, _, cx| architecture_ui::open_fex_docs(cx));
+            }
+            sections = sections.child(issue_card(
+                colors, lucide_gpui::icon!(wrench), colors.stat_orange_text,
+                t!("LaunchPrereq.emulation.experimentalTitle"),
+                t!("LaunchPrereq.emulation.experimentalDescription"),
+                vec![box64.into_any_element(), fex.into_any_element()],
+            ));
+        }
+        if architecture_ui::manual_game_input(check) {
+            let mut docs = secondary_button(colors, t!("LaunchPrereq.emulation.documentation"), close_enabled);
+            if close_enabled {
+                docs = docs.on_mouse_down(MouseButton::Left, |_, _, cx| architecture_ui::open_game_input_docs(cx));
+            }
+            sections = sections.child(issue_card(
+                colors, lucide_gpui::icon!(gamepad_2), colors.stat_orange_text,
+                t!("LaunchPrereq.issueGameInput.manualTitle"), t!("LaunchPrereq.issueGameInput.manualDescription"),
+                vec![docs.into_any_element()],
+            ));
+        }
+    }
     if check.developer_mode_required {
         let mut open_settings_button = secondary_button(
             colors,

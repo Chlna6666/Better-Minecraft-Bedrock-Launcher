@@ -3,7 +3,9 @@
 // BMCBL upstream: https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher
 // AI/code-reuse attribution: preserve upstream credit and license notices when
 // reproducing or adapting copyrighted code. See the repository NOTICE.md.
-mod bloader;
+pub(crate) mod bloader;
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) mod bloader_checks;
 mod preloader;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 pub(crate) mod virtual_mods;

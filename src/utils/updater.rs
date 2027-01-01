@@ -3,7 +3,7 @@ mod payload;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub(super) use payload::STAGE_PREFIX;
+pub(super) use payload::{STAGE_PREFIX, verify_current_image};
 #[cfg(windows)]
 pub use windows::update;
 
@@ -17,8 +17,18 @@ use serde::Deserialize;
 use std::time::Duration;
 use tracing::{debug, error, info, warn};
 
+/// Architecture of the launcher executable, not the host or the game.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum WindowsUpdateArchitecture {
+    X64,
+    Arm64,
+}
+
 #[derive(Clone, Debug, serde::Serialize, Deserialize)]
 pub struct WindowsUpdate {
+    architecture: WindowsUpdateArchitecture,
+    asset_name: String,
     size: u64,
     sha256: String,
 }
@@ -55,7 +65,7 @@ struct GitHubRelease {
     name: Option<String>,
     prerelease: bool,
     published_at: Option<String>,
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(windows)]
     assets: Vec<GitHubAsset>,
     body: Option<String>,
 }
@@ -198,9 +208,10 @@ pub async fn check_updates(owner: String, repo: String) -> Result<serde_json::Va
 
         // Linux installations keep their native package/update path. Never feed a
         // Windows payload to a non-Windows installation.
-        #[cfg(all(windows, target_arch = "x86_64"))]
-        let selected = payload::select(&r.tag_name, &r.assets);
-        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        #[cfg(windows)]
+        let selected = WindowsUpdateArchitecture::current()
+            .and_then(|architecture| payload::select(&r.tag_name, &r.assets, architecture));
+        #[cfg(not(windows))]
         let selected: Option<(&GitHubAsset, WindowsUpdate)> = None;
         let chosen_asset = selected.as_ref().map(|(asset, _)| *asset);
         let summary = ReleaseSummary {

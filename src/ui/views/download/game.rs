@@ -1,5 +1,8 @@
+use crate::core::minecraft::package_architecture::PackageArchitecture;
+use crate::core::version::settings::LoaderMode;
 use super::catalog::tag;
 use super::state::DownloadRemoteVersion;
+use crate::core::minecraft::game_package::{self, GDK_CDN_BASES};
 use crate::tasks::task_manager;
 use crate::ui::components::dropdown::{Dropdown, DropdownOption};
 use crate::ui::components::icon::themed_icon;
@@ -92,6 +95,7 @@ mod filter_tests {
         state.channel_filter = DownloadChannelFilter::All;
         state.versions = (0..632)
             .map(|index| DownloadRemoteVersion {
+                architecture: PackageArchitecture::X64,
                 date: None,
                 package_version: Some(format!("pkg-{index:04}").into()),
                 package_id: format!("package-{index}").into(),
@@ -296,7 +300,7 @@ fn version_filter<'a>(
             DownloadChannelFilter::Preview => version.version_type >= 2,
         };
         let requires_loader = state.loader_filter == DownloadLoaderFilter::LeviLamina;
-        if !channel_matches || (requires_loader && (!version.is_gdk || version.version_type != 0)) {
+        if !channel_matches || (requires_loader && (!version.is_gdk || version.architecture != PackageArchitecture::X64 || version.version_type != 0)) {
             return false;
         }
         if !trimmed_query.is_empty()
@@ -486,7 +490,7 @@ pub(super) fn render_game_panel(
     let local_versions = crate::ui::hooks::local_versions::snapshot(cx);
     let props = page_rows.iter().enumerate().map(|(index, row)| {
         let local_path = state.local_path_by_package.get(&row.package_id).cloned().or_else(|| {
-            let file_name = SharedString::from(format!("{}{}", row.version, if row.is_gdk { ".msixvc" } else { ".appx" }));
+            let file_name = catalog_file_name(&row.version, row.is_gdk, row.architecture);
             state.local_files.contains(&file_name).then(|| local_game_file_path(&file_name))
         });
         let operation = state.operations_by_package.get(&row.package_id);
@@ -496,7 +500,7 @@ pub(super) fn render_game_panel(
                 .map(|snapshot| task_stage_text(&snapshot.stage)).unwrap_or_else(|| t!("common.processing"))),
             latest: (if row.version_type >= 2 { latest_preview.as_ref() } else { latest_release.as_ref() }) == Some(&row.package_id),
             installed: local_versions.versions.iter().any(|installed| version_is_installed(row, installed)),
-            capability: row.is_gdk && row.version_type == 0 && state.levilamina_support_loaded
+            capability: row.is_gdk && row.architecture == PackageArchitecture::X64 && row.version_type == 0 && state.levilamina_support_loaded
                 && state.levilamina_support.supports_game(&row.version),
             first_row: index == 0,
         }
@@ -552,6 +556,29 @@ fn render_pager(cx: &mut App, c: &ThemeColors, total: usize, width: Pixels) -> D
     page.footer(c, go_to, cx, width)
 }
 
+fn catalog_file_name(version: &str, is_gdk: bool, architecture: PackageArchitecture) -> SharedString {
+    let stem = crate::core::minecraft::package_architecture::catalog_stem(version, architecture);
+    sanitize_game_file_name(&stem, &stem, is_gdk)
+}
+
+fn architecture_caption(architecture: PackageArchitecture) -> SharedString {
+    #[cfg(windows)]
+    {
+        use crate::core::minecraft::package_architecture::{compatibility, Compatibility};
+        let mode = match compatibility(architecture) {
+            Compatibility::Native => t!("LaunchPrereq.architecture.native"),
+            Compatibility::Emulated => t!("LaunchPrereq.architecture.emulated"),
+            Compatibility::Unsupported => t!("LaunchPrereq.architecture.unsupported"),
+            Compatibility::Unknown => t!("LaunchPrereq.architecture.unknown"),
+        };
+        format!("{} · {mode}", architecture.label()).into()
+    }
+    #[cfg(not(windows))]
+    {
+        architecture.label().into()
+    }
+}
+
 fn package_label(v: &DownloadRemoteVersion) -> SharedString {
     v.package_version
         .clone()
@@ -565,6 +592,8 @@ fn version_is_installed(
     let platform = if remote.is_gdk { "gdk" } else { "uwp" };
     let release = crate::ui::hooks::local_versions::edition(local)
         == crate::core::minecraft::paths::Edition::Release;
+    #[cfg(windows)]
+    if remote.architecture == PackageArchitecture::Unknown || remote.architecture != local.architecture { return false; }
     local.kind.eq_ignore_ascii_case(platform)
         && release == (remote.version_type == 0)
         && (local.version.as_ref() == remote.version.as_ref()
@@ -578,15 +607,18 @@ fn game_icon(version_type: i32) -> &'static str {
 // The row and the install shortcut describe exactly the same package.
 fn row_dialog(v: &DownloadRemoteVersion, path: Option<SharedString>) -> GameDialogState {
     GameDialogState {
+        icon: None,
+        choosing_icon: false,
         kind: if path.is_some() { GameDialogKind::LocalActions } else { GameDialogKind::ConfirmDownload },
         version: v.version.clone(),
         package_id: v.package_id.clone(),
         version_type: v.version_type,
         md5: v.md5.clone(),
         is_gdk: v.is_gdk,
+        architecture: v.architecture,
         cache_policy: Default::default(),
         import_after: None,
-        file_name: sanitize_game_file_name(&v.version, &v.version, v.is_gdk),
+        file_name: catalog_file_name(&v.version, v.is_gdk, v.architecture),
         local_path: path,
     }
 }
@@ -651,9 +683,10 @@ fn render_version_row(row: &VersionRow, i18n: &I18n) -> Stateful<Div> {
                         .text_size(px(12.))
                         .line_height(px(17.))
                         .text_color(c.text_secondary)
-                        .child(format!("{} · {} · {}",
+                        .child(format!("{} · {} · {} · {}",
                             channel_label(i18n, v.version_type),
                             if v.is_gdk { "GDK" } else { "UWP" },
+                            architecture_caption(v.architecture),
                             package_label(v),
                         )),
                 ),
@@ -783,7 +816,7 @@ pub(crate) fn open_content_install(
         .get(&package_id)
         .cloned();
     let version = SharedString::from(remote.version);
-    let file_name = sanitize_game_file_name(&version, &version, remote.is_gdk);
+    let file_name = catalog_file_name(&version, remote.is_gdk, remote.architecture);
     window.update(cx, |_, window, cx| {
         window.activate_window();
         open_game_dialog(
@@ -791,12 +824,15 @@ pub(crate) fn open_content_install(
             cx,
             GameDialogState {
                 kind: GameDialogKind::ConfirmDownload,
+                icon: None,
+                choosing_icon: false,
                 version,
                 file_name,
                 package_id,
                 version_type: remote.version_type,
                 md5: remote.md5.map(SharedString::from),
                 is_gdk: remote.is_gdk,
+                architecture: remote.architecture,
                 local_path,
                 cache_policy: Default::default(),
                 import_after: Some(import_after),
@@ -812,12 +848,10 @@ fn open_game_dialog(window: &mut Window, cx: &mut App, dialog: GameDialogState) 
     let keep_package = cx.try_global::<crate::ui::views::settings::state::SettingsPageState>()
         .is_none_or(|settings| settings.keep_downloaded_packages);
     cx.update_global(|state: &mut DownloadPageState, _cx| {
-        let selected_cdn_base = if dialog.is_gdk && dialog.local_path.is_none() {
-            state.game_preferred_cdn_base.clone().or_else(|| {
-                reqwest::Url::parse(dialog.package_id.as_ref())
-                    .ok()
-                    .map(|url| SharedString::from(url.origin().ascii_serialization()))
-            })
+        let selected_cdn_base = if dialog.is_gdk && dialog.local_path.is_none()
+            && game_package::supports_cdn(&dialog.package_id)
+        {
+            state.game_preferred_cdn_base.clone()
         } else {
             None
         };
@@ -836,7 +870,8 @@ fn open_game_dialog(window: &mut Window, cx: &mut App, dialog: GameDialogState) 
         state.game_dialog_cdn_results.clear();
         state.game_dialog_selected_cdn_base = selected_cdn_base;
         state.game_dialog_keep_package = keep_package;
-        state.game_dialog_install_levilamina = false;
+        state.game_dialog_loader_mode = if dialog.architecture == PackageArchitecture::X64 { LoaderMode::BLoader } else { LoaderMode::Vanilla };
+        state.game_dialog_install_levilamina = dialog.architecture == PackageArchitecture::X64;
         state.game_dialog_selected_levilamina_version = dialog
             .levilamina_versions(&state.levilamina_support)
             .into_iter()
@@ -847,6 +882,7 @@ fn open_game_dialog(window: &mut Window, cx: &mut App, dialog: GameDialogState) 
     if is_confirm_download {
         if dialog.is_gdk {
             super::ensure_levilamina_support_loaded(cx);
+            refresh_game_dialog_cdn(cx);
         }
         let version_name_label = t!("DownloadPage.install_instance_label");
         let folder_input = cx.new(|cx| {
@@ -861,7 +897,6 @@ fn open_game_dialog(window: &mut Window, cx: &mut App, dialog: GameDialogState) 
             }
         });
     }
-    refresh_game_dialog_cdn(cx);
 }
 
 fn local_game_file_path(file_name: &SharedString) -> SharedString {
@@ -884,6 +919,7 @@ pub(super) fn close_game_dialog(cx: &mut App) {
         state.game_dialog_cdn_error = None;
         state.game_dialog_cdn_results.clear();
         state.game_dialog_selected_cdn_base = None;
+        state.game_dialog_loader_mode = LoaderMode::BLoader;
         state.game_dialog_install_levilamina = false;
         state.game_dialog_selected_levilamina_version = SharedString::from("");
     });
@@ -943,33 +979,10 @@ fn sanitize_install_folder_name(raw_name: &str, fallback_file_name: &str) -> Sha
     SharedString::from(value)
 }
 
-fn apply_cdn_base(original_url: &str, base: &str) -> Result<String, String> {
-    let original = reqwest::Url::parse(original_url).map_err(|error| error.to_string())?;
-    let mut base_url = reqwest::Url::parse(base).map_err(|error| error.to_string())?;
-    base_url.set_path(original.path());
-    base_url.set_query(original.query());
-    base_url.set_fragment(None);
-    Ok(base_url.to_string())
-}
-
-pub(super) const GDK_CDN_BASES: [&str; 10] = [
-    "http://assets1.xboxlive.com",
-    "http://assets2.xboxlive.com",
-    "http://assets1.xboxlive.cn",
-    "http://assets2.xboxlive.cn",
-    "http://d1.xboxlive.cn",
-    "http://d2.xboxlive.cn",
-    "http://xvcf1.xboxlive.com",
-    "http://xvcf2.xboxlive.com",
-    "http://d1.xboxlive.com",
-    "http://d2.xboxlive.com",
-];
-
 fn can_probe_gdk_version(version: &DownloadRemoteVersion) -> bool {
     version.is_gdk && version.meta_present
         && !matches!(version.archival_status, Some(0 | 1))
-        && reqwest::Url::parse(version.package_id.as_ref())
-            .is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+        && game_package::supports_cdn(&version.package_id)
 }
 
 fn catalog_cdn_sample(state: &DownloadPageState) -> Option<(&SharedString, &SharedString)> {
@@ -1002,10 +1015,42 @@ pub(super) fn open_catalog_cdn(cx: &mut App) {
 fn active_cdn_package(state: &DownloadPageState) -> Option<&SharedString> {
     state.game_catalog_cdn_sample.as_ref().map(|(package, _)| package).or_else(|| {
         state.game_dialog.as_ref().and_then(|dialog| {
-            (dialog.is_gdk && dialog.local_path.is_none() && matches!(dialog.kind, GameDialogKind::ConfirmDownload))
+            (dialog.is_gdk && dialog.local_path.is_none() && game_package::supports_cdn(&dialog.package_id) && matches!(dialog.kind, GameDialogKind::ConfirmDownload))
                 .then_some(&dialog.package_id)
         })
     })
+}
+
+fn cdn_host(base: &str) -> &str {
+    base.split_once("://").map_or(base, |(_, host)| host)
+}
+
+fn cdn_detail(node: &GameDialogCdnResult, recommended: bool) -> SharedString {
+    if let Some(ms) = node.latency_ms {
+        let metrics = format!("{ms} ms · {:.1} MiB/s", 62.5 / node.sample_ms.max(1) as f64);
+        if recommended { format!("{} · {metrics}", t!("DownloadPage.cdn_recommended")).into() } else { metrics.into() }
+    } else if let Some(error) = node.error.as_deref().filter(|e| e.starts_with("HTTP ")) {
+        error.split_whitespace().take(2).collect::<Vec<_>>().join(" ").into()
+    } else {
+        t!("DownloadPage.cdn_failed")
+    }
+}
+
+fn verified_cdn(state: &DownloadPageState) -> Option<SharedString> {
+    let selected = state.game_dialog_selected_cdn_base.as_ref()?;
+    state.game_dialog_cdn_results.iter()
+        .find(|node| node.latency_ms.is_some() && &node.base == selected)
+        .map(|node| node.base.clone())
+}
+
+fn show_nodes(show: bool, cx: &mut App) {
+    cx.update_global(|state: &mut DownloadPageState, _| {
+        state.game_dialog_cdn_expanded = show;
+        if let Some(dialog) = state.game_dialog.as_mut() {
+            dialog.choosing_icon = false;
+        }
+        state.game_dialog_scroll.set_offset(point(px(0.), px(0.)));
+    });
 }
 
 pub(super) fn render_catalog_cdn(c: &ThemeColors, state: &DownloadPageState) -> Option<Div> {
@@ -1013,21 +1058,20 @@ pub(super) fn render_catalog_cdn(c: &ThemeColors, state: &DownloadPageState) -> 
     let c = &colors;
     let (_, version) = state.game_catalog_cdn_sample.as_ref()?;
     let selected = state.game_preferred_cdn_base.as_ref();
-    let automatic = state.game_dialog_cdn_results.iter().find(|result| result.latency_ms.is_some());
-    let automatic_details = automatic.and_then(|result| result.latency_ms)
-        .map_or_else(SharedString::default, |ms| format!("{ms} ms").into());
     use crate::ui::components::cdn_node;
     let mut body = v_stack().w_full().min_w(px(0.))
         .child(
             cdn_node::row(
                 c, "catalog-cdn-auto", t!("DownloadPage.catalog_cdn_auto"),
-                (!automatic_details.is_empty()).then_some(automatic_details),
+                None,
                 false, selected.is_none(), true,
             )
                 .on_click(|_, _, cx| cx.update_global(|s: &mut DownloadPageState, _| {
                     s.game_preferred_cdn_base = None;
                 })),
         );
+    body = body.child(div().px(px(8.)).pb(px(10.)).text_size(px(12.)).line_height(px(17.))
+        .text_color(c.text_secondary).child(t!("DownloadPage.cdn_help_collapsed")));
     if state.game_dialog_cdn_loading {
         body = body.child(div().text_size(px(13.)).text_color(c.text_secondary)
             .py(px(8.)).child(t!("DownloadPage.cdn_testing")));
@@ -1039,8 +1083,8 @@ pub(super) fn render_catalog_cdn(c: &ThemeColors, state: &DownloadPageState) -> 
         let base = result.base.clone();
         let measured = result.latency_ms.is_some();
         let row = cdn_node::row(
-            c, ("catalog-cdn-node", i), base.clone(),
-            Some(result.latency_ms.map_or_else(|| t!("DownloadPage.cdn_failed"), |ms| format!("{ms} ms").into())),
+            c, ("catalog-cdn-node", i), cdn_host(&base).to_owned().into(),
+            Some(cdn_detail(result, i == 0)),
             true, selected == Some(&base), measured,
         );
         body = body.child(if measured {
@@ -1089,13 +1133,10 @@ pub(super) fn refresh_game_dialog_cdn(cx: &mut App) {
 
     cx.spawn(async move |cx| {
         let request_package_id = package_id.clone();
-        let bases = GDK_CDN_BASES
-            .into_iter()
-            .map(std::string::ToString::to_string)
-            .collect::<Vec<_>>();
         let response = cx
             .background_spawn(async move {
-                crate::utils::network::probe_gdk_asset_cdns(package_id.to_string(), bases)
+                let url = reqwest::Url::parse(&package_id).map_err(|error| error.to_string())?;
+                crate::utils::network::probe_gdk_asset_cdns(game_package::cdn_nodes(&url))
             })
             .await;
 
@@ -1109,27 +1150,25 @@ pub(super) fn refresh_game_dialog_cdn(cx: &mut App) {
                     }
                     state.game_dialog_cdn_loading = false;
                     state.game_dialog_cdn_error = None;
+                    let selected = if state.game_catalog_cdn_sample.is_some() {
+                        &mut state.game_preferred_cdn_base
+                    } else {
+                        &mut state.game_dialog_selected_cdn_base
+                    };
+                    if !result.iter().any(|node| node.error.is_none()
+                        && selected.as_deref() == Some(node.base.as_str())) {
+                        *selected = None;
+                    }
                     state.game_dialog_cdn_results = result
-                        .results
                         .into_iter()
                         .map(|item| GameDialogCdnResult {
                             base: SharedString::from(item.base),
                             url: SharedString::from(item.url),
+                            sample_ms: item.sample_ms,
                             latency_ms: item.latency_ms,
                             error: item.error.map(SharedString::from),
                         })
                         .collect();
-                    if state.game_catalog_cdn_sample.is_none() {
-                        let preferred = state.game_preferred_cdn_base.clone().filter(|base| {
-                            state.game_dialog_cdn_results.iter()
-                                .any(|item| item.base == *base && item.latency_ms.is_some())
-                        });
-                        state.game_dialog_selected_cdn_base = preferred
-                            .or_else(|| result.recommended_base.map(SharedString::from))
-                            .or_else(|| state.game_dialog_cdn_results.iter().find_map(|item| {
-                                item.latency_ms.is_some().then(|| item.base.clone())
-                            }));
-                    }
                 });
             }
             Err(error) => {
@@ -1194,6 +1233,18 @@ fn start_game_operation(
             return;
         }
     };
+    if let Some(path) = dialog.icon {
+        match crate::assets::asset_source::load_image_asset(path)
+            .and_then(|asset| asset.ok_or_else(|| anyhow::anyhow!("Missing asset: {path}")))
+        {
+            Ok(bytes) => request.icon_png = Some(Arc::from(bytes.as_ref())),
+            Err(error) => {
+                toast::error(cx, SharedString::from(error.to_string()));
+                return;
+            }
+        }
+    }
+    request.loader_mode = cx.global::<DownloadPageState>().game_dialog_loader_mode;
     request.install_parent = cx
         .global::<DownloadPageState>()
         .game_dialog_install_parent
@@ -1256,7 +1307,7 @@ fn download_package_only(cx: &mut App, dialog: GameDialogState) {
     use crate::core::minecraft::game_package::{Acquisition, acquire};
     let package_id = dialog.package_id.clone();
     let file_name = sanitize_game_file_name(&dialog.file_name, &dialog.version, dialog.is_gdk);
-    let cdn = cx.global::<DownloadPageState>().game_dialog_selected_cdn_base.clone();
+    let cdn = verified_cdn(cx.global::<DownloadPageState>());
     let request = match build_game_install_request(&dialog, &file_name, "", cdn.as_deref(), None) {
         Ok(request) => request,
         Err(error) => {
@@ -1307,13 +1358,13 @@ fn build_game_install_request(
     use crate::core::minecraft::install::GameInstallRequest;
 
     let source = if let (true, Some(base)) = (dialog.is_gdk, selected_cdn_base) {
-        let url = apply_cdn_base(dialog.package_id.as_ref(), base)?;
-        GamePackageSource::catalog(&url, true)?
+        GamePackageSource::gdk_on_cdn(&dialog.package_id, base)?
     } else {
         GamePackageSource::catalog(&dialog.package_id, dialog.is_gdk)?
     };
 
     Ok(GameInstallRequest {
+        loader_mode: Default::default(),
         package_key: dialog.package_id.to_string(),
         version_label: dialog.version.to_string(),
         install_folder: install_folder.to_string(),
@@ -1325,6 +1376,7 @@ fn build_game_install_request(
             md5: dialog.md5.as_ref().map(ToString::to_string),
         },
         cache_policy: dialog.cache_policy,
+        icon_png: None,
         keep_downloaded_package: true,
         levilamina_version,
         levilamina_mod: None,
@@ -1431,17 +1483,22 @@ fn render_game_loader_choice(
     colors: &ThemeColors,
     width: Pixels,
     versions: Vec<String>,
+    mode: LoaderMode,
     install: bool,
     selected_version: &str,
 ) -> Dropdown {
+    let optional = usize::from(mode != LoaderMode::PreLoader);
     let selected = if install && !versions.is_empty() {
-        versions.iter().position(|version| version == selected_version).unwrap_or(0) + 1
+        versions.iter().position(|version| version == selected_version).unwrap_or(0) + optional
     } else {
         0
     };
-    let mut options = vec![DropdownOption::from(t!("DownloadPage.install_vanilla_loader"))];
+    let mut options = Vec::new();
+    if optional == 1 {
+        options.push(DropdownOption::from(t!("LoaderMode.none")));
+    }
     options.extend(versions.iter().map(|version| {
-        DropdownOption::from(SharedString::from(format!("LeviLamina {version}")))
+        DropdownOption::from(SharedString::from(version.clone()))
     }));
     let label = options[selected].label.clone();
     Dropdown::new(
@@ -1453,16 +1510,60 @@ fn render_game_loader_choice(
         selected,
         !versions.is_empty(),
         move |index, _, cx| {
-            let selected = index.checked_sub(1).and_then(|index| versions.get(index));
+            let selected = index.checked_sub(optional).and_then(|index| versions.get(index));
             cx.update_global(|state: &mut DownloadPageState, _| {
-                state.game_dialog_install_levilamina = selected.is_some();
+                if mode == LoaderMode::BLoader {
+                    state.game_dialog_install_levilamina = selected.is_some();
+                }
                 if let Some(version) = selected {
                     state.game_dialog_selected_levilamina_version = SharedString::from(version.as_str());
                 }
             });
         },
     )
-    .with_height(px(38.))
+    .with_height(px(34.))
+}
+
+fn select_install_icon(path: Option<&'static str>, cx: &mut App) {
+    cx.update_global(|state: &mut DownloadPageState, _| {
+        if let Some(dialog) = state.game_dialog.as_mut() {
+            dialog.icon = path;
+            dialog.choosing_icon = false;
+        }
+    });
+}
+
+fn install_icon_choices(
+    colors: &ThemeColors,
+    i18n: &I18n,
+    width: Pixels,
+    selected: &'static str,
+) -> Div {
+    use crate::ui::components::{instance::BUILTIN_ICONS, tooltip::Tooltip};
+    let columns = if width >= px(400.) { 8 } else { 6 };
+    let gap = px(6.);
+    let cell = ((width + gap) / columns as f32 - gap).max(px(0.));
+    let accent = colors.system_actions().accent;
+    v_stack().gap(px(8.))
+        .child(h_stack().items_center().justify_between()
+            .child(crate::ui::components::game_install::field_label(t!("TopNav.icon_builtin")))
+            .child(button::selectable(colors, "install-icon-default")
+                .text_size(px(12.)).text_color(colors.system_actions().accent_text)
+                .rounded(px(6.)).px(px(6.)).py(px(4.)).child(t!("TopNav.icon_default"))
+                .on_click(|_, _, cx| select_install_icon(None, cx))))
+        .children(BUILTIN_ICONS.chunks(columns).enumerate().map(|(row, icons)| {
+            h_stack().gap(gap).children(icons.iter().enumerate().map(|(column, preset)| {
+                let path = preset.path;
+                Tooltip::new(preset.name(i18n)).attach(
+                    button::selectable(colors, ("install-icon", row * columns + column))
+                        .size(cell).rounded(px(10.)).border_2()
+                        .border_color(if path == selected { accent } else { transparent_black() })
+                        .flex().items_center().justify_center()
+                        .child(img(path).size((cell - px(12.)).max(px(0.))).object_fit(ObjectFit::Contain))
+                        .on_click(move |_, _, cx| select_install_icon(Some(path), cx)),
+                )
+            }))
+        }))
 }
 
 pub(super) fn render_game_dialog(
@@ -1471,7 +1572,7 @@ pub(super) fn render_game_dialog(
     dialog: GameDialogState,
     folder_name_input: Option<&Entity<InputState>>,
     scroll_handle: &ScrollHandle,
-    viewport: Size<Pixels>,
+    window: &Window,
     install_parent: Option<std::path::PathBuf>,
     data_location: &crate::core::minecraft::paths::GameDataLocation,
     cdn_loading: bool,
@@ -1480,6 +1581,7 @@ pub(super) fn render_game_dialog(
     selected_cdn_base: Option<SharedString>,
     cdn_expanded: bool,
     loader_versions: Vec<String>,
+    loader_mode: LoaderMode,
     install_levilamina: bool,
     selected_levilamina_version: SharedString,
     keep_downloaded_package: bool,
@@ -1506,21 +1608,27 @@ pub(super) fn render_game_dialog(
 
     use crate::ui::components::game_install;
     let is_install = matches!(dialog.kind, GameDialogKind::ConfirmDownload);
-    let has_data_location =
+    let show_modes = cfg!(windows) && dialog.is_gdk && matches!(dialog.architecture, PackageArchitecture::X64 | PackageArchitecture::Arm64) && is_install;
+    let has_data_location = loader_mode == LoaderMode::BLoader &&
         cfg!(any(windows, target_os = "linux")) && dialog.is_gdk && is_install;
-    let layout = game_install::Layout::new(viewport, is_install, is_local_install_confirm, has_data_location);
-    let layout = if is_install && !dialog.is_gdk && !is_local_install_confirm {
-        layout.without_nodes()
-    } else { layout };
+    let layout = game_install::Layout::new(window.viewport_size(), is_install, has_data_location);
+    let field_width = layout.width - layout.inset * 2. - px(2.);
     let location_width = layout.location_width;
-    let field_height = px(38.);
+    let field_height = px(34.);
     let folder_name_editor = folder_name_input.filter(|_| is_install).map(|input| {
-        game_install::option_row(colors, t!("DownloadPage.install_instance_label"),
-            Input::new(input).neutral_shell().w(layout.control_width), true)
+        let label = game_install::field_label(t!("DownloadPage.install_instance_label"));
+        let editor = Input::new(input).neutral_shell();
+        if field_width >= px(364.) {
+            h_stack().items_center().gap(px(12.))
+                .child(label.flex_1())
+                .child(editor.w(field_width - px(116.)))
+        } else {
+            v_stack().gap(px(6.)).child(label).child(editor.w(field_width))
+        }
     });
     let locations = is_install.then(|| {
         let (install, path) = render_install_location(
-            colors, install_parent, location_width, field_height,
+            colors, window, install_parent, location_width, field_height, field_width,
         );
         let data = has_data_location.then(|| {
             crate::ui::components::game_data_location::render_with_size(
@@ -1532,7 +1640,7 @@ pub(super) fn render_game_dialog(
                 },
             )
         });
-        layout.form_locations(colors, install, path, data)
+        layout.form_locations(install, path, data)
     });
 
     let delete_notice = matches!(dialog.kind, GameDialogKind::ConfirmDelete).then(|| {
@@ -1567,41 +1675,71 @@ pub(super) fn render_game_dialog(
             .into_any_element()
     });
 
-    let loader_panel = is_install.then(|| {
-        let current = if loader_versions.is_empty() {
-            div().text_size(px(13.)).text_color(colors.text_secondary)
-                .child(t!("DownloadPage.install_vanilla_loader")).into_any_element()
-        } else {
-            render_game_loader_choice(
-                colors, layout.control_width, loader_versions, install_levilamina, &selected_levilamina_version,
-            ).into_any_element()
+    let mode_panel = show_modes.then(|| {
+        use crate::ui::components::tabs::{TabItem, Tabs, segmented_colors};
+        let available = dialog.architecture == PackageArchitecture::X64 && !loader_versions.is_empty();
+        let change = |mode, cx: &mut App| {
+            cx.update_global(|state: &mut DownloadPageState, _| {
+                if state.game_dialog_loader_mode == mode { return; }
+                state.game_dialog_loader_mode = mode;
+            });
         };
-        game_install::option_row(colors, t!("DownloadPage.install_loader_section"), current, false)
+        let picker = if field_width < px(412.) {
+            game_install::loader_picker(colors, field_width, loader_mode, available, true, change)
+                .with_height(field_height).into_any_element()
+        } else {
+            let mut choices = vec![
+                (LoaderMode::BLoader, "BLoader".into()),
+                (LoaderMode::Vanilla, t!("DownloadPage.install_vanilla_loader")),
+            ];
+            if available {
+                choices.insert(1, (LoaderMode::PreLoader, t!("LoaderMode.direct")));
+            }
+            let width = (field_width - px(8.)) / choices.len() as f32;
+            let items = choices.into_iter().map(|(mode, label)| {
+                TabItem::new(format!("install-mode-{mode:?}"), label, mode == loader_mode,
+                    move |_, cx| change(mode, cx))
+            }).collect();
+            Tabs::new("install-mode", &segmented_colors(colors), items)
+                .reference_segment().interruptible_indicator().height(field_height).item_width(width).into_any_element()
+        };
+        v_stack().gap(px(6.))
+            .child(game_install::field_label(t!("LoaderMode.title")))
+            .child(picker)
+            .when(dialog.architecture == PackageArchitecture::Arm64 && loader_mode == LoaderMode::BLoader, |panel| panel.child(div().text_size(px(12.)).text_color(colors.text_secondary).child(t!("BLoaderRuntime.armExperimental"))))
+            .child(game_install::loader_notice(colors, loader_mode).px(px(0.)).py(px(0.)))
+    });
+    let loader_panel = (is_install && loader_mode != LoaderMode::Vanilla && !loader_versions.is_empty()).then(|| {
+        h_stack().items_center().gap(px(10.)).child("LeviLamina")
+            .child(render_game_loader_choice(colors, layout.control_width, loader_versions,
+                loader_mode, install_levilamina, &selected_levilamina_version))
     });
 
     let cdn_panel = (dialog.is_gdk
+        && game_package::supports_cdn(&dialog.package_id)
         && matches!(dialog.kind, GameDialogKind::ConfirmDownload)
         && dialog.local_path.is_none())
     .then(|| {
-        // The form already owns a scroll handle. Retain the footer and version
-        // summary while letting a single wheel gesture traverse all the nodes.
         let summary = if cdn_loading {
             t!("DownloadPage.cdn_testing")
         } else if let Some(selected) = selected_cdn_base.as_ref() {
-            let host = selected.split_once("://").map_or(selected.as_ref(), |(_, host)| host);
-            let latency = cdn_results.iter().find(|node| node.base == *selected)
-                .and_then(|node| node.latency_ms);
-            latency.map_or_else(|| SharedString::from(host.to_owned()), |ms| format!("{host} · {ms} ms").into())
+            SharedString::from(cdn_host(selected).to_owned())
         } else {
             t!("DownloadPage.catalog_cdn_auto")
         };
         let nodes = (cdn_expanded && (cdn_loading || !cdn_results.is_empty())).then(|| {
-            let mut list = game_install::options(colors).flex_none().overflow_hidden();
+            let mut list = game_install::options(colors).flex_none().overflow_hidden()
+                .child(crate::ui::components::cdn_node::row(
+                    colors, "game-cdn-auto", t!("DownloadPage.catalog_cdn_auto"), None,
+                    false, selected_cdn_base.is_none(), true,
+                ).on_click(|_, _, cx| cx.update_global(|state: &mut DownloadPageState, _| {
+                    state.game_dialog_selected_cdn_base = None;
+                })));
             if cdn_results.is_empty() && cdn_loading {
                 for (index, base) in GDK_CDN_BASES.iter().enumerate() {
                     list = list.child(crate::ui::components::cdn_node::row(
-                        colors, ("game-cdn-pending", index), SharedString::from(*base),
-                        None, index > 0, false, false,
+                        colors, ("game-cdn-pending", index), SharedString::from(cdn_host(base).to_owned()),
+                        None, true, false, false,
                     ));
                 }
             }
@@ -1609,9 +1747,9 @@ pub(super) fn render_game_dialog(
                 let base = result.base.clone();
                 let measured = result.latency_ms.is_some();
                 let row = crate::ui::components::cdn_node::row(
-                    colors, ("game-cdn-node", index), base.clone(),
-                    Some(result.latency_ms.map_or_else(|| t!("DownloadPage.cdn_failed"), |ms| format!("{ms} ms").into())),
-                    index > 0, selected_cdn_base.as_ref() == Some(&base), measured,
+                    colors, ("game-cdn-node", index), cdn_host(&base).to_owned().into(),
+                    Some(cdn_detail(result, index == 0)),
+                    true, selected_cdn_base.as_ref() == Some(&base), measured,
                 );
                 let row = if measured {
                     row.on_click(move |event, _, cx| {
@@ -1627,53 +1765,99 @@ pub(super) fn render_game_dialog(
             }
             game_install::node_list(list)
         });
-        v_stack().gap(px(6.))
-            .child(
-                h_stack().items_center().gap(px(10.)).min_w(px(0.))
-                    .child(game_install::cdn_disclosure(colors, "game-cdn-expand", cdn_expanded)
-                        .on_click(move |event, _, cx| {
-                            if !event.standard_click() { return; }
+        if cdn_expanded {
+            return v_stack().gap(px(12.))
+                .child(h_stack().items_center().justify_between()
+                    .child(button::back_link(colors, "cdn-back", t!("common.back"))
+                        .on_click(|_, _, cx| show_nodes(false, cx)))
+                    .child(crate::ui::components::cdn_node::retest_button(colors, "game-cdn-retest", t!("DownloadPage.cdn_retest"))
+                        .when(cdn_loading, |b| b.opacity(0.55).cursor_default().tab_index(-1))
+                        .when(!cdn_loading, |b| b.on_click(|_, _, cx| refresh_game_dialog_cdn(cx)))))
+                .child(div().text_size(px(12.)).line_height(px(18.)).text_color(colors.text_secondary)
+                    .child(t!("DownloadPage.cdn_help_collapsed")))
+                .children(nodes)
+                .children(cdn_error.map(|error| div().text_size(px(12.)).text_color(colors.danger).child(error)));
+        }
+        let best = cdn_results.iter().find(|node| node.latency_ms.is_some());
+        game_install::options(colors).overflow_hidden()
+            .child(game_install::cdn_disclosure(colors, summary)
+                .on_click(|_, _, cx| show_nodes(true, cx)))
+            .child(div().border_t_1().border_color(colors.border).child(if let Some(node) = best {
+                let base = node.base.clone();
+                let selected = selected_cdn_base.as_ref() == Some(&base);
+                let accent = colors.system_actions().accent_text;
+                button::selectable(colors, "game-cdn-recommended")
+                    .flex().items_center().gap(px(9.)).px(px(14.)).min_h(px(40.)).flex_wrap()
+                    .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(accent)
+                        .child(t!("DownloadPage.cdn_recommended")))
+                    .child(div().min_w(px(0.)).flex_1().truncate().child(cdn_host(&base).to_owned()))
+                    .child(div().text_color(colors.text_secondary).text_size(px(12.)).child(cdn_detail(node, false)))
+                    .child(themed_icon(if selected { lucide_gpui::icon!(circle_check) } else { lucide_gpui::icon!(circle) },
+                        16., if selected { accent } else { colors.text_muted }))
+                    .on_click(move |event, _, cx| {
+                        if event.standard_click() {
                             cx.update_global(|state: &mut DownloadPageState, _| {
-                                state.game_dialog_cdn_expanded = !state.game_dialog_cdn_expanded;
-                                game_install::reveal_nodes(&state.game_dialog_scroll, state.game_dialog_cdn_expanded);
+                                state.game_dialog_selected_cdn_base = (!selected).then(|| base.clone());
                             });
-                        }))
-                    .child(div().flex_1().min_w(px(0.)).truncate().text_right().text_size(px(12.))
-                        .text_color(colors.text_secondary).child(summary))
-                    .when(cdn_expanded, |bar| bar.child(
-                        button::ghost_button(colors, "game-cdn-retest", t!("DownloadPage.cdn_retest"))
-                            .h(px(30.))
-                            .when(cdn_loading, |b| b.opacity(0.55).cursor_default().tab_index(-1))
-                            .when(!cdn_loading, |b| b.on_click(|event, _, cx| {
-                                if event.standard_click() { refresh_game_dialog_cdn(cx); }
-                            })))),
-            )
-            .children(nodes)
-            .children(cdn_error.filter(|_| cdn_expanded).map(|error| {
-                div().text_size(px(12.)).text_color(colors.danger).child(error)
+                        }
+                    }).into_any_element()
+            } else {
+                div().h(px(40.)).flex().items_center().px(px(14.)).text_size(px(12.)).text_color(colors.text_secondary)
+                    .child(if cdn_loading { t!("DownloadPage.cdn_testing") } else { t!("DownloadPage.cdn_unavailable") })
+                    .into_any_element()
             }))
     });
 
+    let icon = dialog.icon.unwrap_or_else(|| game_icon(dialog.version_type));
     let version_summary = is_install.then(|| {
-        layout.summary(colors,
-            game_icon(dialog.version_type),
-            format!("Minecraft {}", dialog.version).into(),
-            format!("{} · {}", channel_label(i18n, dialog.version_type),
+        let image = img(icon).size(px(42.)).flex_none().rounded(px(10.)).object_fit(ObjectFit::Contain);
+        let artwork = if cdn_expanded {
+            image.into_any_element()
+        } else {
+            crate::ui::components::tooltip::Tooltip::new(t!("TopNav.edit_icon")).attach(
+                button::selectable(colors, "install-edit-icon")
+                    .relative().flex_none().size(px(46.)).rounded(px(12.)).border_2()
+                    .border_color(if dialog.choosing_icon { colors.system_actions().accent } else { transparent_black() })
+                    .child(image)
+                    .child(div().absolute().right(px(-4.)).bottom(px(-4.)).size(px(20.))
+                        .rounded_full().border_1().border_color(colors.border).bg(colors.paper)
+                        .flex().items_center().justify_center()
+                        .child(themed_icon(lucide_gpui::icon!(pencil), 11., colors.text_primary)))
+                    .on_click(|_, _, cx| cx.update_global(|state: &mut DownloadPageState, _| {
+                        if let Some(dialog) = state.game_dialog.as_mut() {
+                            dialog.choosing_icon = !dialog.choosing_icon;
+                            state.game_dialog_scroll.set_offset(point(px(0.), px(0.)));
+                        }
+                    })),
+            ).into_any_element()
+        };
+        layout.heading(colors, artwork,
+            if cdn_expanded { t!("DownloadPage.cdn_nodes") } else { title.clone() },
+            format!("Minecraft {} · {} · {}", dialog.version, channel_label(i18n, dialog.version_type),
                 if dialog.is_gdk { "GDK" } else { "UWP" }).into())
     });
-    let body = v_stack().flex_none().gap(px(10.))
-        .when(is_install, |body| body.child(game_install::options(colors)
-            .children(folder_name_editor).children(locations).children(loader_panel)
-            .when(dialog.local_path.is_none(), |group| group.child(game_install::option_row(
-                colors, t!("GameSettings.keep_downloaded_game_package"),
-                crate::ui::components::toggle_switch::ToggleSwitch::new(
-                    "game-install-keep-package", colors, keep_downloaded_package, |cx| {
-                        cx.update_global(|state: &mut DownloadPageState, _| {
-                            state.game_dialog_keep_package = !state.game_dialog_keep_package;
-                        });
-                    },
-                ), false,
-            )))))
+    let keep_package = (is_install && dialog.local_path.is_none()).then(|| {
+        h_stack().items_center().justify_between().gap(px(12.))
+            .child(t!("GameSettings.keep_downloaded_game_package"))
+            .child(crate::ui::components::toggle_switch::ToggleSwitch::new(
+                "game-install-keep-package", colors, keep_downloaded_package, |cx| {
+                    cx.update_global(|state: &mut DownloadPageState, _| {
+                        state.game_dialog_keep_package = !state.game_dialog_keep_package;
+                    });
+                },
+            ))
+    });
+    let body = v_stack().flex_none().gap(px(if is_install { 12. } else { 16. })).text_size(px(13.))
+        .when(is_install && !cdn_expanded, |body| body
+            .when(dialog.choosing_icon, |body| body.child(install_icon_choices(colors, i18n, field_width, icon)))
+            .children(folder_name_editor)
+            .children(locations)
+            .children(mode_panel)
+            .when(loader_panel.is_some() || keep_package.is_some(), |body| body.child(
+                h_stack().w_full().items_center().justify_between().flex_wrap().gap(px(12.))
+                    .children(loader_panel)
+                    .children(keep_package)
+            )))
         .children(delete_notice)
         .children(cdn_panel.map(IntoElement::into_any_element))
         .children(dialog.local_path.clone().map(|path| {
@@ -1683,6 +1867,9 @@ pub(super) fn render_game_dialog(
         }));
 
     let footer = match dialog.kind {
+        GameDialogKind::ConfirmDownload if cdn_expanded => game_install::footer()
+            .child(render_dialog_button(&colors.system_actions(), t!("common.confirm"), true,
+                |_, cx| show_nodes(false, cx))),
         GameDialogKind::ConfirmDownload => game_install::footer()
             .when(dialog.local_path.is_none() && dialog.import_after.is_none(), |actions| {
                 let transfer = dialog.clone();
@@ -1697,6 +1884,7 @@ pub(super) fn render_game_dialog(
                     |_, cx| close_game_dialog(cx),
                 ))
             })
+            .child(div().flex_1())
             .child(render_dialog_button(
                 &colors.system_actions(),
                 if let Some(followup) = &dialog.import_after {
@@ -1717,11 +1905,11 @@ pub(super) fn render_game_dialog(
                             .as_ref()
                             .map(|input| input.read(cx).value());
                         let selected_cdn_base = cx.read_global(|state: &DownloadPageState, _cx| {
-                            state.game_dialog_selected_cdn_base.clone()
+                            verified_cdn(state)
                         });
                         let levilamina_version =
                             cx.read_global(|state: &DownloadPageState, _cx| {
-                                if !state.game_dialog_install_levilamina {
+                                if !state.install_levilamina() {
                                     return None;
                                 }
                                 let versions =
@@ -1773,11 +1961,49 @@ pub(super) fn render_game_dialog(
         scroll_handle, close_game_dialog)
 }
 
+fn compact_install_path(path: &str, fits: impl Fn(&str) -> bool) -> String {
+    use unicode_segmentation::UnicodeSegmentation;
+    if fits(path) {
+        return path.to_owned();
+    }
+    let mut boundaries: Vec<_> = path.grapheme_indices(true).map(|(i, _)| i).collect();
+    let count = boundaries.len();
+    boundaries.push(path.len());
+    // Reserve more space for the final folders, which distinguish similar installations.
+    let candidate = |keep: usize| {
+        let head = (keep * 2 + 2) / 5;
+        (&path[..boundaries[head]], &path[boundaries[count - (keep - head)]..])
+    };
+    let mut low = 0;
+    let mut high = count;
+    while low + 1 < high {
+        let mid = (low + high) / 2;
+        let (start, end) = candidate(mid);
+        if fits(&format!("{start}…{end}")) {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    let (start, end) = candidate(low);
+    let separators = ['/', '\\'];
+    let prefix = start.rfind(separators).map(|i| &start[..=i]);
+    let suffix = end.find(separators).map(|i| &end[i..]);
+    if let (Some(prefix), Some(suffix)) = (prefix, suffix)
+        && suffix.len() > 1 && prefix.len() + suffix.len() >= (start.len() + end.len()) / 2
+    {
+        return format!("{prefix}…{suffix}");
+    }
+    format!("{start}…{end}")
+}
+
 fn render_install_location(
     colors: &ThemeColors,
+    window: &Window,
     parent: Option<std::path::PathBuf>,
     width: Pixels,
     height: Pixels,
+    path_width: Pixels,
 ) -> (Div, AnyElement) {
     use crate::core::version::locations;
 
@@ -1794,13 +2020,19 @@ fn render_install_location(
         .map(std::path::Path::to_path_buf)
         .unwrap_or_else(locations::default_root);
     let directory_text: SharedString = directory.display().to_string().into();
-    let path_text = crate::ui::components::tooltip::Tooltip::new(directory_text.clone()).attach(div()
+    let style = window.text_style();
+    let visible_path = compact_install_path(&directory_text, |text| {
+        window.text_system()
+            .layout_line(text.to_owned(), px(12.), &[style.to_run(text.len())], None)
+            .width <= path_width - px(2.)
+    });
+    let path_text = crate::ui::components::tooltip::Tooltip::new(directory_text).attach(div()
         .id("game-install-directory-path")
         .text_size(px(12.))
         .text_color(colors.text_secondary)
         .min_w(px(0.))
         .truncate()
-        .child(directory_text)).into_any_element();
+        .child(visible_path)).into_any_element();
     let frame = div().flex().flex_col().gap(px(6.)).child(
         div()
             .text_size(px(12.))

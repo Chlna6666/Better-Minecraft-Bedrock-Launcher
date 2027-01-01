@@ -30,7 +30,8 @@ The dev profile uses `opt-level = 3` with line-tables-only debug info; release u
 
 `build.rs` writes `resource_size_report.json` and `resource_size_report.txt` on every build,
 covering images/icons (content deduplication plus release-only lossless PNG re-encoding), language
-data and BLoader source/embedded bytes. The final EXE size is added after linking:
+data. The legacy BLoader size fields remain for comparison, with `delivery: remote` and zero
+source and embedded bytes excluded from totals. The final EXE size is added after linking:
 
 ```powershell
 pwsh -File scripts/size-report.ps1
@@ -40,6 +41,28 @@ pwsh -File scripts/size-report.ps1 -NoBuild
 The script uses the same DX11-only build flags as the Windows release by default; `-NoBuild` reads existing
 artifacts. Pass `-Baseline <json>` to compare against a baseline containing `exe_bytes`.
 Raw resource/EXE measurements stay under `target/` and are not committed.
+
+### BLoader releases and runtime updates
+
+BMCBL builds and stable/nightly releases neither download nor embed BLoader. The independent
+BLoader release pipeline publishes `BLoader-v{semver}.windows.x64.zst` and
+`BLoader-v{semver}.windows.arm64.zst` with matching `.sha256` checksum files first; standard ZIP
+archives are separate developer downloads. BMCBL consumes the matching ZST from stable releases,
+not developer ZIP files, as the update source. See [BLOADER_PLUGIN_MODS](BLOADER_PLUGIN_MODS.md)
+for the package format and verification rules.
+
+Publish the matching machine update packages before shipping the runtime-download implementation
+in BMCBL. Releases containing only the legacy ZIP are not first-time automatic downloads; existing
+users may use only the verified current runtime for the appropriate game architecture while offline.
+A known legacy embedded pair may be verified and migrated once, not retained as a historical fallback.
+Release CI checks offline that zero BLoader bytes are embedded, and targeted unit tests cover the
+package contract.
+
+```powershell
+python scripts/check_bloader_delivery.py
+cargo test --locked -p bmcbl --lib core::minecraft::launcher::bloader::package::tests
+cargo test --locked -p bmcbl --lib core::inject::pe::tests
+```
 
 ### Linux taskbar icons
 
@@ -70,8 +93,17 @@ technical specification phase and is not yet available).
 `--no-default-features` keeps only the target-specific backend (Windows: DX11; Linux: Vulkan);
 stable and nightly both use explicit release flags independent of the development defaults:
 
-- Windows: `cargo build --release --bin BMCBL --locked --no-default-features` builds only DX11. Stable and nightly both package this single executable as a `BMCBL-x86_64-<tag>.windows.zst` update, a portable ZIP and a directory-selectable per-user installer.
+- Windows: `cargo build --release --bin BMCBL --locked --no-default-features --target <target>` builds only DX11. Stable and nightly build x86_64 (`x86_64-pc-windows-msvc`) and experimental ARM64 (`aarch64-pc-windows-msvc`), packaging each executable as an architecture-specific update (`BMCBL-x86_64-<tag>.windows.x64.zst` / `BMCBL-aarch64-<tag>.windows.arm64.zst`), portable ZIP and per-user installer. ARM64 is cross-compiled and statically packaged, not verified for game runtime compatibility on native hardware.
 - Linux: `cargo build --release --bin BMCBL --locked --no-default-features --features gpui-opengl` ships one Vulkan + OpenGL executable in DEB, RPM, AppImage and Flatpak packages.
+
+On Windows on Arm, the native host, launcher process, and game package architecture are
+detected separately. BLoader's ordinary x64 GDK path uses static PE imports and named
+pipes, not cross-architecture remote instruction writes; runtime behavior on Arm hardware
+remains unverified. Legacy UWP remote DLL injection is restricted to native x64 Windows
+with matching x64 processes and DLLs. Native Arm UWP uses system activation without
+the loader; it must not silently discard configured data redirection or custom cloud saves.
+Recognized hybrid ARM64EC/ARM64X images and incompatible native DLLs are excluded from
+the ordinary architecture-specific loader and update paths.
 
 Before packaging, CI checks the renderer crates and the shader payloads actually referenced by GPUI, GPUI 3D and the map editor in this build.
 Enable other backends explicitly as needed:
@@ -98,11 +130,15 @@ cargo check -p gpui --no-default-features --features nova-gfx-dx12
 `gfx-webgl` is a stub and `gfx-metal` still lacks offscreen rendering; DX11/DX12/Vulkan/OpenGL
 are the actively maintained backends.
 
-Windows packaging requires Python 3.14+ and NSIS 3 (older Python can use the `zstd` CLI):
+Windows packaging requires Python 3.14+, NSIS 3 and 7-Zip (older Python can use the `zstandard` module or `zstd` CLI). ARM64 cross-compilation requires MSVC ARM64 cross tools and Windows SDK, LLVM clang on PATH and `AR_aarch64_pc_windows_msvc` set to LLVM llvm-lib.exe:
 ```powershell
-python scripts/package_windows.py --binary target/release/BMCBL.exe --output-dir dist/windows --tag v0.3.0 --channel stable --makensis "${env:ProgramFiles(x86)}/NSIS/makensis.exe"
+rustup target add aarch64-pc-windows-msvc
+$env:Path = "C:\Program Files\LLVM\bin;$env:Path"
+$env:AR_aarch64_pc_windows_msvc = "C:\Program Files\LLVM\bin\llvm-lib.exe"
+cargo build --release --bin BMCBL --locked --no-default-features --target aarch64-pc-windows-msvc
+python scripts/package_windows.py --binary target/aarch64-pc-windows-msvc/release/BMCBL.exe --output-dir dist/windows-arm64 --tag v0.3.1 --channel stable --arch aarch64 --makensis "${env:ProgramFiles(x86)}/NSIS/makensis.exe"
 ```
-Use an empty output directory. The updater is one checksummed Zstandard frame with a declared size and a SHA-256 round-trip check. Clients verify mirror downloads against the asset size and SHA-256 from GitHub's API; they never install a ZIP or Setup as an update. The canonical release links directly to manual downloads in a non-semver companion release such as `windows-downloads-v0_3_0`. Stable `v0.3.0` alone also publishes the raw EXE on the canonical release for old updaters. Never attach Setup or the portable ZIP to a canonical release.
+Use an empty output directory. Pass `--arch x86_64` or `--arch aarch64` to match the built PE. Packaging checks the PE machine and hashes the extracted installer and ZIP payloads against that executable; publication verifies the decompressed updates, ZIP and NSIS payloads and exact-name SHA-256 sidecars again. Stable and nightly keep a byte-identical x64 `.windows.zst` migration alias for old v0.3.0 clients, which may skip individual releases; the alias is copied rather than recompressed and is never produced for ARM64. The default-enabled `LEGACY_X64_UPDATE_ALIAS` switch in `scripts/package_windows.py` should be set to `False` only after explicitly accepting manual upgrades for those clients; this saves release storage. Experimental ARM64 Setup has a separate installation entry and refuses to install on x64 Windows. The updater is one checksummed Zstandard frame with a declared size and a SHA-256 round-trip check. Clients verify mirror downloads against the asset size and SHA-256 from GitHub's API; they never install a ZIP or Setup as an update. The canonical release links directly to manual downloads in a non-semver companion release such as `windows-downloads-v0_3_0`. Stable `v0.3.0` alone also publishes the raw EXE on the canonical release for old updaters. Never attach Setup or the portable ZIP to a canonical release.
 
 ## 4. Test tiers
 
@@ -207,3 +243,9 @@ section.
 - Test output, raw benchmark data, screenshots and logs do not belong in `docs/`.
 - Commands in documentation must run against the current workspace; update this page when
   features or backends change.
+
+### Third-party emulation on Windows on Arm
+
+- Toolbox → Diagnostics manages the official stable WoA components Box64EC (x64 guest) and WOWBox64 (x86 guest), even without a game instance. Launch prerequisite checks reuse the same component status.
+- Download, update and repair only prepare SHA-256-verified components in BMCBL's private runtime directory. They never replace Prism, modify the system registry or write to System32 automatically. A matching configured provider path does not prove activation.
+- Prism is updated by Windows Update. Enabling or restoring Box64 is a manual action following the project documentation. FEX has only an experimental documentation link. Game compatibility on ARM hardware remains unverified.

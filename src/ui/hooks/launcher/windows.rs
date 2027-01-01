@@ -13,7 +13,6 @@ use crate::core::minecraft::launcher::preflight::{LaunchPlatform, detect_platfor
 use crate::core::minecraft::launcher::preflight::{
     LaunchPrerequisiteCheck, check_prerequisites,
 };
-use crate::core::minecraft::launcher::task::embedded_dll_version_string;
 use crate::core::minecraft::launcher::LaunchRequest;
 use crate::core::minecraft::launcher::task::{reserve_launch_task, run_reserved_launch};
 use crate::tasks::task_manager::{self, TaskSnapshot};
@@ -167,6 +166,8 @@ pub(crate) fn resume_after_uwp_check(version: PendingLaunchVersion, cx: &mut App
 }
 
 fn begin_prerequisite_check(pending_version: PendingLaunchVersion, cx: &mut App) -> Arc<str> {
+    #[cfg(target_arch = "aarch64")]
+    crate::ui::views::tools::emulation::close(crate::ui::views::tools::emulation::LAUNCH_SCOPE, cx);
     let version = launch_version_from_pending(&pending_version);
     let task_id: Arc<str> = reserve_launch_task(&launch_request(&version), crate::tasks::TaskStage::VERIFYING).into();
     let checking = t!("LaunchPrereq.operation.checking");
@@ -180,7 +181,7 @@ fn begin_prerequisite_check(pending_version: PendingLaunchVersion, cx: &mut App)
         state.begin(
             task_id.clone(), version.folder, version.name, version.version, version.kind,
             version.path, version.launch_args,
-            embedded_dll_version_string().map(SharedString::from).unwrap_or_default(),
+            SharedString::default(),
             std::time::Instant::now(),
         );
         state.world_account = pending_version.world_account;
@@ -322,12 +323,22 @@ pub fn sync_state(now: std::time::Instant, cx: &mut App) {
 }
 
 pub fn dismiss_prerequisites(cx: &mut App) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use crate::ui::views::tools::emulation;
+        if emulation::is_open(emulation::LAUNCH_SCOPE, cx) {
+            emulation::back(emulation::LAUNCH_SCOPE, cx);
+            return;
+        }
+    }
     if !cx.global::<LaunchPrereqState>().is_busy() {
         cancel_prerequisites(cx);
     }
 }
 
 pub fn cancel_prerequisites(cx: &mut App) {
+    #[cfg(target_arch = "aarch64")]
+    crate::ui::views::tools::emulation::close(crate::ui::views::tools::emulation::LAUNCH_SCOPE, cx);
     let task = cx.global::<LaunchPrereqState>().launch_task.clone();
     let cancelled = cx.update_global(|state: &mut LaunchPrereqState, _cx| {
         let version = state.version.as_ref().map(|version| version.name.clone());
@@ -350,6 +361,8 @@ pub fn cancel_prerequisites(cx: &mut App) {
 }
 
 pub fn recheck_prerequisites(cx: &mut App) {
+    #[cfg(target_arch = "aarch64")]
+    crate::ui::views::tools::emulation::close(crate::ui::views::tools::emulation::LAUNCH_SCOPE, cx);
     let version = cx.read_global(|state: &LaunchPrereqState, _cx| {
         if state.is_busy() {
             return None;

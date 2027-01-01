@@ -47,7 +47,9 @@ fn missing_glass_effect_enabled_defaults_to_true() {
     .expect("legacy config should deserialize");
 
     assert!(config.custom_style.glass_effect_enabled);
-    assert_eq!(config.custom_style.theme_mode, "light");
+    // A missing persisted preference follows the system default; explicitly
+    // malformed theme strings still use the existing normalization fallback.
+    assert_eq!(config.custom_style.theme_mode, super::defaults::default_theme_mode());
     assert_eq!(
         config.launcher.gpu_adapter_name,
         super::settings::default_gpu_adapter_name()
@@ -384,11 +386,34 @@ fn auto_check_updates_is_authoritative_when_both_fields_exist() {
 }
 
 #[test]
+fn bloader_auto_update_defaults_on_and_preserves_explicit_choice() {
+    assert!(super::settings::Launcher::default().bloader_auto_update);
+    let mut config = super::settings::default_config();
+    assert!(config.launcher.bloader_auto_update);
+    let saved = toml::to_string(&config).unwrap();
+    let legacy = saved.replace("bloader_auto_update = true\n", "");
+    assert_ne!(saved, legacy);
+    let loaded: super::settings::Config = toml::from_str(&legacy).unwrap();
+    assert!(loaded.launcher.bloader_auto_update);
+    for enabled in [false, true] {
+        config.launcher.bloader_auto_update = enabled;
+        let saved = toml::to_string(&config).unwrap();
+        let loaded: super::settings::Config = toml::from_str(&saved).unwrap();
+        assert_eq!(loaded.launcher.bloader_auto_update, enabled);
+    }
+}
+
+#[test]
 fn read_config_requires_startup_initialized_cache() {
     let _guard = clear_cache_for_test();
 
     let error = super::settings::read().expect_err("read should require cache init");
 
+    assert!(error.to_string().contains("not initialized"));
+    let error = super::settings::read_bloader_auto_update().expect_err("read should require cache init");
+    assert!(error.to_string().contains("not initialized"));
+    drop(_guard);
+    let error = super::settings::persist_bloader_auto_update(false).expect_err("save should require cache init");
     assert!(error.to_string().contains("not initialized"));
 }
 

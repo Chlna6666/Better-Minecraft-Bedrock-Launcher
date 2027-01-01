@@ -333,8 +333,10 @@ fn is_trivial_candidate_failure(path: &Path, error: &CoreError) -> bool {
     }
 }
 
-fn is_non_retryable_candidate_error(error: &CoreError) -> bool {
+fn is_non_retryable_candidate_error(error: &CoreError, has_alternative: bool) -> bool {
     matches!(error, CoreError::ChecksumMismatch(_))
+        || (has_alternative && matches!(error, CoreError::Request(e)
+            if e.status() == Some(reqwest::StatusCode::FORBIDDEN)))
 }
 
 fn resolve_thread_count(preferred: Option<usize>) -> usize {
@@ -378,6 +380,7 @@ impl DownloaderManager {
         url: String,
         dest: PathBuf,
         options: &DownloadOptions,
+        has_alternative: bool,
     ) -> Result<CoreResult<PathBuf>, CoreError> {
         let configured_threads = resolve_thread_count(options.threads);
         let task_control = task_control(task_id)
@@ -438,7 +441,7 @@ impl DownloaderManager {
                         if is_trivial_candidate_failure(&temp_dest, &error) {
                             return Err(error);
                         }
-                        if is_non_retryable_candidate_error(&error) {
+                        if is_non_retryable_candidate_error(&error, has_alternative) {
                             return Err(error);
                         }
                         if retry < 3 {
@@ -483,7 +486,7 @@ impl DownloaderManager {
                     if is_trivial_candidate_failure(&temp_dest, &e) {
                         return Ok(CoreResult::Error(e));
                     }
-                    if is_non_retryable_candidate_error(&e) {
+                    if is_non_retryable_candidate_error(&e, has_alternative) {
                         return Ok(CoreResult::Error(e));
                     }
                     if retry < 3 {
@@ -506,7 +509,7 @@ impl DownloaderManager {
                     if is_trivial_candidate_failure(&temp_dest, &e) {
                         return Err(e);
                     }
-                    if is_non_retryable_candidate_error(&e) {
+                    if is_non_retryable_candidate_error(&e, has_alternative) {
                         return Err(e);
                     }
                     if retry < 3 {
@@ -542,6 +545,9 @@ impl DownloaderManager {
         let total = urls.len();
         let mut last_error = None;
         for (index, url) in urls.iter().cloned().enumerate() {
+            if crate::tasks::task_manager::is_cancelled(task_id) {
+                return Ok(CoreResult::Cancelled);
+            }
             info!(
                 target: "bmcbl::operation",
                 candidate = index + 1, candidate_count = total,
@@ -554,7 +560,7 @@ impl DownloaderManager {
                 url
             );
             match self
-                .download_one(task_id, url.clone(), dest.to_path_buf(), options)
+                .download_one(task_id, url.clone(), dest.to_path_buf(), options, index + 1 < total)
                 .await
             {
                 Ok(CoreResult::Success(path)) => return Ok(CoreResult::Success(path)),

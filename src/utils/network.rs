@@ -22,98 +22,82 @@ pub struct CdnProbeResult {
     pub base: String,
     pub url: String,
     pub latency_ms: Option<u64>,
+    pub sample_ms: u64,
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct CdnProbeResponse {
-    pub recommended_base: Option<String>,
-    pub results: Vec<CdnProbeResult>,
+pub fn probe_gdk_asset_cdns(
+    nodes: impl Iterator<Item = (&'static str, Url)>,
+) -> Result<Vec<CdnProbeResult>, String> {
+    let client = crate::http::proxy::clients::download_client().map_err(|e| e.to_string())?;
+    Ok(crate::tasks::runtime::app_runtime()?.block_on(probe_nodes(&client, nodes)))
 }
 
-pub fn probe_gdk_asset_cdns(
-    original_url: String,
-    bases: Vec<String>,
-) -> Result<CdnProbeResponse, String> {
-    let original = Url::parse(&original_url).map_err(|e| format!("Invalid original_url: {}", e))?;
-    let client = blocking_client().map_err(|e| e.to_string())?;
-
-    let mut unique_bases = Vec::new();
-    for base in bases {
-        let trimmed = base.trim_end_matches('/').to_string();
-        if !unique_bases
-            .iter()
-            .any(|b: &String| b.eq_ignore_ascii_case(&trimmed))
-        {
-            unique_bases.push(trimmed);
-        }
-    }
-
-    let mut results = Vec::with_capacity(unique_bases.len());
-    for base in unique_bases {
-        let mut base_url =
-            Url::parse(&base).map_err(|e| format!("Invalid base url '{}': {}", base, e))?;
-        base_url.set_path(original.path());
-        base_url.set_query(original.query());
-        base_url.set_fragment(None);
-
+pub(crate) async fn probe_nodes(
+    client: &reqwest::Client,
+    nodes: impl Iterator<Item = (&'static str, Url)>,
+) -> Vec<CdnProbeResult> {
+    use futures::future::join_all;
+    // A HEAD error (including 405) does not determine GET availability.
+    let mut nodes = join_all(nodes.map(|(base, url)| async move {
         let start = Instant::now();
-        let mut response = client
-            .head(base_url.clone())
-            .timeout(Duration::from_secs(5))
-            .send();
-
-        if let Ok(ref resp) = response {
-            if resp.status().as_u16() == 405 {
-                response = client
-                    .get(base_url.clone())
-                    .header("Range", "bytes=0-0")
-                    .timeout(Duration::from_secs(5))
-                    .send();
-            }
+        let response = client
+            .head(url.clone())
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await;
+        let latency = response.ok().map(|_| start.elapsed().as_millis() as u64);
+        (base, url, latency)
+    }))
+    .await;
+    nodes.sort_by_key(|node| node.2.unwrap_or(u64::MAX));
+    let mut results = join_all(nodes.into_iter().map(|(base, url, latency)| async move {
+        let start = Instant::now();
+        let error = sample_package(client, &url).await.err();
+        let sample_ms = start.elapsed().as_millis() as u64;
+        CdnProbeResult {
+            base: base.into(),
+            url: url.into(),
+            latency_ms: error.is_none().then_some(latency.unwrap_or(sample_ms)),
+            sample_ms,
+            error,
         }
+    }))
+    .await;
+    results.sort_by_key(|node| node.latency_ms.map_or(u64::MAX, |ms| ms + node.sample_ms));
+    results
+}
 
-        results.push(match response {
-            Ok(resp) => {
-                let status = resp.status();
-                if status.is_success() || status.is_redirection() || status.as_u16() == 206 {
-                    CdnProbeResult {
-                        base,
-                        url: base_url.to_string(),
-                        latency_ms: Some(start.elapsed().as_millis() as u64),
-                        error: None,
-                    }
-                } else {
-                    CdnProbeResult {
-                        base,
-                        url: base_url.to_string(),
-                        latency_ms: None,
-                        error: Some(format!("HTTP {}", status)),
-                    }
-                }
-            }
-            Err(error) => CdnProbeResult {
-                base,
-                url: base_url.to_string(),
-                latency_ms: None,
-                error: Some(error.to_string()),
-            },
-        });
+async fn sample_package(client: &reqwest::Client, url: &Url) -> Result<(), String> {
+    use reqwest::header::{CONTENT_RANGE, RANGE};
+    const SIZE: usize = 65536;
+    let mut response = crate::http::download::apply_request_headers(client.get(url.clone()))
+        .header(RANGE, format!("bytes=0-{}", SIZE - 1))
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await
+        .map_err(|e| e.without_url().to_string())?;
+    if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+        return Err(format!("HTTP {}", response.status()));
     }
-
-    results.sort_by(|a, b| match (a.latency_ms, b.latency_ms) {
-        (Some(la), Some(lb)) => la.cmp(&lb),
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => a.base.cmp(&b.base),
-    });
-
-    let recommended_base = results
-        .iter()
-        .find_map(|result| result.latency_ms.map(|_| result.base.clone()));
-
-    Ok(CdnProbeResponse {
-        recommended_base,
-        results,
-    })
+    crate::http::download::validate_response(url.as_str(), &response).map_err(|e| e.to_string())?;
+    let total = response
+        .headers()
+        .get(CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("bytes 0-65535/"))
+        .and_then(|v| v.parse::<u64>().ok());
+    if total.unwrap_or_default() < SIZE as u64 {
+        return Err("Invalid Content-Range".into());
+    }
+    let mut received = 0;
+    while received < SIZE {
+        let chunk = response
+            .chunk()
+            .await
+            .map_err(|e| e.without_url().to_string())?
+            .ok_or("Incomplete sample")?;
+        received += chunk.len();
+    }
+    Ok(())
 }

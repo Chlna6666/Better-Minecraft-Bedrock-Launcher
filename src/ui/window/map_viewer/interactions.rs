@@ -4046,6 +4046,7 @@ mod resource_package_tests {
             let path = temp.path().join(folder);
             std::fs::create_dir_all(path.join("data/resource_packs/vanilla/textures")).unwrap();
             LaunchVersionEntry {
+                architecture: Default::default(),
                 folder: folder.into(),
                 name: folder.into(),
                 version: version.into(),

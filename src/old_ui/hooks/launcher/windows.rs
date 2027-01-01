@@ -13,7 +13,6 @@ use crate::core::minecraft::launcher::preflight::{LaunchPlatform, detect_platfor
 use crate::core::minecraft::launcher::preflight::{
     LaunchPrerequisiteCheck, check_prerequisites,
 };
-use crate::core::minecraft::launcher::task::embedded_dll_version_string;
 use crate::core::minecraft::launcher::LaunchRequest;
 use crate::core::minecraft::launcher::task::{reserve_launch_task, run_reserved_launch};
 use crate::tasks::task_manager::{self, TaskSnapshot};
@@ -170,7 +169,7 @@ fn begin_prerequisite_check(pending_version: PendingLaunchVersion, cx: &mut App)
     cx.update_global(|state: &mut LauncherState, _| state.begin(
         task_id.clone(), version.folder, version.name, version.version, version.kind,
         version.path, version.launch_args,
-        embedded_dll_version_string().map(SharedString::from).unwrap_or_default(),
+        SharedString::default(),
         std::time::Instant::now(),
     ));
     spawn_launcher_snapshot_pump(task_id.clone(), cx);

@@ -3,7 +3,7 @@
 use crate::core::linux_runtime::RuntimeComponentStatus;
 use crate::tasks::task_manager::TaskSnapshot;
 use crate::ui::components::tooltip::Tooltip;
-use crate::ui::components::{button, modal, progress, scroll::ScrollableElement as _};
+use crate::ui::components::{button, dialog, modal, progress, scroll::ScrollableElement as _};
 use crate::ui::hooks::use_linux_runtime::{
     authorize_and_install, can_authorize_install, cancel, dismiss, open_proton_gdk_settings,
     recheck, toggle_assets, toggle_details,
@@ -294,9 +294,6 @@ pub fn render(state: &LinuxRuntimeState, c: &ThemeColors) -> AnyElement {
             };
             body = body.child(
                 div()
-                    .rounded(px(10.))
-                    .bg(c.surface)
-                    .px(px(12.))
                     .py(px(4.))
                     .flex()
                     .flex_col()
@@ -629,71 +626,22 @@ pub fn render(state: &LinuxRuntimeState, c: &ThemeColors) -> AnyElement {
     } else {
         (later.into_any_element(), primary)
     };
-    let surface = modal::surface(c.paper, c.border, px(620.), px(500.), px(18.))
+    let surface = dialog::container(c, px(620.))
+        .h(px(500.))
         .id("linux-setup-dialog")
-        .shadow_lg()
         .child(
-            div()
+            v_stack()
                 .id("linux-setup-heading")
                 .flex_none()
-                .px(px(20.))
-                .pt(px(19.))
-                .pb(px(14.))
-                .border_b_1()
-                .border_color(c.border)
-                .flex()
-                .items_start()
-                .gap(px(12.))
+                .child(dialog::title_bar(c, t!("LinuxRuntime.setup_title"), dismiss))
                 .child(
                     div()
-                        .size(px(38.))
-                        .flex_none()
-                        .rounded(px(11.))
-                        .bg(c.surface)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            svg()
-                                .path(if ready {
-                                    lucide_gpui::icon!(circle_check)
-                                } else {
-                                    lucide_gpui::icon!(package)
-                                })
-                                .size(px(20.))
-                                .text_color(if ready { c.stat_green_text } else { c.accent }),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.))
-                        .child(
-                            div()
-                                .text_size(px(18.))
-                                .font_weight(FontWeight::BOLD)
-                                .child(t!("LinuxRuntime.setup_title")),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(c.text_secondary)
-                                .child(subtitle),
-                        ),
-                )
-                .child(
-                    button::IconButton::new("linux-setup-close", lucide_gpui::icon!(x))
-                        .icon_color(c.text_secondary)
-                        .icon_size(15.)
-                        .size(px(30.))
-                        .rounded_full()
-                        .bg(c.surface)
-                        .hover_fill(c.surface_hover)
-                        .flex_none()
-                        .on_click(|_, _, cx| dismiss(cx)),
+                        .px(px(24.))
+                        .pb(px(12.))
+                        .text_size(px(13.))
+                        .line_height(px(19.))
+                        .text_color(if ready { c.stat_green_text } else { c.text_secondary })
+                        .child(subtitle),
                 ),
         )
         .child(
@@ -703,7 +651,7 @@ pub fn render(state: &LinuxRuntimeState, c: &ThemeColors) -> AnyElement {
                 .min_h(px(0.))
                 .overflow_y_scrollbar()
                 .scrollbar_width(px(6.))
-                .px(px(20.))
+                .px(px(24.))
                 .py(px(14.))
                 .child(body),
         )
@@ -711,8 +659,8 @@ pub fn render(state: &LinuxRuntimeState, c: &ThemeColors) -> AnyElement {
             div()
                 .id("linux-setup-footer")
                 .flex_none()
-                .px(px(20.))
-                .py(px(13.))
+                .px(px(24.))
+                .py(px(12.))
                 .border_t_1()
                 .border_color(c.border)
                 .flex()

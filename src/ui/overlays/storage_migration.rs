@@ -44,6 +44,13 @@ pub(crate) fn visible(cx: &App) -> bool {
         .is_some_and(|state| state.migration.is_some() || state.manual.is_some())
 }
 
+/// The initial storage decision must resolve before reading its instance root.
+/// Opening the manual migration scheduler does not suspend normal refreshes.
+pub(crate) fn startup_pending(cx: &App) -> bool {
+    cx.try_global::<StorageMigrationState>()
+        .is_some_and(|state| state.migration.is_some())
+}
+
 pub(crate) fn working(cx: &App) -> bool {
     cx.try_global::<StorageMigrationState>()
         .is_some_and(|state| matches!(state.phase, Phase::Working(_)))
@@ -220,6 +227,12 @@ fn dismiss(cx: &mut App) {
         crate::startup::start_main_services(&config);
     }
     crate::app::start_services_when_visible(cx);
+    // Keeping portable storage or choosing "later" leaves this process
+    // alive. Refresh now if the initial home load was deferred.
+    crate::ui::hooks::local_versions::ensure_loaded(
+        crate::ui::hooks::local_versions::VersionRefresh::IfNeeded,
+        cx,
+    );
 }
 
 fn apply(choice: Choice, cx: &mut App) {

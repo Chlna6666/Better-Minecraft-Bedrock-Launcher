@@ -50,23 +50,23 @@ pub fn is_file_patched(exe_path: &Path) -> bool {
     if read_patch_marker(&mut file).ok().flatten().is_some() {
         return true;
     }
-    check_inject_section(&mut file).unwrap_or(false)
+    injected_import(&mut file).ok().flatten().is_some()
 }
 
-fn check_inject_section(file: &mut File) -> io::Result<bool> {
+fn injected_import(file: &mut File) -> io::Result<Option<String>> {
     file.seek(SeekFrom::Start(0))?;
 
     let mut cursor = io::BufReader::new(file);
     let e_magic = cursor.read_u16::<LittleEndian>()?;
     if e_magic != IMAGE_DOS_SIGNATURE {
-        return Ok(false);
+        return Ok(None);
     }
     cursor.seek(SeekFrom::Start(0x3C))?;
     let e_lfanew = cursor.read_u32::<LittleEndian>()? as u64;
 
     cursor.seek(SeekFrom::Start(e_lfanew))?;
     if cursor.read_u32::<LittleEndian>()? != IMAGE_NT_SIGNATURE {
-        return Ok(false);
+        return Ok(None);
     }
 
     cursor.seek(SeekFrom::Current(2))?;
@@ -82,12 +82,76 @@ fn check_inject_section(file: &mut File) -> io::Result<bool> {
     for _ in 0..number_of_sections {
         cursor.read_exact(&mut name)?;
         if name == *INJECT_SECTION_NAME {
-            return Ok(true);
+            let size = cursor.read_u32::<LittleEndian>()?;
+            let rva = cursor.read_u32::<LittleEndian>()?;
+            cursor.seek(SeekFrom::Current(4))?;
+            let raw = u64::from(cursor.read_u32::<LittleEndian>()?);
+            // BMCBL places its own descriptor first in .nimp.
+            cursor.seek(SeekFrom::Start(raw + 12))?;
+            let offset = cursor.read_u32::<LittleEndian>()?.wrapping_sub(rva);
+            if offset >= size {
+                return Err(io::Error::other("Invalid .nimp descriptor"));
+            }
+            cursor.seek(SeekFrom::Start(raw + u64::from(offset)))?;
+            let mut bytes = Vec::new();
+            for _ in 0..(size - offset).min(260) {
+                let byte = cursor.read_u8()?;
+                if byte == 0 {
+                    return Ok(Some(String::from_utf8_lossy(&bytes).into_owned()));
+                }
+                bytes.push(byte);
+            }
+            return Err(io::Error::other("Invalid .nimp name"));
         }
         cursor.seek(SeekFrom::Current(32))?; // rest of IMAGE_SECTION_HEADER
     }
 
-    Ok(false)
+    Ok(None)
+}
+
+/// Stage changes beside the executable. Never stack imports or replace a clean
+/// executable with a backup left over from a previous game version.
+pub(crate) fn select_import(exe: &Path, target: Option<&str>) -> Result<(), String> {
+    let mut file = File::open(exe).map_err(|e| e.to_string())?;
+    let current = injected_import(&mut file).map_err(|e| e.to_string())?;
+    let marked = read_patch_marker(&mut file)
+        .map_err(|e| e.to_string())?
+        .is_some();
+    drop(file);
+    if current.as_deref() == target && (target.is_some() || !marked) {
+        return Ok(());
+    }
+    let dir = exe.parent().ok_or("Invalid game directory")?;
+    let staged = tempfile::NamedTempFile::new_in(dir)
+        .map_err(|e| e.to_string())?
+        .into_temp_path();
+    fs::copy(exe, &staged).map_err(|e| e.to_string())?;
+    if marked || current.is_some() {
+        if !try_restore_from_marker(&staged).map_err(|e| e.to_string())? || is_file_patched(&staged)
+        {
+            return Err("无法确认原版 PE 头，请先修复游戏文件".into());
+        }
+    }
+    if let Some(dll) = target {
+        if current.is_none() && !marked {
+            if let Err(error) = ensure_backup(exe) {
+                warn!("无法创建 EXE 备份，将使用 PE 自标记还原: {error}");
+            }
+        }
+        inject_dll_import(&staged, dll, None)?;
+        let mut file = File::open(&staged).map_err(|e| e.to_string())?;
+        if injected_import(&mut file)
+            .map_err(|e| e.to_string())?
+            .as_deref()
+            != target
+            || read_patch_marker(&mut file)
+                .map_err(|e| e.to_string())?
+                .is_none()
+        {
+            return Err("PE 导入表校验失败".into());
+        }
+    }
+    staged.persist(exe).map_err(|e| e.to_string())
 }
 
 #[derive(Debug, Clone)]
@@ -529,6 +593,75 @@ mod tests {
             .as_nanos();
         p.push(format!("bmcb_pe_test_{}_{}_{}_{}", name, pid, now, "x.exe"));
         p
+    }
+
+    /// Minimal PE32+ fixture with one original import and room for another section.
+    /// This tests file rewriting only; the fixture is never executed or loaded.
+    fn fixture_pe64(machine: u16) -> Vec<u8> {
+        let mut bytes = vec![0u8; 0x600];
+        let pe = 0x80usize;
+        let optional = pe + 24;
+        let section = optional + 0xF0;
+        let put16 = |bytes: &mut [u8], off: usize, value: u16| {
+            bytes[off..off + 2].copy_from_slice(&value.to_le_bytes());
+        };
+        let put32 = |bytes: &mut [u8], off: usize, value: u32| {
+            bytes[off..off + 4].copy_from_slice(&value.to_le_bytes());
+        };
+
+        put16(&mut bytes, 0, IMAGE_DOS_SIGNATURE);
+        put32(&mut bytes, 0x3C, pe as u32);
+        put32(&mut bytes, pe, IMAGE_NT_SIGNATURE);
+        put16(&mut bytes, pe + 4, machine);
+        put16(&mut bytes, pe + 6, 1);
+        put16(&mut bytes, pe + 20, 0xF0);
+        put16(&mut bytes, pe + 22, 0x22);
+        put16(&mut bytes, optional, IMAGE_NT_OPTIONAL_HDR64_MAGIC);
+        put32(&mut bytes, optional + 8, 0x200);
+        put32(&mut bytes, optional + 32, 0x1000);
+        put32(&mut bytes, optional + 36, 0x200);
+        put32(&mut bytes, optional + 56, 0x2000);
+        put32(&mut bytes, optional + 60, 0x400);
+        put32(&mut bytes, optional + 108, 16);
+        put32(&mut bytes, optional + 120, 0x1020);
+        put32(&mut bytes, optional + 124, 40);
+        bytes[section..section + 8].copy_from_slice(b".idata\0\0");
+        put32(&mut bytes, section + 8, 0x200);
+        put32(&mut bytes, section + 12, 0x1000);
+        put32(&mut bytes, section + 16, 0x200);
+        put32(&mut bytes, section + 20, 0x400);
+        put32(&mut bytes, section + 36, IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ);
+        put32(&mut bytes, 0x420, 0x1080);
+        put32(&mut bytes, 0x42C, 0x1060);
+        put32(&mut bytes, 0x430, 0x1090);
+        bytes[0x460..0x46D].copy_from_slice(b"KERNEL32.dll\0");
+
+        bytes
+    }
+
+    #[test]
+    fn loader_mode_switch_restores_original_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        for machine in [0x8664, 0xAA64] {
+            let exe = dir.path().join(format!("fixture-{machine:04x}.exe"));
+            let original = fixture_pe64(machine);
+            fs::write(&exe, &original).unwrap();
+            for dll in [
+                "BLoader.dll",
+                r"mods\PreLoader\PreLoader.dll",
+                "BLoader.dll",
+            ] {
+                select_import(&exe, Some(dll)).unwrap();
+                assert_eq!(
+                    injected_import(&mut File::open(&exe).unwrap())
+                        .unwrap()
+                        .as_deref(),
+                    Some(dll)
+                );
+            }
+            select_import(&exe, None).unwrap();
+            assert_eq!(fs::read(&exe).unwrap(), original);
+        }
     }
 
     #[test]

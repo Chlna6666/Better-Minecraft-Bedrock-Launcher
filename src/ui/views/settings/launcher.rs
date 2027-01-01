@@ -17,6 +17,24 @@ pub(super) mod connectivity;
 mod download;
 pub(super) mod logs;
 
+fn bloader_auto_update_row(colors: &ThemeColors, state: &SettingsPageState) -> Stateful<Div> {
+    use crate::ui::components::toggle_switch::ToggleSwitch;
+    super::rows::form_row(colors)
+        .id("settings-bloader-autoupdate")
+        .child(super::common::card_text(
+            colors,
+            t!("LauncherSettings.bloader_auto_update"),
+            t!("LauncherSettings.bloader_auto_update_desc"),
+        ))
+        .child(div().opacity(if state.bloader_auto_update_saving { 0.55 } else { 1.0 })
+            .child(ToggleSwitch::new(
+                "settings-bloader-autoupdate-toggle",
+                colors,
+                state.bloader_auto_update,
+                |cx| super::bloader_preference::toggle(cx, false),
+            )))
+}
+
 pub(super) fn render_launcher_tab(
     colors: &ThemeColors,
     i18n: &I18n,
@@ -51,6 +69,18 @@ pub(super) fn render_launcher_tab(
                 .child(
                     launcher_setting(colors, t!("LauncherSettings.update_channel"))
                         .child(update_channel_dropdown(colors, i18n, state)),
+                )
+                .child(bloader_auto_update_row(colors, state))
+                .child(
+                    launcher_setting(colors, t!("LauncherSettings.bloader_check_updates"))
+                        .child(command(colors, "settings-bloader-check-updates", false)
+                            .child(t!("LauncherSettings.bloader_check_now"))
+                            .on_click(|event, _, cx| {
+                                if event.standard_click() {
+                                    let versions = cx.global::<crate::ui::state::local_versions::LocalVersionsState>().versions.clone();
+                                    crate::core::minecraft::launcher::bloader_checks::schedule_manual(versions);
+                                }
+                            })),
                 )
                 .child(connectivity::row(
                     colors,

@@ -218,6 +218,8 @@ pub fn seed(versions: &[LaunchVersionEntry], cx: &mut App) {
     let versions: Arc<[LaunchVersionEntry]> = Arc::from(sorted);
     let catalog_generation = crate::core::version::catalog_events::local_version_generation();
 
+    #[cfg(any(windows, target_os = "linux"))]
+    crate::core::minecraft::launcher::bloader_checks::schedule_startup(versions.clone());
     let versions_for_cache = versions.clone();
     let prime_generation = NEXT_LOCAL_VERSION_REFRESH_ID.fetch_add(1, Ordering::Relaxed);
     cx.update_global(|state: &mut LocalVersionsState, _cx| {
@@ -287,6 +289,10 @@ fn take_pending_local_versions_refresh(state: &mut LocalVersionsState) -> bool {
 }
 
 pub fn ensure_loaded(refresh: VersionRefresh, cx: &mut App) {
+    #[cfg(windows)]
+    if crate::ui::overlays::storage_migration::startup_pending(cx) {
+        return;
+    }
     let force_refresh = refresh == VersionRefresh::Force;
     let catalog_generation = crate::core::version::catalog_events::local_version_generation();
     let skip_without_mutation = cx.read_global(|state: &LocalVersionsState, _cx| {
@@ -342,6 +348,8 @@ pub fn ensure_loaded(refresh: VersionRefresh, cx: &mut App) {
         }
         let versions: Arc<[LaunchVersionEntry]> =
             Arc::from(crate::core::version::api::list().await?);
+        #[cfg(any(windows, target_os = "linux"))]
+        crate::core::minecraft::launcher::bloader_checks::schedule_startup(versions.clone());
         let versions_for_cache = versions.clone();
         crate::tasks::runtime::blocking::run_io(move || {
             prime_version_runtime_cache(&versions_for_cache, refresh_id);
@@ -976,6 +984,7 @@ mod tests {
         folder: &str,
     ) -> crate::core::version::launch_versions::LaunchVersionEntry {
         crate::core::version::launch_versions::LaunchVersionEntry {
+            architecture: Default::default(),
             folder: folder.into(),
             name: "Release".into(),
             version: "1.0.0".into(),

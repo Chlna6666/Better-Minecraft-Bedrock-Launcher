@@ -30,7 +30,11 @@ pub(crate) fn row(
         .when(separated, |row| {
             row.border_t_1().border_color(colors.border)
         })
-        .child(themed_icon(lucide_gpui::icon!(network), 18., colors.text_primary).flex_none())
+        .child(themed_icon(
+            if !enabled && detail.is_some() { lucide_gpui::icon!(circle_x) } else { lucide_gpui::icon!(network) },
+            18.,
+            if enabled { colors.text_primary } else { colors.text_muted },
+        ).flex_none())
         .child(div().flex_1().min_w(px(0.)).truncate().child(title))
         .children(detail.map(|label| {
             div()

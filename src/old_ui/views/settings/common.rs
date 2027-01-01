@@ -180,6 +180,7 @@ pub(super) fn spawn_persist_settings(
                 cfg.custom_style.local_font_family = snapshot.local_font_family;
                 cfg.custom_style.system_font_family = snapshot.system_font_family;
             })?;
+
             Ok::<bool, std::io::Error>(curseforge_source_changed)
         })
         .await;

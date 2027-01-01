@@ -265,6 +265,10 @@ pub struct MainWindowView {
     agreement_render_state: Arc<AgreementRenderState>,
     last_auth_blocked: Option<bool>,
     startup_dialogs: startup_dialogs::Lane,
+    #[cfg(any(windows, target_os = "linux"))]
+    bloader_update_offers: Vec<crate::core::minecraft::launcher::bloader::UpdateOffer>,
+    #[cfg(any(windows, target_os = "linux"))]
+    _bloader_update_listener: Option<Task<()>>,
     last_handled_game_launch: Option<String>,
     game_diagnostics_listener_installed: bool,
 }
@@ -737,6 +741,8 @@ impl MainWindowView {
             #[cfg(target_os = "linux")]
             dependencies: cx.global::<crate::ui::state::linux_runtime::LinuxRuntimeState>().visible,
             update: model.show_update_modal || pending_update,
+            #[cfg(any(windows, target_os = "linux"))]
+            bloader_update: !self.bloader_update_offers.is_empty(),
             #[cfg(windows)]
             launch_prerequisite: model.launch_prereq_visible,
             launcher: model.launcher_snapshot.show_modal,
@@ -867,6 +873,25 @@ impl MainWindowView {
                 "linux-runtime-keyboard",
                 visible,
                 crate::ui::hooks::use_linux_runtime::dismiss,
+                window,
+                cx,
+            ));
+        }
+
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            let visible = dialog == Some(Dialog::BLoaderUpdate);
+            let offers = if visible { self.bloader_update_offers.clone() } else { Vec::new() };
+            let layer = if visible {
+                crate::ui::overlays::bloader_update::render(&model.theme_colors, &offers)
+            } else {
+                Empty.into_any_element()
+            };
+            root = root.child(crate::ui::components::modal::retained_dialog_keyboard(
+                layer,
+                "bloader-update-keyboard",
+                visible,
+                move |_| crate::core::minecraft::launcher::bloader::dismiss_updates(&offers),
                 window,
                 cx,
             ));
@@ -1145,6 +1170,7 @@ impl MainWindowView {
         });
         fn convert(remote: Vec<remote_versions::RemoteMinecraftVersion>) -> Vec<DownloadRemoteVersion> {
             remote.into_iter().map(|v| DownloadRemoteVersion {
+                architecture: v.architecture,
                 version: v.version.into(), date: v.date.map(Into::into),
                 package_version: v.package_version.map(Into::into),
                 package_id: v.package_id.into(), version_type: v.version_type,

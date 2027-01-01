@@ -4,13 +4,25 @@ use super::Locale;
 use binary::{Catalog, Translation};
 use std::sync::OnceLock;
 
-const EMBEDDED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/locales.bin"));
+const RAW_LEN: usize = include_bytes!(concat!(env!("OUT_DIR"), "/locales.bin")).len();
+
+fn embedded() -> &'static [u8] {
+    static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+    BYTES.get_or_init(|| {
+        zstd::bulk::decompress(
+            include_bytes!(concat!(env!("OUT_DIR"), "/locales.bin.zst")),
+            RAW_LEN,
+        )
+        .expect("decompress embedded language catalog")
+    })
+}
+
 static CATALOG: OnceLock<Catalog<'static>> = OnceLock::new();
 
 /// Read the binary header and borrow its UTF-8 pool before the first render.
 pub(crate) fn initialize() {
     CATALOG.get_or_init(|| {
-        Catalog::read(EMBEDDED).expect("embedded language data must match the binary format")
+        Catalog::read(embedded()).expect("embedded language data must match the binary format")
     });
 }
 
@@ -34,7 +46,7 @@ mod tests {
 
     #[test]
     fn renderer_settings_have_translations_in_every_embedded_locale() {
-        let catalog = Catalog::read(EMBEDDED).expect("embedded catalog");
+        let catalog = Catalog::read(embedded()).expect("embedded catalog");
         for locale in Locale::all() {
             for key in [
                 "LauncherSettings.render_engine",
@@ -56,9 +68,9 @@ mod tests {
 
     #[test]
     fn missing_translation_falls_back_to_english_by_key() {
-        let original = Catalog::read(EMBEDDED).expect("embedded catalog");
+        let original = Catalog::read(embedded()).expect("embedded catalog");
         let index = original.key_index("common.cancel").expect("embedded key");
-        let mut bytes = EMBEDDED.to_vec();
+        let mut bytes = embedded().to_vec();
         let key_count = u32::from_le_bytes(bytes[8..12].try_into().expect("key count")) as usize;
         // Header (32), shared key index (3 per key), then locale-major values (7).
         let record = 32 + key_count * 3 + index * 7;

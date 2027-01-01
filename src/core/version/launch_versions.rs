@@ -7,6 +7,7 @@ use crate::core::version::game_info::GameInfo;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct LaunchVersionEntry {
+    pub(crate) architecture: crate::core::minecraft::package_architecture::PackageArchitecture,
     pub(crate) folder: Arc<str>,
     pub(crate) name: Arc<str>,
     pub(crate) version: Arc<str>,
@@ -172,6 +173,7 @@ mod tests {
 
     fn version(folder: &str, game_version: &str, sessions: u64) -> LaunchVersionEntry {
         LaunchVersionEntry {
+            architecture: Default::default(),
             folder: Arc::from(folder),
             name: Arc::from(folder),
             version: Arc::from(game_version),

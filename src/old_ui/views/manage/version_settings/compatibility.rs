@@ -27,6 +27,18 @@ pub(super) fn render_cards(
         )
         .into_any_element(),
     ];
+    #[cfg(any(windows, target_os = "linux"))]
+    if state.config.loader_mode == Some(crate::core::version::settings::LoaderMode::BLoader) && !state.saving {
+        let instance = std::path::PathBuf::from(state.version.path.as_ref());
+        cards.push(super::panel_shell(colors)
+            .w_full()
+            .p(px(12.))
+            .child(super::secondary_button(colors, "instance-bloader-check-update", t!("BLoaderRuntime.checkUpdate"))
+                .on_click(move |_, _, _| {
+                    crate::core::minecraft::launcher::bloader_checks::schedule_instance(instance.clone(), true);
+                }))
+            .into_any_element());
+    }
     if cfg!(any(windows, target_os = "linux")) {
         cards.push(render_data_location(state, colors, view_handle).into_any_element());
     }

@@ -274,6 +274,7 @@ fn download_projection(
         state.game_dialog_cdn_error.hash(&mut hasher);
         for result in &state.game_dialog_cdn_results {
             result.base.hash(&mut hasher);
+            result.sample_ms.hash(&mut hasher);
             result.latency_ms.hash(&mut hasher);
             result.error.hash(&mut hasher);
         }
@@ -288,6 +289,9 @@ fn download_projection(
         dialog.is_gdk.hash(&mut hasher);
         dialog.file_name.hash(&mut hasher);
         dialog.local_path.hash(&mut hasher);
+        dialog.icon.hash(&mut hasher);
+        dialog.choosing_icon.hash(&mut hasher);
+        state.game_dialog_keep_package.hash(&mut hasher);
         state.game_dialog_install_parent.hash(&mut hasher);
         state.game_dialog_data_location.hash(&mut hasher);
         state.game_dialog_cdn_loading.hash(&mut hasher);
@@ -295,6 +299,8 @@ fn download_projection(
         state.game_dialog_cdn_error.hash(&mut hasher);
         state.game_dialog_selected_cdn_base.hash(&mut hasher);
         state.game_dialog_cdn_expanded.hash(&mut hasher);
+        state.levilamina_support_loaded.hash(&mut hasher);
+        state.game_dialog_loader_mode.hash(&mut hasher);
         state.game_dialog_install_levilamina.hash(&mut hasher);
         state
             .game_dialog_selected_levilamina_version
@@ -302,6 +308,7 @@ fn download_projection(
         for result in &state.game_dialog_cdn_results {
             result.base.hash(&mut hasher);
             result.url.hash(&mut hasher);
+            result.sample_ms.hash(&mut hasher);
             result.latency_ms.hash(&mut hasher);
             result.error.hash(&mut hasher);
         }

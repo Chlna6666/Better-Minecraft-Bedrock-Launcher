@@ -130,7 +130,8 @@ pub(in crate::ui::views::manage) fn render_dialog(
     let uninstall = owner.downgrade();
     let install_path = path.clone();
     let remove_path = path.clone();
-    let remove_enabled = editable && !state.levilamina_busy;
+    let direct = state.config.loader_mode == crate::core::version::settings::LoaderMode::PreLoader;
+    let remove_enabled = editable && !state.levilamina_busy && !direct;
     let remove = div().when(installed.is_some(), |slot| {
         slot.child(
             command(&actions, "manage-levilamina-remove", false)
@@ -192,6 +193,7 @@ pub(in crate::ui::views::manage) fn render_dialog(
         if dirty {
             return Some(t!("VersionSettingsModal.save_changes"));
         }
+        if direct { return Some(t!("LoaderMode.before_remove")); }
         (!state.levilamina_loading && state.levilamina_versions.is_empty())
             .then(|| t!("ManagePage.levilamina.unsupported"))
     });
@@ -379,7 +381,8 @@ impl ManagePageView {
         let Some(state) = self.version_settings_modal.as_mut() else {
             return;
         };
-        if state.levilamina_busy || state.levilamina_installation.loader_version.is_none() {
+        if state.config.loader_mode == crate::core::version::settings::LoaderMode::PreLoader
+            || state.levilamina_busy || state.levilamina_installation.loader_version.is_none() {
             return;
         }
         state.levilamina_busy = true;

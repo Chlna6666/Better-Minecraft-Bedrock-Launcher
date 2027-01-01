@@ -229,6 +229,7 @@ fn select_download(
                 let file_name = super::game::sanitize_game_file_name(&game.version, &game_version, true);
                 let install_folder = format!("{} LeviLamina", file_name.strip_suffix(".msixvc").unwrap_or(&file_name));
                 return Some(GameInstallRequest {
+                    loader_mode: Default::default(),
                     package_key: game.package_id.clone(),
                     version_label: game_version,
                     install_folder,
@@ -236,6 +237,7 @@ fn select_download(
                     data_location: Default::default(),
                     package: Package { source, file_name: file_name.to_string(), md5: game.md5.clone() },
                     cache_policy: CachePolicy::Reuse,
+                    icon_png: None,
                     keep_downloaded_package: true,
                     levilamina_version: Some(loader_version),
                     levilamina_mod: Some(LeviLaminaModInstall {

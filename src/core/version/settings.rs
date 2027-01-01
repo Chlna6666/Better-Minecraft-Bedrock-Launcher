@@ -18,8 +18,19 @@ pub struct FileRedirectionConfig {
     pub kind: Option<String>,
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum LoaderMode {
+    #[default]
+    BLoader,
+    PreLoader,
+    Vanilla,
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct VersionConfig {
+    #[serde(default)]
+    pub loader_mode: LoaderMode,
     #[serde(default)]
     pub enable_debug_console: bool,
     #[serde(default)]
@@ -53,6 +64,8 @@ pub struct VersionConfig {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 struct BmcblInstanceConfig {
     #[serde(default)]
+    loader_mode: LoaderMode,
+    #[serde(default)]
     editor_mode: bool,
     #[serde(default)]
     lock_mouse_on_launch: bool,
@@ -69,6 +82,7 @@ struct BmcblInstanceConfig {
 impl Default for BmcblInstanceConfig {
     fn default() -> Self {
         Self {
+            loader_mode: LoaderMode::default(),
             editor_mode: false,
             lock_mouse_on_launch: false,
             unlock_mouse_hotkey: default_unlock_hotkey(),
@@ -79,7 +93,8 @@ impl Default for BmcblInstanceConfig {
     }
 }
 
-const BMCBL_CONFIG_KEYS: [&str; 5] = [
+const BMCBL_CONFIG_KEYS: [&str; 6] = [
+    "loader_mode",
     "editor_mode",
     "lock_mouse_on_launch",
     "unlock_mouse_hotkey",
@@ -105,6 +120,7 @@ impl Default for VersionConfig {
             enable_debug_console: false,
             enable_redirection: false,
             game_data_directory: None,
+            loader_mode: LoaderMode::default(),
             editor_mode: false,
             disable_mod_loading: false,
             enable_cosmetics: true,
@@ -289,6 +305,16 @@ fn normalized_bmcbl_object(
     object
 }
 
+/// Inspect the selected loader without migrating or writing any instance data.
+/// Malformed settings must not trigger a speculative background download.
+pub(crate) fn read_loader_mode_at(instance_directory: &Path) -> Result<LoaderMode, String> {
+    let root = read_json_object(&instance_directory.join("config.json"))?;
+    let bmcbl = normalized_bmcbl_object(read_json_object(&bmcbl_config_path(instance_directory))?);
+    bmcbl.get("loader_mode").or_else(|| root.get("loader_mode"))
+        .map(|value| serde_json::from_value(value.clone()).map_err(|error| error.to_string()))
+        .unwrap_or(Ok(LoaderMode::default()))
+}
+
 fn load_version_config_from_directory(instance_directory: &Path) -> Result<VersionConfig, String> {
     let root_path = instance_directory.join("config.json");
     let mut root = read_json_object(&root_path)?;
@@ -370,6 +396,7 @@ fn save_version_config_to_directory(
     }
 
     let settings = BmcblInstanceConfig {
+        loader_mode: config.loader_mode,
         editor_mode: config.editor_mode,
         lock_mouse_on_launch: config.lock_mouse_on_launch,
         unlock_mouse_hotkey: config.unlock_mouse_hotkey.clone(),
@@ -601,6 +628,8 @@ mod tests {
         .map_err(|error| error.to_string())?;
 
         let mut config = load_version_config_from_directory(directory.path())?;
+        assert_eq!(config.loader_mode, LoaderMode::BLoader);
+        config.loader_mode = LoaderMode::PreLoader;
         config.editor_mode = true;
         config.enable_debug_console = true;
         save_version_config_to_directory(directory.path(), &config)?;
@@ -611,6 +640,8 @@ mod tests {
             root.get("network_hook"),
             Some(&serde_json::json!({"enabled": true}))
         );
+        assert!(!root.contains_key("loader_mode"));
+        assert_eq!(load_version_config_from_directory(directory.path())?.loader_mode, LoaderMode::PreLoader);
         assert!(!root.contains_key("editor_mode"));
         let bmcbl = read_json_object(&bmcbl_config_path(directory.path()))?;
         assert_eq!(bmcbl.get("editor_mode"), Some(&serde_json::json!(true)));

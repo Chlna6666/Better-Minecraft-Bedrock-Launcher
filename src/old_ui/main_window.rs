@@ -262,6 +262,10 @@ pub struct MainWindowView {
     last_auth_blocked: Option<bool>,
     last_handled_game_launch: Option<String>,
     game_diagnostics_listener_installed: bool,
+    #[cfg(any(windows, target_os = "linux"))]
+    bloader_update_offers: Vec<crate::core::minecraft::launcher::bloader::UpdateOffer>,
+    #[cfg(any(windows, target_os = "linux"))]
+    _bloader_update_listener: Option<Task<()>>,
     easter_egg: easter_egg::EasterEggState,
 }
 
@@ -1119,6 +1123,7 @@ impl MainWindowView {
                 .into_iter()
                 .map(
                     |v| crate::old_ui::views::download::state::DownloadRemoteVersion {
+                        architecture: v.architecture,
                         version: SharedString::from(v.version),
                         package_id: SharedString::from(v.package_id),
                         version_type: v.version_type,
@@ -1830,6 +1835,33 @@ impl Render for MainWindowView {
             root.child(import_overlay)
         } else {
             root
+        };
+
+        // Optional runtime notices wait until the old UI's existing agreement,
+        // update, explicit launch, diagnostics, import, and other overlays are clear.
+        // The backend keeps the request until a specific offer is accepted/dismissed.
+        #[cfg(any(windows, target_os = "linux"))]
+        let root = {
+            let visible = crate::old_ui::overlays::bloader_update::can_present(
+                self.startup_deferred_ready,
+                auth_blocked,
+                !self.bloader_update_offers.is_empty(),
+            );
+            let offers = if visible { self.bloader_update_offers.clone() } else { Vec::new() };
+            let layer = if visible {
+                crate::old_ui::overlays::bloader_update::render(&model.theme_colors, &offers)
+            } else {
+                Empty.into_any_element()
+            };
+            auth_blocked |= visible;
+            root.child(crate::ui::components::modal::retained_dialog_keyboard(
+                layer,
+                "legacy-bloader-update-keyboard",
+                visible,
+                move |_| crate::core::minecraft::launcher::bloader::dismiss_updates(&offers),
+                window,
+                cx,
+            ))
         };
 
         // Dropdown menus are a window-level overlay surface. Render them after every modal,
