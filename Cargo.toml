@@ -51,7 +51,7 @@ zstd = "0.14.0"
 gfx-core = { path = "crates/nova-gfx/gfx-core" }
 ring = "0.17.14"
 gpui_platform = { path = "crates/gpui/gpui_platform" }
-mimalloc = { version = "0.1.52", features = ["extended"] }
+mimalloc = "0.1.52"
 libmimalloc-sys = { version = "0.1.49", default-features = false, features = ["extended"] }
 gpui = { path = "crates/gpui/gpui", default-features = false, features = ["mimalloc-collect", "nova-gfx"] }
 # BMCBL always requires native 3D editor sidecar integration even if the
@@ -270,6 +270,15 @@ strip = true            # 移除调试符号（从 Rust 1.73 起支持）
 incremental = false
 debug = 0
 
+# Keep the plugin ABI, JIT backend and disk cache; optimize only the host bindings for size.
+[profile.release.package.wasmtime-wasi]
+opt-level = "z"
+
+[profile.release.package.wasmtime-wasi-io]
+opt-level = "z"
+
+[profile.release.package.bmcbl_plugin_runtime]
+opt-level = "z"
 
 [profile.dev]
 opt-level = 3

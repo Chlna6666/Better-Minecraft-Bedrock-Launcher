@@ -102,11 +102,9 @@ fn proc_kib(contents: &str, key: &str) -> Option<u64> {
 }
 
 pub fn configure_mimalloc_optimizer() {
-    use mimalloc::MiMalloc;
-
     // SAFETY: These calls configure process-global mimalloc defaults during startup.
     // The option identifiers and value types come directly from libmimalloc-sys.
-    unsafe {
+    let version = unsafe {
         libmimalloc_sys::mi_option_set_enabled_default(
             libmimalloc_sys::mi_option_show_errors,
             false,
@@ -117,9 +115,8 @@ pub fn configure_mimalloc_optimizer() {
             false,
         );
         libmimalloc_sys::mi_option_set_default(libmimalloc_sys::mi_option_reserve_os_memory, 0);
-    }
-
-    let version = MiMalloc.version();
+        libmimalloc_sys::mi_version() as u32
+    };
     debug!("Configured automatic mimalloc optimizer: version={version}");
 }
 

@@ -171,7 +171,16 @@ pub fn create_initial_directories() {
         .chain([state_dir(), runners_dir(), prefixes_dir()])
         .collect::<Vec<_>>();
 
+    // On Windows an existing directory makes CreateDirectory fail before
+    // create_dir_all verifies it with metadata. Check the existing tree once;
+    // missing paths and metadata errors still use the normal creation path.
+    #[cfg(windows)]
+    let existing_root = root.is_dir();
     for dir in dirs {
+        #[cfg(windows)]
+        if existing_root && dir.is_dir() {
+            continue;
+        }
         if let Err(e) = fs::create_dir_all(&dir) {
             eprintln!("Failed to create directory '{}': {}", dir.display(), e);
         }
