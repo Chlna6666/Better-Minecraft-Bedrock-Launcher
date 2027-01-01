@@ -7,37 +7,53 @@ use super::{
     Underline,
 };
 
-type BatchCandidate = (Option<DrawOrder>, PrimitiveKind);
-type BatchSortKey = (DrawOrder, PrimitiveKind);
+// The draw order and kind are an exact total-order key. Empty streams sort
+// after every real u32 draw order. Updating only the consumed head also avoids
+// repeatedly traversing the other immutable primitive segments.
+const EMPTY_BATCH_KEY: u64 = u64::MAX;
+const KINDS: [PrimitiveKind; 10] = [
+    PrimitiveKind::Shadow, PrimitiveKind::Quad, PrimitiveKind::Path,
+    PrimitiveKind::Underline, PrimitiveKind::MonochromeSprite,
+    PrimitiveKind::PolychromeSprite, PrimitiveKind::Surface,
+    PrimitiveKind::BackdropBlur, PrimitiveKind::Blur,
+    PrimitiveKind::RendererExtension,
+];
 
-fn sort_key((order, kind): BatchCandidate) -> BatchSortKey {
-    (order.unwrap_or(u32::MAX), kind)
+#[inline]
+fn batch_key(order: DrawOrder, kind: PrimitiveKind) -> u64 {
+    (u64::from(order) << 8) | kind as u64
 }
 
-fn first_two_batch_candidates(
-    candidates: [BatchCandidate; 10],
-) -> (BatchCandidate, BatchCandidate) {
-    let [first, second, rest @ ..] = candidates;
-    let (mut first, mut second) = if sort_key(second) < sort_key(first) {
-        (second, first)
-    } else {
-        (first, second)
-    };
+#[inline]
+fn front_key(order: Option<DrawOrder>, kind: PrimitiveKind) -> u64 {
+    order.map_or(EMPTY_BATCH_KEY, |order| batch_key(order, kind))
+}
 
-    for candidate in rest {
-        let candidate_key = sort_key(candidate);
-        if candidate_key < sort_key(first) {
-            second = first;
-            first = candidate;
-        } else if candidate_key < sort_key(second) {
-            second = candidate;
+pub(super) struct BatchFronts {
+    keys: [u64; KINDS.len()],
+}
+impl BatchFronts {
+    fn new(keys: [u64; KINDS.len()]) -> Self { Self { keys } }
+
+    // Reusing ten packed heads is cheaper than peeking every typed stream.
+    #[inline]
+    fn first_two(&self) -> (u64, u64) {
+        let mut first = EMPTY_BATCH_KEY;
+        let mut second = EMPTY_BATCH_KEY;
+        for key in self.keys {
+            if key < first {
+                second = first;
+                first = key;
+            } else if key < second {
+                second = key;
+            }
         }
+        (first, second)
     }
-
-    (first, second)
 }
 
 pub(super) struct BatchIterator<'a> {
+    pub(super) fronts: Option<BatchFronts>,
     pub(super) shadows_iter: super::primitive_stream::Cursor<'a, Shadow>,
     pub(super) quads_iter: super::primitive_stream::Cursor<'a, Quad>,
     pub(super) paths: &'a [Path<ScaledPixels>],
@@ -65,58 +81,31 @@ pub(super) struct BatchIterator<'a> {
 impl<'a> Iterator for BatchIterator<'a> {
     type Item = PrimitiveBatch<'a>;
 
+    #[rustversion::attr(since(1.101), optimize(speed))]
     fn next(&mut self) -> Option<Self::Item> {
-        let (first, second) = first_two_batch_candidates([
-            (
-                self.shadows_iter.peek().map(|s| s.order),
-                PrimitiveKind::Shadow,
-            ),
-            (self.quads_iter.peek().map(|q| q.order), PrimitiveKind::Quad),
-            (self.paths_iter.peek().map(|q| q.order), PrimitiveKind::Path),
-            (
-                self.underlines_iter.peek().map(|u| u.order),
-                PrimitiveKind::Underline,
-            ),
-            (
-                self.monochrome_sprites_iter.peek().map(|s| s.order),
-                PrimitiveKind::MonochromeSprite,
-            ),
-            (
-                self.polychrome_sprites_iter.peek().map(|s| s.order),
-                PrimitiveKind::PolychromeSprite,
-            ),
-            (
-                self.surfaces_iter.peek().map(|s| s.order),
-                PrimitiveKind::Surface,
-            ),
-            (
-                self.backdrop_blurs_iter.peek().map(|blur| blur.order),
-                PrimitiveKind::BackdropBlur,
-            ),
-            (
-                self.blurs_iter.peek().map(|blur| blur.order),
-                PrimitiveKind::Blur,
-            ),
-            (
-                self.renderer_extensions_iter
-                    .peek()
-                    .map(|extension| extension.order),
-                PrimitiveKind::RendererExtension,
-            ),
-        ]);
-
-        let (batch_kind, max_order_and_kind) = if first.0.is_some() {
-            (first.1, sort_key(second))
-        } else {
+        let fronts = self.fronts.get_or_insert_with(|| BatchFronts::new([
+            front_key(self.shadows_iter.peek().map(|s| s.order), PrimitiveKind::Shadow),
+            front_key(self.quads_iter.peek().map(|q| q.order), PrimitiveKind::Quad),
+            front_key(self.paths_iter.peek().map(|q| q.order), PrimitiveKind::Path),
+            front_key(self.underlines_iter.peek().map(|u| u.order), PrimitiveKind::Underline),
+            front_key(self.monochrome_sprites_iter.peek().map(|s| s.order), PrimitiveKind::MonochromeSprite),
+            front_key(self.polychrome_sprites_iter.peek().map(|s| s.order), PrimitiveKind::PolychromeSprite),
+            front_key(self.surfaces_iter.peek().map(|s| s.order), PrimitiveKind::Surface),
+            front_key(self.backdrop_blurs_iter.peek().map(|b| b.order), PrimitiveKind::BackdropBlur),
+            front_key(self.blurs_iter.peek().map(|b| b.order), PrimitiveKind::Blur),
+            front_key(self.renderer_extensions_iter.peek().map(|e| e.order), PrimitiveKind::RendererExtension),
+        ]));
+        let (first, max_order_and_kind) = fronts.first_two();
+        if first == EMPTY_BATCH_KEY {
             return None;
-        };
-
-        match batch_kind {
+        }
+        let batch_kind = KINDS[(first & 0xff) as usize];
+        let batch = match batch_kind {
             PrimitiveKind::Shadow => {
                 let start = self.shadows_iter.position();
                 let shadows = self.shadows_iter.remaining();
                 let count = shadows
-                    .partition_point(|shadow| (shadow.order, batch_kind) < max_order_and_kind);
+                    .partition_point(|shadow| batch_key(shadow.order, batch_kind) < max_order_and_kind);
                 debug_assert!(
                     count > 0,
                     "selected Shadow precedes the next batch candidate"
@@ -132,7 +121,7 @@ impl<'a> Iterator for BatchIterator<'a> {
                 let start = self.quads_iter.position();
                 let quads = self.quads_iter.remaining();
                 let count =
-                    quads.partition_point(|quad| (quad.order, batch_kind) < max_order_and_kind);
+                    quads.partition_point(|quad| batch_key(quad.order, batch_kind) < max_order_and_kind);
                 debug_assert!(count > 0, "selected Quad precedes the next batch candidate");
                 self.quads_iter.advance(count);
                 Some(PrimitiveBatch::Quads {
@@ -146,7 +135,7 @@ impl<'a> Iterator for BatchIterator<'a> {
                 self.paths_iter.next();
                 while self
                     .paths_iter
-                    .next_if(|path| (path.order, batch_kind) < max_order_and_kind)
+                    .next_if(|path| batch_key(path.order, batch_kind) < max_order_and_kind)
                     .is_some()
                 {
                     paths_end += 1;
@@ -160,7 +149,7 @@ impl<'a> Iterator for BatchIterator<'a> {
                 self.underlines_iter.next();
                 while self
                     .underlines_iter
-                    .next_if(|underline| (underline.order, batch_kind) < max_order_and_kind)
+                    .next_if(|underline| batch_key(underline.order, batch_kind) < max_order_and_kind)
                     .is_some()
                 {
                     underlines_end += 1;
@@ -176,7 +165,7 @@ impl<'a> Iterator for BatchIterator<'a> {
                 let texture_id = sprites[0].tile.texture_id;
                 let sampling = sprites[0].sampling();
                 let count = sprites.iter().take_while(|sprite| {
-                    (sprite.order, batch_kind) < max_order_and_kind
+                    batch_key(sprite.order, batch_kind) < max_order_and_kind
                         && sprite.tile.texture_id == texture_id
                         && sprite.sampling() == sampling
                 }).count();
@@ -195,7 +184,7 @@ impl<'a> Iterator for BatchIterator<'a> {
                 let sprites = self.polychrome_sprites_iter.remaining();
                 let texture_id = sprites[0].tile.texture_id;
                 let count = sprites.iter().take_while(|sprite| {
-                    (sprite.order, batch_kind) < max_order_and_kind
+                    batch_key(sprite.order, batch_kind) < max_order_and_kind
                         && sprite.tile.texture_id == texture_id
                 }).count();
                 debug_assert!(count > 0);
@@ -213,7 +202,7 @@ impl<'a> Iterator for BatchIterator<'a> {
                 self.surfaces_iter.next();
                 while self
                     .surfaces_iter
-                    .next_if(|surface| (surface.order, batch_kind) < max_order_and_kind)
+                    .next_if(|surface| batch_key(surface.order, batch_kind) < max_order_and_kind)
                     .is_some()
                 {
                     surfaces_end += 1;
@@ -229,7 +218,7 @@ impl<'a> Iterator for BatchIterator<'a> {
                 self.backdrop_blurs_iter.next();
                 while self
                     .backdrop_blurs_iter
-                    .next_if(|blur| (blur.order, batch_kind) < max_order_and_kind)
+                    .next_if(|blur| batch_key(blur.order, batch_kind) < max_order_and_kind)
                     .is_some()
                 {
                     blurs_end += 1;
@@ -245,7 +234,7 @@ impl<'a> Iterator for BatchIterator<'a> {
                 self.blurs_iter.next();
                 while self
                     .blurs_iter
-                    .next_if(|blur| (blur.order, batch_kind) < max_order_and_kind)
+                    .next_if(|blur| batch_key(blur.order, batch_kind) < max_order_and_kind)
                     .is_some()
                 {
                     blurs_end += 1;
@@ -259,7 +248,7 @@ impl<'a> Iterator for BatchIterator<'a> {
                 self.renderer_extensions_iter.next();
                 while self
                     .renderer_extensions_iter
-                    .next_if(|extension| (extension.order, batch_kind) < max_order_and_kind)
+                    .next_if(|extension| batch_key(extension.order, batch_kind) < max_order_and_kind)
                     .is_some()
                 {
                     end += 1;
@@ -269,7 +258,21 @@ impl<'a> Iterator for BatchIterator<'a> {
                     &self.renderer_extensions[start..end],
                 ))
             }
-        }
+        };
+        let next_order = match batch_kind {
+            PrimitiveKind::Shadow => self.shadows_iter.peek().map(|p| p.order),
+            PrimitiveKind::Quad => self.quads_iter.peek().map(|p| p.order),
+            PrimitiveKind::Path => self.paths_iter.peek().map(|p| p.order),
+            PrimitiveKind::Underline => self.underlines_iter.peek().map(|p| p.order),
+            PrimitiveKind::MonochromeSprite => self.monochrome_sprites_iter.peek().map(|p| p.order),
+            PrimitiveKind::PolychromeSprite => self.polychrome_sprites_iter.peek().map(|p| p.order),
+            PrimitiveKind::Surface => self.surfaces_iter.peek().map(|p| p.order),
+            PrimitiveKind::BackdropBlur => self.backdrop_blurs_iter.peek().map(|p| p.order),
+            PrimitiveKind::Blur => self.blurs_iter.peek().map(|p| p.order),
+            PrimitiveKind::RendererExtension => self.renderer_extensions_iter.peek().map(|p| p.order),
+        };
+        fronts.keys[batch_kind as usize] = front_key(next_order, batch_kind);
+        batch
     }
 }
 
@@ -310,4 +313,77 @@ pub(crate) enum PrimitiveBatch<'a> {
     BackdropBlurs(&'a [PaintBackdropBlur]),
     Blurs(&'a [PaintBlur]),
     RendererExtensions(&'a [PaintRendererExtension]),
+}
+
+#[cfg(test)]
+mod frontier_tests {
+    use super::*;
+
+    #[test]
+    fn cached_fronts_match_sorted_reference_with_empty_and_max_order() {
+        // Every candidate update represents the consumed stream advancing or
+        // exhausting. Real maximum draw orders precede absent heads.
+        let mut seed = 0x8ea12cb51f0d344au64;
+        let mut random = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 32) as u32
+        };
+        for _ in 0..2048 {
+            let mut keys = KINDS.map(|kind| {
+                let order = random() % 16;
+                front_key((order != 0).then_some(if order == 1 { u32::MAX } else { order }), kind)
+            });
+            let mut fronts = BatchFronts::new(keys);
+            for _ in 0..32 {
+                let mut sorted = keys;
+                sorted.sort_unstable();
+                assert_eq!(fronts.first_two(), (sorted[0], sorted[1]));
+                if sorted[0] == EMPTY_BATCH_KEY { break; }
+                let kind = KINDS[(sorted[0] & 0xff) as usize];
+                let old = (sorted[0] >> 8) as u32;
+                let next = (random() % 4 != 0).then(|| old.saturating_add(random() % 4));
+                let replacement = front_key(next, kind);
+                keys[kind as usize] = replacement;
+                fronts.keys[kind as usize] = replacement;
+            }
+        }
+        for (index, kind) in KINDS.into_iter().enumerate() {
+            assert_eq!(kind as usize, index);
+            assert!(front_key(Some(u32::MAX), kind) < EMPTY_BATCH_KEY);
+        }
+    }
+
+    #[test]
+    fn segmented_real_quads_preserve_draw_order_and_maximum_order() {
+        use crate::scene::Scene;
+        let mut scene = Scene::default();
+        let mut source = Scene::default();
+        for order in [1, 2, 2, 5, u32::MAX] {
+            source.quads.push(Quad { order, ..Quad::default() });
+        }
+        source.quads.finish();
+        scene.quads.share(&source.quads, 0..3);
+        scene.quads.share(&source.quads, 3..5);
+        scene.quads.finish();
+        for order in [0, 2, 3, u32::MAX] {
+            scene.shadows.push(Shadow { order, ..Shadow::default() });
+        }
+        scene.shadows.finish();
+        let mut actual = Vec::new();
+        for batch in scene.batches() {
+            match batch {
+                PrimitiveBatch::Quads { quads, .. } =>
+                    actual.extend(quads.iter().map(|quad| (quad.order, PrimitiveKind::Quad))),
+                PrimitiveBatch::Shadows { shadows, .. } =>
+                    actual.extend(shadows.iter().map(|shadow| (shadow.order, PrimitiveKind::Shadow))),
+                _ => panic!("unexpected primitive in two-stream fixture"),
+            }
+        }
+        let mut expected = [1, 2, 2, 5, u32::MAX].into_iter()
+            .map(|order| (order, PrimitiveKind::Quad))
+            .chain([0, 2, 3, u32::MAX].into_iter().map(|order| (order, PrimitiveKind::Shadow)))
+            .collect::<Vec<_>>();
+        expected.sort_unstable();
+        assert_eq!(actual, expected);
+    }
 }

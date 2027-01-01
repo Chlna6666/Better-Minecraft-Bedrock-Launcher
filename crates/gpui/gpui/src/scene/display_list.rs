@@ -460,6 +460,7 @@ impl Scene {
     )]
     pub(crate) fn batches(&self) -> impl Iterator<Item = PrimitiveBatch<'_>> {
         BatchIterator {
+            fronts: None,
             shadows_iter: self.shadows.cursor(),
             quads_iter: self.quads.cursor(),
             paths: &self.paths,
