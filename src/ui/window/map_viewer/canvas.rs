@@ -1506,7 +1506,7 @@ fn render_professional_overlay_layer(snapshot: &OverlayLayerSnapshot) -> Div {
     div().absolute().inset_0().child(
         canvas(
             move |bounds, _window, _cx| bounds,
-            move |bounds, _prepaint, window, cx| {
+            move |bounds, _prepaint, window, _cx| {
                 draw_professional_overlay_canvas(
                     bounds,
                     viewport,
@@ -1535,7 +1535,7 @@ fn render_professional_overlay_layer(snapshot: &OverlayLayerSnapshot) -> Div {
                             entity_avatar_pool: &entity_avatar_pool,
                         },
                         window,
-                        cx,
+                        _cx,
                     );
                 }
                 if history_visualization_enabled {

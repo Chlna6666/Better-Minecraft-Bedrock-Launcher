@@ -22,7 +22,7 @@ impl RootView {
             let mut main_window_id = cx
                 .global::<crate::ui::window::debug::DebugState>()
                 .main_window_id;
-            let mut subscriptions = vec![
+            let subscriptions = vec![
                 cx.observe_global::<crate::ui::state::i18n::I18n>(|_this, cx| {
                     // One subscription per native window invalidates its root;
                     // child views decide whether their own cached text is stale
@@ -73,7 +73,8 @@ impl RootView {
             ];
 
             #[cfg(target_os = "windows")]
-            {
+            let subscriptions = {
+                let mut subscriptions = subscriptions;
                 subscriptions.push(cx.observe_global::<
                     crate::ui::overlays::storage_migration::StorageMigrationState,
                 >(|this, cx| {
@@ -141,7 +142,8 @@ impl RootView {
                         crate::ui::onboarding::uwp_safety::clear_download_context(cx);
                     }
                 }));
-            }
+                subscriptions
+            };
 
             subscriptions
         };

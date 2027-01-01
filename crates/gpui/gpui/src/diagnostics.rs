@@ -22,6 +22,7 @@ pub mod text;
 
 #[cfg(feature = "profiler")]
 pub(crate) use foreground_profiler::*;
+#[cfg(any(feature = "inspector", debug_assertions))]
 pub(crate) use inspector::*;
 pub(crate) use memory_profile::{
     BufferMemoryProfile, DeviceMemoryProfile, MemoryBudgetProfile, MemoryProfileRegistration,

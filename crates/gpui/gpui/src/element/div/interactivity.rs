@@ -321,7 +321,7 @@ impl Interactivity {
     pub fn paint(
         &mut self,
         global_id: Option<&GlobalElementId>,
-        inspector_id: Option<&InspectorElementId>,
+        _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         hitbox: Option<&Hitbox>,
         window: &mut Window,
@@ -415,7 +415,7 @@ impl Interactivity {
                                                 ))]
                                                 window.insert_inspector_hitbox(
                                                     _hitbox.id,
-                                                    inspector_id,
+                                                    _inspector_id,
                                                     cx,
                                                 );
 

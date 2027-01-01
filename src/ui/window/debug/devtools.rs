@@ -263,7 +263,7 @@ pub fn set_selected_element_background(cx: &mut App, hex: &str) {
 
 pub fn clear_selected_element_background(cx: &mut App) {
     #[cfg(not(debug_assertions))]
-    let _ = (cx);
+    let _ = cx;
     tracing::debug!("debug devtools action: clear_selected_element_background");
     #[cfg(debug_assertions)]
     with_selected_div_state(cx, move |state| {

@@ -15,7 +15,7 @@ use std::{
     cell::RefCell,
     collections::HashMap,
     rc::Rc,
-    sync::{Arc, OnceLock},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -695,6 +695,8 @@ pub(super) fn group_indirect_commands(
 
 #[cfg(debug_assertions)]
 pub(super) fn grouping_disabled() -> bool {
+    use std::sync::OnceLock;
+
     static DISABLED: OnceLock<bool> = OnceLock::new();
     *DISABLED.get_or_init(|| std::env::var_os("GPUI_3D_NO_GROUP").is_some())
 }
