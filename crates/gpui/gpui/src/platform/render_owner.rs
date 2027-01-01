@@ -120,7 +120,7 @@ fn sender() -> Result<&'static Sender<Job>> {
 /// # Errors
 ///
 /// Returns an error if the GPU owner cannot start or accept the preparation job.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", all(target_os = "linux", feature = "nova-gfx-vulkan")))]
 #[doc(hidden)]
 pub fn prepare_renderer(options: crate::RendererOptions) -> Result<()> {
     let enqueued_at = Instant::now();
@@ -143,6 +143,33 @@ pub fn prepare_renderer(options: crate::RendererOptions) -> Result<()> {
             }
         }))
         .map_err(|_| anyhow!("GPU owner stopped before renderer preparation"))
+}
+
+/// Schedule only the Linux renderer whose device and pipelines need no native surface.
+/// Do not prepare a fallback in parallel or create an EGL context for a different display.
+///
+/// # Errors
+/// Returns an error if the GPU owner cannot enqueue preparation.
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub fn prepare_linux_window_renderer(options: &crate::RendererOptions) -> Result<()> {
+    #[cfg(feature = "nova-gfx-vulkan")]
+    {
+        use crate::RendererBackend;
+        let requested = match options.backend {
+            RendererBackend::Auto => RendererBackend::platform_default(),
+            requested => requested,
+        };
+        if requested == RendererBackend::NovaVulkan {
+            return prepare_renderer(crate::RendererOptions {
+                backend: requested,
+                ..options.clone()
+            });
+        }
+    }
+    #[cfg(not(feature = "nova-gfx-vulkan"))]
+    let _ = options;
+    Ok(())
 }
 
 /// Drains window resources and joins the GPU owner after the native/UI event loops exit.

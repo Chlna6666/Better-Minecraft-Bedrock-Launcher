@@ -302,8 +302,16 @@ impl WaylandWindowState {
         // points without its buffer and causes a fatal compositor protocol error.
         // Marshal commits on the same per-window queue as native presents and shutdown.
         // The UI never waits on a GPU fence; cursor and CSD subsurfaces have other owners.
-        let queued = self.renderer.queue_wayland_surface_commit(move || {
+        let queued = self.renderer.queue_wayland_surface_commit(move |has_buffer| {
             pending.take();
+            // The explicit initial role commit solicits configure. Subsequent metadata
+            // and frame callbacks stay pending until WSI attaches the first real buffer.
+            // An intervening empty commit can consume that configure/feedback while the
+            // compositor still considers the surface unmapped. Check on the GPU owner,
+            // in order with real presents, not on the racing UI thread.
+            if !has_buffer {
+                return;
+            }
             surface.commit();
             // The UI event loop can already be asleep, particularly for a newly opened window.
             if let Some(backend) = surface.backend().upgrade()

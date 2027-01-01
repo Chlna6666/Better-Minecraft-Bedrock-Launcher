@@ -51,7 +51,14 @@ pub fn current_platform(headless: bool, options: gpui::RendererOptions) -> std::
     if headless {
         return Rc::new(HeadlessClient::new());
     }
-    match guess_compositor() {
+    let compositor = guess_compositor();
+    #[cfg(target_os = "linux")]
+    if matches!(compositor, "Wayland" | "X11")
+        && let Err(error) = gpui::platform::render_owner::prepare_linux_window_renderer(&options)
+    {
+        log::warn!("failed to queue GPUI renderer preparation: {error:#}");
+    }
+    match compositor {
         #[cfg(feature = "wayland")]
         "Wayland" => Rc::new(WaylandClient::new(options)),
         #[cfg(feature = "x11")]

@@ -27,7 +27,7 @@ mod memory;
 mod path_mask;
 mod pending_offscreen;
 mod pending_surface;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", all(target_os = "linux", feature = "nova-gfx-vulkan")))]
 mod preparation;
 use init_state::InitializedRenderer;
 mod present;
@@ -387,6 +387,11 @@ struct PendingSubmission {
 }
 
 impl NovaRenderer {
+    #[cfg(all(feature = "wayland", any(target_os = "linux", target_os = "freebsd")))]
+    pub(crate) fn has_submitted_wayland_buffer(&self) -> bool {
+        self.submitted_frames != 0
+    }
+
     #[cfg(all(feature = "nova-gfx-metal", target_os = "macos"))]
     #[doc(hidden)]
     pub fn metal_presentation_layer(&self) -> Result<*mut std::ffi::c_void> {

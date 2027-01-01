@@ -7,8 +7,17 @@ impl NovaRenderer {
     ///
     /// Returns device or pipeline initialization errors. Only successful cache entries are
     /// retained, so regular window initialization can retry an unfinished preparation.
-    #[cfg(target_os = "windows")]
     pub(crate) fn prepare_renderer(options: &RendererOptions) -> Result<()> {
+        let result = Self::prepare_shared_core(options);
+        #[cfg(target_os = "linux")]
+        if result.is_err() {
+            // Drop only unowned partial state; do not invalidate devices of active windows.
+            discard_unused_device(options.backend, options, None);
+        }
+        result
+    }
+
+    fn prepare_shared_core(options: &RendererOptions) -> Result<()> {
         let started_at = Instant::now();
         let backend = shared_device(options.backend, options)?;
         let device_elapsed = started_at.elapsed();
@@ -25,7 +34,7 @@ impl NovaRenderer {
         };
         let core_started_at = Instant::now();
         match &mut *backend {
-            #[cfg(feature = "nova-gfx-opengl")]
+            #[cfg(all(target_os = "windows", feature = "nova-gfx-opengl"))]
             NovaBackend::OpenGl(device) => {
                 shared_renderer_core(key, config.format, || {
                     create_renderer_core(
@@ -36,7 +45,7 @@ impl NovaRenderer {
                     )
                 })?;
             }
-            #[cfg(feature = "nova-gfx-dx11")]
+            #[cfg(all(target_os = "windows", feature = "nova-gfx-dx11"))]
             NovaBackend::Dx11(device) => {
                 shared_renderer_core(key, config.format, || {
                     create_renderer_core(
@@ -47,7 +56,7 @@ impl NovaRenderer {
                     )
                 })?;
             }
-            #[cfg(feature = "nova-gfx-dx12")]
+            #[cfg(all(target_os = "windows", feature = "nova-gfx-dx12"))]
             NovaBackend::Dx12(device) => {
                 shared_renderer_core(key, config.format, || {
                     create_renderer_core(
@@ -70,7 +79,7 @@ impl NovaRenderer {
                 })?;
             }
             #[allow(unreachable_patterns)]
-            _ => anyhow::bail!("{} cannot prepare a Windows renderer", options.backend),
+            _ => anyhow::bail!("{} cannot prepare a window-independent renderer", options.backend),
         }
         log::info!(
             "GPUI renderer preparation: backend={} total_ms={} device_ms={} core_ms={}",

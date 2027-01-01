@@ -12,9 +12,12 @@ use calloop::{
 use std::{
     sync::Arc,
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use util::ResultExt;
+
+mod background;
+use background::BackgroundWorkers;
 
 struct TimerAfter {
     duration: Duration,
@@ -25,39 +28,17 @@ pub(crate) struct LinuxDispatcher {
     main_sender: Sender<()>,
     main_queue: Arc<ForegroundTaskQueue>,
     timer_sender: Sender<TimerAfter>,
-    background_sender: flume::Sender<Runnable>,
-    _background_threads: Vec<thread::JoinHandle<()>>,
+    background_workers: BackgroundWorkers,
+    _timer_thread: thread::JoinHandle<()>,
     main_thread_id: thread::ThreadId,
 }
 
 impl LinuxDispatcher {
     pub fn new(main_sender: Sender<()>, main_queue: Arc<ForegroundTaskQueue>) -> Self {
-        let (background_sender, background_receiver) = flume::unbounded::<Runnable>();
         let thread_count = std::thread::available_parallelism()
             .map(|i| i.get())
             .unwrap_or(1);
-
-        let mut background_threads = (0..thread_count)
-            .map(|i| {
-                let receiver = background_receiver.clone();
-                std::thread::Builder::new()
-                    .name(format!("Worker-{i}"))
-                    .spawn(move || {
-                        for runnable in receiver {
-                            let start = Instant::now();
-
-                            runnable.run();
-
-                            log::trace!(
-                                "background thread {}: ran runnable. took: {:?}",
-                                i,
-                                start.elapsed()
-                            );
-                        }
-                    })
-                    .unwrap()
-            })
-            .collect::<Vec<_>>();
+        let background_workers = BackgroundWorkers::new(thread_count);
 
         let (timer_sender, timer_channel) = calloop::channel::channel::<TimerAfter>();
         let timer_thread = std::thread::Builder::new()
@@ -92,14 +73,12 @@ impl LinuxDispatcher {
             })
             .unwrap();
 
-        background_threads.push(timer_thread);
-
         Self {
             main_sender,
             main_queue,
             timer_sender,
-            background_sender,
-            _background_threads: background_threads,
+            background_workers,
+            _timer_thread: timer_thread,
             main_thread_id: thread::current().id(),
         }
     }
@@ -111,7 +90,7 @@ impl PlatformDispatcher for LinuxDispatcher {
     }
 
     fn dispatch(&self, runnable: Runnable, _: Option<TaskLabel>) {
-        self.background_sender.send(runnable).unwrap();
+        self.background_workers.dispatch(runnable);
     }
 
     fn dispatch_on_main_thread(&self, runnable: Runnable) {

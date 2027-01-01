@@ -168,9 +168,9 @@ impl OwnedNovaRenderer {
 
     #[doc(hidden)]
     #[cfg(all(feature = "wayland", any(target_os = "linux", target_os = "freebsd")))]
-    pub fn queue_wayland_surface_commit(&self, commit: impl FnOnce() + Send + 'static) -> Result<()> {
+    pub fn queue_wayland_surface_commit(&self, commit: impl FnOnce(bool) + Send + 'static) -> Result<()> {
         self.owner.as_ref().ok_or_else(|| anyhow::anyhow!("Wayland window has closed"))?
-            .control(move |_| commit())
+            .control(move |renderer| commit(renderer.has_submitted_wayland_buffer()))
     }
 
     #[doc(hidden)]
