@@ -13,6 +13,8 @@ pub struct DeferredFree<T> {
 #[derive(Clone, Debug, Default)]
 pub struct DeferredFreeQueue<T> {
     pending: VecDeque<DeferredFree<T>>,
+    // Conservative: only a genuinely unordered insertion disables prefix retirement.
+    out_of_order: bool,
 }
 
 impl<T> DeferredFreeQueue<T> {
@@ -21,11 +23,16 @@ impl<T> DeferredFreeQueue<T> {
     pub const fn new() -> Self {
         Self {
             pending: VecDeque::new(),
+            out_of_order: false,
         }
     }
 
     /// Retires `payload` until `fence_value` has completed.
     pub fn retire(&mut self, fence_value: u64, payload: T) {
+        self.out_of_order |= self
+            .pending
+            .back()
+            .is_some_and(|last| last.fence_value > fence_value);
         self.pending.push_back(DeferredFree {
             fence_value,
             payload,
@@ -35,29 +42,73 @@ impl<T> DeferredFreeQueue<T> {
     /// Removes and returns every payload whose fence has completed.
     #[must_use]
     pub fn collect_completed(&mut self, completed_fence: u64) -> Vec<T> {
-        self.collect_ready(|fence_value, _payload| fence_value <= completed_fence)
+        if self.out_of_order {
+            return self.collect_ready(|fence_value, _payload| fence_value <= completed_fence);
+        }
+        if !self
+            .pending
+            .front()
+            .is_some_and(|item| item.fence_value <= completed_fence)
+        {
+            return Vec::new();
+        }
+        let count = self
+            .pending
+            .partition_point(|item| item.fence_value <= completed_fence);
+        self.pending
+            .drain(..count)
+            .map(|item| item.payload)
+            .collect()
     }
 
     /// Removes and returns every payload accepted by `ready`.
     #[rustversion::attr(since(1.101), optimize(speed))]
     #[must_use]
     pub fn collect_ready(&mut self, mut ready: impl FnMut(u64, &T) -> bool) -> Vec<T> {
+        // Inspect the leading unready items in place; avoid any moves when
+        // the GPU has not yet finished a single payload.
+        let Some(first_ready) = self
+            .pending
+            .iter()
+            .position(|item| ready(item.fence_value, &item.payload))
+        else {
+            return Vec::new();
+        };
+        let remaining = self.pending.len() - first_ready - 1;
         let mut completed = Vec::new();
-        for _ in 0..self.pending.len() {
-            if let Some(item) = self.pending.pop_front() {
-                if ready(item.fence_value, &item.payload) {
-                    completed.push(item.payload);
-                } else {
-                    self.pending.push_back(item);
-                }
+        // A panicking predicate can leave the suffix temporarily rotated.
+        // Mark it unordered until a successful traversal restores the order.
+        let was_out_of_order = self.out_of_order;
+        self.out_of_order = true;
+        self.pending.rotate_left(first_ready);
+        completed.push(
+            self.pending
+                .pop_front()
+                .expect("first ready item exists")
+                .payload,
+        );
+        // The already-inspected prefix remains at the front after processing
+        // the suffix; predicates are evaluated exactly once in queue order.
+        for _ in 0..remaining {
+            // Evaluate before removing the item, so a panic cannot drop an
+            // unclassified resource that may still be in use by the GPU.
+            let item = self.pending.front().expect("remaining item exists");
+            let is_ready = ready(item.fence_value, &item.payload);
+            let item = self.pending.pop_front().expect("remaining item exists");
+            if is_ready {
+                completed.push(item.payload);
+            } else {
+                self.pending.push_back(item);
             }
         }
+        self.out_of_order = was_out_of_order && self.pending.len() >= 2;
         completed
     }
 
     /// Drains every pending payload regardless of fence value.
     #[must_use]
     pub fn drain_all(&mut self) -> Vec<T> {
+        self.out_of_order = false;
         self.pending.drain(..).map(|item| item.payload).collect()
     }
 
@@ -132,5 +183,70 @@ mod tests {
         );
         assert_eq!(queue.pending.capacity(), capacity);
         assert_eq!(queue.drain_all(), (1..129).step_by(2).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn ordered_completion_preserves_pending_prefix_and_handles_unordered_insertions() {
+        let mut queue = DeferredFreeQueue::new();
+        for i in [1, 2, 2, 3, 5] {
+            queue.retire(i, i);
+        }
+        assert!(queue.collect_completed(0).is_empty());
+        assert_eq!(queue.collect_completed(2), vec![1, 2, 2]);
+        queue.retire(1, 11);
+        assert_eq!(queue.collect_completed(3), vec![3, 11]);
+        assert_eq!(queue.collect_completed(4), Vec::<u64>::new());
+        assert_eq!(queue.collect_completed(5), vec![5]);
+        queue.retire(6, 6);
+        assert_eq!(queue.collect_completed(6), vec![6]);
+    }
+
+    #[test]
+    fn wrapped_queue_predicate_order_and_first_ready_after_prefix() {
+        let mut queue = DeferredFreeQueue::new();
+        for i in 0..64 {
+            queue.retire(i, i);
+        }
+        assert_eq!(queue.collect_completed(31), (0..32).collect::<Vec<_>>());
+        for i in 64..96 {
+            queue.retire(i, i);
+        }
+        let mut seen = Vec::new();
+        let complete = queue.collect_ready(|fence, payload| {
+            seen.push((fence, *payload));
+            fence >= 61 && fence % 3 == 0
+        });
+        assert_eq!(seen, (32..96).map(|i| (i, i)).collect::<Vec<_>>());
+        assert_eq!(
+            complete,
+            (32..96)
+                .filter(|i| *i >= 61 && *i % 3 == 0)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            queue.drain_all(),
+            (32..96)
+                .filter(|i| *i < 61 || *i % 3 != 0)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn panicking_predicate_does_not_mark_rotated_queue_ordered_or_drop_unready_payload() {
+        let mut queue = DeferredFreeQueue::new();
+        for i in 1..=5 {
+            queue.retire(i, i);
+        }
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = queue.collect_ready(|fence, _| {
+                assert_ne!(fence, 4, "test predicate panic");
+                fence == 3
+            });
+        }));
+        assert!(result.is_err());
+        assert_eq!(queue.len(), 4);
+        assert_eq!(queue.collect_completed(2), vec![1, 2]);
+        assert_eq!(queue.collect_completed(3), Vec::<u64>::new());
+        assert_eq!(queue.drain_all(), vec![4, 5]);
     }
 }

@@ -4622,9 +4622,16 @@ impl VulkanDevice {
             0
         };
         self.trim_upload_command_pool(retained_upload_commands);
+        // This pool contains only reset encoders whose native fences and query
+        // readbacks have completed. Ordinary live/deferred encoders stay owned.
+        while self.free_command_encoders.len() > retained_upload_commands {
+            let encoder = self.free_command_encoders.pop().expect("nonempty completed encoder pool");
+            self.destroy_command_encoder_now(&encoder);
+        }
         if matches!(level, MemoryTrimLevel::Aggressive) {
             self.upload_pages.shrink_to_fit();
             self.upload_command_pool.shrink_to_fit();
+            self.free_command_encoders.shrink_to_fit();
         }
         self.allocator.trim();
         Ok(())
@@ -10041,6 +10048,46 @@ enum PendingDescriptorWrite {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a native Vulkan device"]
+    fn memory_trim_releases_completed_encoders_and_preserves_live_work() {
+        let mut desc = gfx_core::DeviceDescriptor::default();
+        desc.tuning.command_encoder_pool_capacity = 16;
+        let mut device = VulkanDevice::new(&desc).expect("native Vulkan device");
+        eprintln!("VULKAN_TRIM_ADAPTER={}", device.adapter_name());
+        fn empty(device: &mut VulkanDevice, encoder: CommandEncoderId) {
+            let command = device.command_encoders.get(encoder).unwrap().command_buffers[0];
+            // SAFETY: this test exclusively owns an unused native command buffer.
+            unsafe {
+                device.device.begin_command_buffer(command, &vk::CommandBufferBeginInfo::default()).unwrap();
+                device.device.end_command_buffer(command).unwrap();
+            }
+        }
+        let encoders: Vec<_> = (0..8).map(|_| device.create_encoder(1, device.graphics_queue_family_index).unwrap()).collect();
+        let live = device.create_encoder(1, device.graphics_queue_family_index).unwrap();
+        for encoder in encoders {
+            empty(&mut device, encoder);
+            let submitted = SubmissionDevice::submit_deferred(&mut device, encoder).unwrap();
+            SubmissionDevice::wait_submission(&mut device, submitted).unwrap();
+        }
+        assert_eq!(device.free_command_encoders.len(),8);
+        device.trim_memory(MemoryTrimLevel::Moderate).unwrap();
+        assert_eq!(device.free_command_encoders.len(),1);
+        device.trim_memory(MemoryTrimLevel::Aggressive).unwrap();
+        assert!(device.free_command_encoders.is_empty());
+        empty(&mut device, live);
+        let submitted=SubmissionDevice::submit_deferred(&mut device, live).unwrap();
+        SubmissionDevice::wait_submission(&mut device, submitted).unwrap();
+        assert_eq!(device.free_command_encoders.len(),1);
+        let fresh=device.create_encoder(1, device.graphics_queue_family_index).unwrap();
+        empty(&mut device,fresh);
+        let submitted=SubmissionDevice::submit_deferred(&mut device,fresh).unwrap();
+        SubmissionDevice::wait_submission(&mut device,submitted).unwrap();
+        assert_eq!(device.free_command_encoders.len(),1);
+        device.trim_memory(MemoryTrimLevel::Aggressive).unwrap();
+        assert!(device.free_command_encoders.is_empty());
+    }
 
     #[test]
     fn present_wait_device_chain_does_not_reuse_query_links() {

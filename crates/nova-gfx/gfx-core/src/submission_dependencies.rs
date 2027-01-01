@@ -5,7 +5,8 @@
 //! Completion is reported only after polling its real fence. Cross-queue
 //! ordering is valid only for GPU-side semaphore/fence waits that the backend
 //! actually encoded. The planner never waits on the CPU.
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use smallvec::SmallVec;
 use std::ops::Range;
 
 use crate::{
@@ -254,8 +255,15 @@ impl GpuRetirementDependencies {
     /// A verified GPU completion also covers explicitly waited-on submissions
     /// and preceding operations on the SAME physical ordered queue.
     pub fn mark_finished(&mut self, proof: &GpuSubmissionCompletion) {
-        for id in &proof.finished {
-            self.pending.remove(id);
+        if self.pending.is_empty() || proof.finished.is_empty() {
+            return;
+        }
+        if self.pending.capacity() <= proof.finished.capacity() {
+            self.pending.retain(|id| !proof.finished.contains(id));
+        } else {
+            for id in &proof.finished {
+                self.pending.remove(id);
+            }
         }
     }
 
@@ -274,24 +282,46 @@ pub struct GpuSubmissionCompletion {
 }
 
 impl GpuSubmissionCompletion {
-    /// Exact native submission IDs whose completion is proven by this report.
+    /// Exact newly-proven live submission IDs. Previously reported IDs are not repeated.
     #[must_use]
     pub fn finished(&self) -> &HashSet<SubmissionId> {
         &self.finished
     }
 }
 
+// A prefix is measured in CPU registration order, not native SubmissionId
+// numeric order. It is valid only for one physical queue, and grows across
+// queues only by inheriting a previously verified GPU-native wait.
+type QueueCoverage = SmallVec<[(GpuQueueId, u64); 2]>;
+
+fn covered_through(coverage: &QueueCoverage, queue: GpuQueueId) -> u64 {
+    coverage.iter().find(|(q, _)| *q == queue).map_or(0, |(_, end)| *end)
+}
+
+fn cover_prefix(coverage: &mut QueueCoverage, queue: GpuQueueId, end: u64) {
+    if let Some((_, existing)) = coverage.iter_mut().find(|(q, _)| *q == queue) {
+        *existing = (*existing).max(end);
+    } else {
+        coverage.push((queue, end));
+    }
+}
+
+#[derive(Clone)]
+struct RegisteredSubmission {
+    record: GpuSubmissionRecord,
+    // At most one prefix per physical queue, including this submission.
+    coverage: QueueCoverage,
+}
+
 /// GPU-owner-local record of accepted work. It does not create fake fences,
 /// schedule shader passes, or perform device operations.
 #[derive(Clone, Default)]
 pub struct GpuSubmissionDependencyGraph {
-    live: HashMap<SubmissionId, GpuSubmissionRecord>,
-    /// GPU completion of the key proves the transitive ancestors finished.
-    ancestors: HashMap<SubmissionId, HashSet<SubmissionId>>,
-    /// Only the last submitted native fence on each physical ordered queue.
-    /// An accepted tail covers the complete FIFO prefix, so scanning all
-    /// in-flight submissions for every Section Compute batch is unnecessary.
-    queue_tails: HashMap<GpuQueueId, SubmissionId>,
+    live: HashMap<SubmissionId, RegisteredSubmission>,
+    // FIFO registration order for each physical queue. Completion removes
+    // exactly the proven prefixes; no per-submission transitive ID sets.
+    queues: HashMap<GpuQueueId, VecDeque<(u64, SubmissionId)>>,
+    registration_serial: u64,
     /// Work without a reliable native SubmissionId, scoped by real queue.
     unknown: Vec<(GpuQueueId, GpuSubmissionAccess)>,
 }
@@ -309,15 +339,15 @@ impl GpuSubmissionDependencyGraph {
     pub fn is_submission_on_queue(&self, submission: SubmissionId, queue: GpuQueueId) -> bool {
         self.live
             .get(&submission)
-            .is_some_and(|work| work.queue == queue)
+            .is_some_and(|work| work.record.queue == queue)
     }
 
     /// Forget all in-flight work ONLY after the native owner has proved the
     /// entire device is idle. This is never used as a normal frame boundary.
     pub fn reset_after_gpu_idle(&mut self) {
         self.live.clear();
-        self.ancestors.clear();
-        self.queue_tails.clear();
+        self.queues.clear();
+        self.registration_serial = 0;
         self.unknown.clear();
     }
 
@@ -325,7 +355,7 @@ impl GpuSubmissionDependencyGraph {
     /// declare gpu_waits only after it has encoded the native GPU-side wait.
     /// Preceding submissions on the same physical queue are inherently FIFO.
     pub fn register(&mut self, record: GpuSubmissionRecord) -> Result<()> {
-        if self.ancestors.contains_key(&record.id) {
+        if self.live.contains_key(&record.id) {
             return Err(Error::InvalidInput(
                 "GPU submission ID was registered twice".into(),
             ));
@@ -335,27 +365,25 @@ impl GpuSubmissionDependencyGraph {
                 "cross-queue wait does not reference a registered native submission".into(),
             ));
         }
-        let mut covered = HashSet::new();
-        if let Some(&tail) = self.queue_tails.get(&record.queue) {
-            covered.insert(tail);
-            if let Some(older) = self.ancestors.get(&tail) {
-                covered.extend(older.iter().copied());
-            }
+        let serial = self.registration_serial.checked_add(1).ok_or_else(|| {
+            Error::Unavailable("GPU submission registration order exhausted".into())
+        })?;
+        let mut coverage = QueueCoverage::new();
+        if let Some(tail) = self.queues.get(&record.queue).and_then(VecDeque::back) {
+            coverage.clone_from(&self.live[&tail.1].coverage);
         }
         for waited in record.gpu_waits() {
-            covered.insert(waited);
-            if let Some(older) = self.ancestors.get(&waited) {
-                covered.extend(older.iter().copied());
+            for &(queue, end) in &self.live[&waited].coverage {
+                cover_prefix(&mut coverage, queue, end);
             }
         }
-        // The hot path is normally a single ordered queue. Build a native
-        // resource index only if another outstanding physical queue may race;
-        // avoid O(new_uses * in_flight_uses) for large Section batches.
-        let possible_conflict = self
-            .live
-            .iter()
-            .any(|(id, previous)| previous.queue != record.queue && !covered.contains(id))
-            || self.unknown.iter().any(|(queue, _)| *queue != record.queue);
+        cover_prefix(&mut coverage, record.queue, serial);
+        // A queue's latest serial is enough to prove whether its in-flight
+        // work is entirely covered. Ordinary FIFO work never scans all live
+        // submissions merely to decide whether another physical queue races.
+        let possible_conflict = self.queues.iter().any(|(queue, work)| {
+            work.back().is_some_and(|(end, _)| covered_through(&coverage, *queue) < *end)
+        }) || self.unknown.iter().any(|(queue, _)| *queue != record.queue);
         if possible_conflict && !record.uses.is_empty() {
             let mut by_resource = HashMap::<crate::GpuResource, Vec<&GpuSubmissionAccess>>::new();
             for access in &record.uses {
@@ -367,11 +395,12 @@ impl GpuSubmissionDependencyGraph {
             // Distinct native queues are unordered unless the producer is
             // covered by an actual GPU-side wait. Concurrent read/read needs
             // no serialization, while RAW/WAR/WAW must be proven.
-            for (id, previous) in &self.live {
-                if previous.queue == record.queue || covered.contains(id) {
+            for previous in self.live.values() {
+                let previous_queue = previous.record.queue;
+                if covered_through(&coverage, previous_queue) >= covered_through(&previous.coverage, previous_queue) {
                     continue;
                 }
-                if previous.uses.iter().any(|old_use| {
+                if previous.record.uses.iter().any(|old_use| {
                     by_resource
                         .get(&old_use.span.resource())
                         .is_some_and(|current| {
@@ -383,7 +412,7 @@ impl GpuSubmissionDependencyGraph {
                 }) {
                     return Err(Error::InvalidInput(format!(
                         "cross-queue GPU resource hazard: {:?} must wait for {:?} before conflicting resource access",
-                        record.queue, previous.queue,
+                        record.queue, previous_queue,
                     )));
                 }
             }
@@ -409,9 +438,9 @@ impl GpuSubmissionDependencyGraph {
                 }
             }
         }
-        self.ancestors.insert(record.id, covered);
-        self.queue_tails.insert(record.queue, record.id);
-        self.live.insert(record.id, record);
+        self.registration_serial = serial;
+        self.queues.entry(record.queue).or_default().push_back((serial, record.id));
+        self.live.insert(record.id, RegisteredSubmission { record, coverage });
         Ok(())
     }
 
@@ -446,7 +475,7 @@ impl GpuSubmissionDependencyGraph {
     pub fn retirement(&self, allocations: &[GpuResourceSpan]) -> GpuRetirementDependencies {
         let mut dependency = GpuRetirementDependencies::default();
         for (id, record) in &self.live {
-            if record.uses.iter().any(|use_| {
+            if record.record.uses.iter().any(|use_| {
                 allocations
                     .iter()
                     .any(|allocation| use_.span.overlaps(allocation))
@@ -469,17 +498,24 @@ impl GpuSubmissionDependencyGraph {
     /// transitive GPU waits and same-queue earlier work, never unrelated
     /// asynchronous work from another queue.
     pub fn complete(&mut self, submission: SubmissionId) -> Result<GpuSubmissionCompletion> {
-        let ancestors = self.ancestors.get(&submission).ok_or_else(|| {
+        let coverage = self.live.get(&submission).ok_or_else(|| {
             Error::InvalidInput("completion references an unknown GPU submission".into())
-        })?;
-        let mut finished = ancestors.clone();
-        finished.insert(submission);
-        for id in &finished {
-            self.live.remove(id);
-            self.ancestors.remove(id);
+        })?.coverage.clone();
+        let mut finished = HashSet::new();
+        for (queue, end) in coverage {
+            let Some(work) = self.queues.get_mut(&queue) else { continue };
+            while work.front().is_some_and(|(serial, _)| *serial <= end) {
+                let (_, id) = work.pop_front().expect("validated native queue prefix");
+                self.live.remove(&id).expect("registered native queue prefix");
+                finished.insert(id);
+            }
+            if work.is_empty() {
+                self.queues.remove(&queue);
+            }
         }
-        // Release finished records and their closure: retaining every fence
-        // from a 60-fps renderer would otherwise grow without bound.
+        // Report newly proven live obligations exactly once. Already-completed
+        // work was delivered by an earlier completion report; retaining old
+        // IDs can also alias a later reused handle.
         Ok(GpuSubmissionCompletion { finished })
     }
 
@@ -496,7 +532,7 @@ impl GpuSubmissionDependencyGraph {
         if self
             .live
             .get(&native_checkpoint)
-            .is_none_or(|record| record.queue != queue)
+            .is_none_or(|record| record.record.queue != queue)
         {
             return Err(Error::InvalidInput(
                 "GPU queue checkpoint is not a registered submission on this queue".into(),
@@ -515,7 +551,7 @@ impl GpuSubmissionDependencyGraph {
         self.live
             .get_mut(&native_checkpoint)
             .expect("validated registered checkpoint")
-            .uses
+            .record.uses
             .extend(carried);
         Ok(count)
     }
@@ -534,7 +570,7 @@ impl GpuSubmissionDependencyGraph {
     pub fn has_independent_queue_work(&self) -> bool {
         self.live
             .values()
-            .any(|record| record.queue != GpuQueueId::PRIMARY)
+            .any(|record| record.record.queue != GpuQueueId::PRIMARY)
             || self
                 .unknown
                 .iter()
@@ -578,6 +614,89 @@ mod tests {
             record.add_native_gpu_wait(proof).unwrap();
         }
         record
+    }
+
+    #[test]
+    fn interleaved_queue_prefixes_match_native_proof_model() {
+        // Deliberately non-monotonic native handle indices, repeated generations,
+        // multiple queues, unrelated tails, arbitrary prefix completions.
+        let mut graph = GpuSubmissionDependencyGraph::default();
+        let mut model: HashMap<SubmissionId,(GpuQueueId, HashSet<SubmissionId>)> = HashMap::new();
+        let mut tails: HashMap<GpuQueueId, SubmissionId> = HashMap::new();
+        let mut state = 13_u64;
+        let mut sample = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for i in 1..=12000u32 {
+            if model.len() > 64 || (!model.is_empty() && sample() % 4 == 0) {
+                let mut keys: Vec<_> = model.keys().copied().collect();
+                keys.sort_unstable_by_key(|key|(key.index(),key.generation()));
+                let done = keys[sample() as usize % keys.len()];
+                let mut expected = model[&done].1.clone();
+                expected.insert(done);
+                let actual = graph.complete(done).unwrap();
+                assert_eq!(actual.finished(), &expected);
+                for key in &expected {
+                    model.remove(key);
+                }
+                for (_, ancestors) in model.values_mut() {
+                    ancestors.retain(|key| !expected.contains(key));
+                }
+                tails.retain(|_, tail| !expected.contains(tail));
+            } else {
+                let id = SubmissionId::from_parts(i.rotate_left(11)^0xbad135f,11);
+                let queue = GpuQueueId { family: (sample()%3) as u32, index: (sample()%2) as u32 };
+                let mut record = GpuSubmissionRecord::new(id, queue, GpuWorkStage::Graphics, vec![]);
+                let mut covered = HashSet::new();
+                if let Some(tail) = tails.get(&queue) {
+                    covered.insert(*tail);
+                    covered.extend(model[tail].1.iter().copied());
+                }
+                let mut keys: Vec<_> = model.keys().copied().collect();
+                keys.sort_unstable_by_key(|key|(key.index(),key.generation()));
+                for _ in 0..sample()%3 {
+                    if keys.is_empty() {break;}
+                    let wait = keys[sample() as usize % keys.len()];
+                    record.add_native_gpu_wait(modeled_wait(wait, queue)).unwrap();
+                    covered.insert(wait);
+                    covered.extend(model[&wait].1.iter().copied());
+                }
+                graph.register(record).unwrap();
+                tails.insert(queue,id);
+                model.insert(id,(queue,covered));
+            }
+            assert_eq!(graph.live_count(),model.len());
+        }
+    }
+
+    #[test]
+    fn completion_proofs_remain_bound_to_the_original_registration() {
+        let mut graph = GpuSubmissionDependencyGraph::default();
+        let primary = GpuQueueId::PRIMARY;
+        let transfer = GpuQueueId {family: 1,index: 0};
+        graph.register(record(5,transfer,vec![],vec![])).unwrap();
+        graph.register(record(9,primary,vec![],vec![id(5)])).unwrap();
+        assert_eq!(graph.complete(id(5)).unwrap().finished(), &HashSet::from([id(5)]));
+        // Native backends use generations, but even if an old completed ID is
+        // registered again, an earlier native wait must not release its new work.
+        graph.register(record(5,transfer,vec![],vec![])).unwrap();
+        assert_eq!(graph.complete(id(9)).unwrap().finished(), &HashSet::from([id(9)]));
+        assert!(graph.contains_submission(id(5)));
+        assert!(graph.complete(id(5)).is_ok());
+    }
+
+    #[test]
+    fn incomplete_backlog_stores_one_ordinal_per_physical_queue() {
+        let mut graph=GpuSubmissionDependencyGraph::default();
+        for serial in 1..=4096 {
+            graph.register(record(serial,GpuQueueId::PRIMARY,vec![],vec![])).unwrap();
+        }
+        assert_eq!(graph.live.values().map(|value| value.coverage.len()).sum::<usize>(),4096);
+        assert_eq!(graph.complete(id(4096)).unwrap().finished().len(),4096);
+        assert!(graph.queues.is_empty());
     }
 
     #[test]
@@ -786,7 +905,7 @@ mod tests {
             graph.complete(id(serial)).unwrap();
         }
         assert_eq!(graph.live_count(), 0);
-        assert!(graph.ancestors.is_empty());
+        assert!(graph.queues.is_empty());
     }
 
     #[test]

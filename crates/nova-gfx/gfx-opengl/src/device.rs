@@ -742,10 +742,23 @@ impl OpenGlDevice {
             for commands in self.encoders.values_mut() {
                 commands.shrink_to_fit();
             }
+            // Collect query pairs only after the driver reports both results
+            // are available. The open and still-pending probes are not pooled.
+            self.retire_gpu_work();
+            let retain = usize::from(level == MemoryTrimLevel::Moderate);
+            while self.reusable_gpu_queries.len() > retain {
+                let (start, end) = self.reusable_gpu_queries.pop().expect("nonempty completed query pool");
+                // SAFETY: the currently parked context owns these idle queries.
+                unsafe {
+                    self.gl.delete_query(start);
+                    self.gl.delete_query(end);
+                }
+            }
         }
         if level == MemoryTrimLevel::Aggressive {
             self.trim_registries();
             self.pending.shrink_to_fit();
+            self.reusable_gpu_queries.shrink_to_fit();
         }
         Ok(())
     }
@@ -1020,5 +1033,102 @@ impl Drop for OpenGlDevice {
             self.gl.delete_vertex_array(self.vao);
             self.gl.delete_framebuffer(self.framebuffer);
         }
+    }
+}
+
+// Test-only native connection. The test never maps a window and is run inside
+// an independent XWayland session; there is no production X11 dependency here.
+#[cfg(all(test, target_os = "linux"))]
+mod native_memory_tests {
+    use super::*;
+    use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
+    use std::ptr::NonNull;
+    use raw_window_handle::{XlibDisplayHandle, XlibWindowHandle};
+
+    #[link(name = "X11")]
+    unsafe extern "C" {
+        fn XOpenDisplay(name: *const c_char) -> *mut c_void;
+        fn XDefaultScreen(display: *mut c_void) -> c_int;
+        fn XRootWindow(display: *mut c_void, screen: c_int) -> c_ulong;
+        fn XCreateSimpleWindow(display: *mut c_void, parent: c_ulong, x: c_int, y: c_int,
+            width: c_uint, height: c_uint, border_width: c_uint, border: c_ulong, background: c_ulong) -> c_ulong;
+        fn XDestroyWindow(display: *mut c_void, window: c_ulong) -> c_int;
+        fn XCloseDisplay(display: *mut c_void) -> c_int;
+    }
+
+    struct Fixture {
+        display: NonNull<c_void>,
+        window: c_ulong,
+        screen: c_int,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            assert!(std::env::var_os("NOVA_GFX_TEST_PRIVATE_X11").is_some(),
+                "use an isolated XWayland session");
+            // SAFETY: the fixture owns this display and a never-mapped window.
+            let display = NonNull::new(unsafe { XOpenDisplay(std::ptr::null()) }).expect("test-only X11");
+            let screen = unsafe { XDefaultScreen(display.as_ptr()) };
+            let parent = unsafe { XRootWindow(display.as_ptr(), screen) };
+            let window = unsafe { XCreateSimpleWindow(display.as_ptr(), parent, 0, 0, 32, 32, 0, 0, 0) };
+            assert_ne!(window, 0);
+            Self { display, window, screen }
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            // SAFETY: the OpenGL device has already been dropped.
+            unsafe { XDestroyWindow(self.display.as_ptr(), self.window); XCloseDisplay(self.display.as_ptr()); }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an isolated XWayland session and OpenGL 4.5 hardware"]
+    fn memory_trim_releases_completed_queries_and_preserves_open_probes() {
+        let fixture=Fixture::new();
+        // SAFETY: the fixture outlives the device and owns its live display/window.
+        let mut device=unsafe { OpenGlDevice::new(&DeviceDescriptor::default(),
+            RawDisplayHandle::Xlib(XlibDisplayHandle::new(Some(fixture.display),fixture.screen)),
+            RawWindowHandle::Xlib(XlibWindowHandle::new(fixture.window))) }.expect("OpenGL 4.5 EGL device");
+        eprintln!("GL_TRIM_ADAPTER={}",device.adapter_name());
+        // Populate the native timer-query cache with genuinely completed query pairs.
+        for batch_id in 1..=12 {
+            let tag=GpuTimestampTag {batch_id,stage:GpuTimestampStage::Raster};
+            // SAFETY: current context owns these native objects, with issued timestamps.
+            unsafe {
+                let start=device.gl.create_query().unwrap();
+                let end=device.gl.create_query().unwrap();
+                device.gl.query_counter(start,glow::TIMESTAMP);
+                device.gl.query_counter(end,glow::TIMESTAMP);
+                device.pending_gpu_work.push_back((Some(ProbeTarget::Work(tag)),start,end));
+            }
+        }
+        SubmissionDevice::wait_queue_idle(&mut device).unwrap();
+        device.retire_gpu_work();
+        assert_eq!(device.reusable_gpu_queries.len(),12);
+        assert_eq!(device.gpu_work_samples.len(),12);
+        let probe=device.begin_gpu_work(GpuTimestampTag{batch_id:13,stage:GpuTimestampStage::Raster}).unwrap();
+        assert!(probe.is_some());
+        device.trim_memory(MemoryTrimLevel::Moderate).unwrap();
+        assert_eq!(device.reusable_gpu_queries.len(),1);
+        device.trim_memory(MemoryTrimLevel::Aggressive).unwrap();
+        assert!(device.reusable_gpu_queries.is_empty());
+        assert_eq!(device.gpu_work_samples.len(),12);
+        // The open probe was not reusable or idle. Its timed command must still complete.
+        device.finish_gpu_work(probe,true);
+        SubmissionDevice::wait_queue_idle(&mut device).unwrap();
+        device.retire_gpu_work();
+        assert_eq!(device.gpu_work_samples.len(),13);
+        let probe=device.begin_gpu_work(GpuTimestampTag{batch_id:14,stage:GpuTimestampStage::Raster}).unwrap();
+        assert!(probe.is_some());
+        device.finish_gpu_work(probe,true);
+        SubmissionDevice::wait_queue_idle(&mut device).unwrap();
+        device.retire_gpu_work();
+        assert_eq!(device.gpu_work_samples.len(),14);
+        assert_eq!(device.reusable_gpu_queries.len(),1);
+        device.trim_memory(MemoryTrimLevel::Aggressive).unwrap();
+        assert!(device.reusable_gpu_queries.is_empty());
+        assert_eq!(device.gpu_work_samples.len(),14);
     }
 }
