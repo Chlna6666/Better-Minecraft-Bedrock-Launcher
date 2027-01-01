@@ -1205,7 +1205,7 @@ dependencies = [
 
 [[package]]
 name = "bmcbl"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "aes 0.8.4",
  "aes 0.9.4",
