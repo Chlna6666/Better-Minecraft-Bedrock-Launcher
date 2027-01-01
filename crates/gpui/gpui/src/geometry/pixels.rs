@@ -238,6 +238,34 @@ impl PartialOrd for Pixels {
     fn partial_cmp(&self, other: &Self) -> Option<cmp::Ordering> {
         Some(self.cmp(other))
     }
+
+    // The size-optimized release benefits from direct relational predicates.
+    // Preserve the original total ordering for unordered values and signed
+    // zero. Optimized development builds retain the original comparison
+    // path; their rectangle loops are already optimized differently.
+    #[cfg(not(debug_assertions))]
+    #[inline]
+    fn lt(&self, other: &Self) -> bool {
+        self.0 < other.0 || (!(self.0 >= other.0) && self.0.total_cmp(&other.0).is_lt())
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[inline]
+    fn le(&self, other: &Self) -> bool {
+        self.0 <= other.0 || (!(self.0 > other.0) && self.0.total_cmp(&other.0).is_le())
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[inline]
+    fn gt(&self, other: &Self) -> bool {
+        self.0 > other.0 || (!(self.0 <= other.0) && self.0.total_cmp(&other.0).is_gt())
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[inline]
+    fn ge(&self, other: &Self) -> bool {
+        self.0 >= other.0 || (!(self.0 < other.0) && self.0.total_cmp(&other.0).is_ge())
+    }
 }
 
 impl Ord for Pixels {
@@ -316,6 +344,43 @@ impl From<usize> for Pixels {
 mod signed_zero_tests {
     use super::*;
     use std::hash::{BuildHasher, RandomState};
+
+    #[test]
+    fn relational_predicates_preserve_pixel_order() {
+        fn check(a: f32, b: f32) {
+            let expected = a.partial_cmp(&b).unwrap_or_else(|| a.total_cmp(&b));
+            let (a, b) = (Pixels(a), Pixels(b));
+            assert_eq!(a.cmp(&b), expected);
+            assert_eq!(a.partial_cmp(&b), Some(expected));
+            assert_eq!(a < b, expected.is_lt());
+            assert_eq!(a <= b, expected.is_le());
+            assert_eq!(a > b, expected.is_gt());
+            assert_eq!(a >= b, expected.is_ge());
+        }
+
+        let cases = [
+            0.0, -0.0, f32::INFINITY, f32::NEG_INFINITY, f32::MIN, f32::MAX,
+            f32::from_bits(1), f32::from_bits(0x8000_0001),
+            f32::from_bits(0x7fc0_0000), f32::from_bits(0xffc0_0000),
+            f32::from_bits(0x7f80_0001), f32::from_bits(0xff80_0001),
+        ];
+        for a in cases {
+            for b in cases { check(a, b); }
+        }
+
+        let mut state = 0x8c79_3d4a_1b53_0e21u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            f32::from_bits(state as u32)
+        };
+        for _ in 0..100_000 {
+            let (a, b) = (next(), next());
+            check(a, b);
+            check(a, a);
+        }
+    }
 
     #[test]
     fn signed_zero_has_equal_hash_and_order() {

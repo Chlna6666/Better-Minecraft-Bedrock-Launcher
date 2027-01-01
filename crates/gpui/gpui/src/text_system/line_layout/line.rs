@@ -178,7 +178,13 @@ impl LineLayout {
             let Some(visible) = steps.get(..=count) else {
                 break;
             };
-            let offset = visible.iter().rposition(|step| step.soft).unwrap_or(count);
+            let offset = if plan.has_soft {
+                visible.iter().rposition(|step| step.soft).unwrap_or(count)
+            } else {
+                // Long unbroken identifiers and paths have no eligible soft
+                // boundary; keep the original fallback without rescanning.
+                count
+            };
             let chosen = start + offset;
             while sources.len() > 1 && sources[1].0 <= chosen {
                 sources = &sources[1..];
@@ -207,6 +213,7 @@ pub(super) struct WrapPlan {
     steps: Vec<WrapStep>,
     sources: SmallVec<[(usize, WrapBoundary); 1]>,
     ordered: bool,
+    has_soft: bool,
 }
 
 struct WrapStep {
@@ -247,6 +254,7 @@ impl WrapPlan {
         let mut sources = SmallVec::new();
         let mut previous = None;
         let mut next = None;
+        let mut has_soft = false;
         while let Some((boundary, glyph)) = clusters.next() {
             let index = glyph.index;
             let Some(&byte) = text.as_bytes().get(index) else {
@@ -271,6 +279,7 @@ impl WrapPlan {
                 ..boundary
             });
             let end = clusters.peek().map_or(layout.width, |(_, g)| g.position.x);
+            has_soft |= soft;
             steps.push(WrapStep { end, soft });
         }
         let ordered = steps.iter().map(|step| step.end).is_sorted();
@@ -278,6 +287,7 @@ impl WrapPlan {
             steps,
             sources,
             ordered,
+            has_soft,
         }
     }
 }
@@ -309,6 +319,31 @@ mod wrap_tests {
             }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn repeated_wrap_of_unbroken_text_keeps_exact_boundaries() {
+        let text = "a".repeat(256);
+        let glyphs = (0..text.len()).map(|i| (i, i as f32 * 10.))
+            .collect::<Vec<_>>();
+        let layout = line(text.len(), &glyphs);
+        let mut plan = None;
+        for columns in [8, 16, 4, 8] {
+            let actual = layout.compute_wrap_boundaries(
+                &text, px(columns as f32 * 10.), None, &mut plan,
+            );
+            assert!(!plan.as_ref().unwrap().has_soft);
+            assert_eq!(actual.iter().map(|b| b.glyph_ix).collect::<Vec<_>>(),
+                (columns..text.len()).step_by(columns).collect::<Vec<_>>());
+        }
+
+        let text = "word ".repeat(32);
+        let glyphs = (0..text.len()).map(|i| (i, i as f32 * 10.))
+            .collect::<Vec<_>>();
+        let layout = line(text.len(), &glyphs);
+        let mut plan = None;
+        let _ = layout.compute_wrap_boundaries(&text, px(80.), None, &mut plan);
+        assert!(plan.as_ref().unwrap().has_soft);
     }
 
     #[test]
