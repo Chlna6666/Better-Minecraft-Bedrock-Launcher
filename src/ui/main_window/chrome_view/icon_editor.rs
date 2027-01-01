@@ -1,3 +1,4 @@
+use crate::ui::components::instance::BUILTIN_ICONS;
 use super::*;
 use crate::core::version::icons;
 use crate::ui::components::{button::command, icon::themed_icon, modal};
@@ -29,64 +30,6 @@ fn icon_grid(viewport: Pixels) -> IconGrid {
         cell,
         image: (cell - px(12.)).max(px(0.)),
     }
-}
-
-struct Preset {
-    path: &'static str,
-    bytes: &'static [u8],
-    key: &'static str,
-    fallback: &'static str,
-}
-
-macro_rules! preset {
-    ($dir:literal, $file:literal, $name:literal) => {
-        Preset {
-            path: concat!("images/", $dir, "/", $file, ".png"),
-            bytes: include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/assets/images/",
-                $dir,
-                "/",
-                $file,
-                ".png"
-            )),
-            key: concat!("TopNav.icon_preset.", $file),
-            fallback: $name,
-        }
-    };
-}
-
-const BUILTIN: [Preset; 24] = [
-    preset!("minecraft", "Release", "Grass block"),
-    preset!("minecraft", "Preview", "Dirt"),
-    preset!("minecraft", "EducationEdition", "Bookshelf"),
-    preset!("minecraft", "EducationEditionPreview", "Old bookshelf"),
-    preset!("map/entity", "tnt", "TNT"),
-    preset!("map/entity", "pig", "Pig"),
-    preset!("map/entity", "creeper", "Creeper"),
-    preset!("map/entity", "slime", "Slime"),
-    preset!("map/entity", "player", "Player"),
-    preset!("map/entity", "fox", "Fox"),
-    preset!("map/entity", "panda", "Panda"),
-    preset!("map/entity", "wolf", "Wolf"),
-    preset!("map/entity", "cat", "Cat"),
-    preset!("map/entity", "cow", "Cow"),
-    preset!("map/entity", "sheep", "Sheep"),
-    preset!("map/entity", "chicken", "Chicken"),
-    preset!("map/entity", "bee", "Bee"),
-    preset!("map/entity", "allay", "Allay"),
-    preset!("map/entity", "axolotl", "Axolotl"),
-    preset!("map/entity", "frog", "Frog"),
-    preset!("map/entity", "parrot", "Parrot"),
-    preset!("map/entity", "ender_pearl", "Ender pearl"),
-    preset!("map/entity", "enderman", "Enderman"),
-    preset!("map/entity", "warden", "Warden"),
-];
-
-fn preset_name(preset: &Preset, cx: &App) -> SharedString {
-    cx.global::<I18n>()
-        .lookup(preset.key)
-        .unwrap_or_else(|| preset.fallback.into())
 }
 
 enum Choice {
@@ -122,7 +65,7 @@ impl IconEditor {
         match &self.choice {
             Choice::Keep => icon(self.entry.icon_path.as_deref(), &self.entry.name).into(),
             Choice::Default => icon(None, &self.entry.name).into(),
-            Choice::Builtin(i) => BUILTIN[*i].path.to_owned().into(),
+            Choice::Builtin(i) => BUILTIN_ICONS[*i].path.to_owned().into(),
             Choice::Imported { preview, .. } => preview.clone().into(),
         }
     }
@@ -138,7 +81,7 @@ impl IconEditor {
                 else {
                     return None;
                 };
-                BUILTIN.iter().position(|preset| preset.path == path)
+                BUILTIN_ICONS.iter().position(|preset| preset.path == path)
             }
         }
     }
@@ -193,7 +136,19 @@ impl AppChromeView {
                 return;
             }
             Choice::Default => None,
-            Choice::Builtin(i) => Some(Arc::<[u8]>::from(BUILTIN[*i].bytes)),
+            Choice::Builtin(i) => {
+                let path = BUILTIN_ICONS[*i].path;
+                match crate::assets::asset_source::load_image_asset(path)
+                    .and_then(|asset| asset.ok_or_else(|| anyhow::anyhow!("Missing asset: {path}")))
+                {
+                    Ok(bytes) => Some(Arc::<[u8]>::from(bytes.as_ref())),
+                    Err(error) => {
+                        editor.error = Some(error.to_string().into());
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
             Choice::Imported { bytes, .. } => Some(bytes.clone()),
         };
         let ticket = editor.ticket;
@@ -263,7 +218,7 @@ impl AppChromeView {
         let tint = blue.accent.alpha(0.11 + 0.07 * factor);
         let selected_preset = editor.active_preset();
         let current_choice = if let Some(index) = selected_preset {
-            preset_name(&BUILTIN[index], cx)
+            BUILTIN_ICONS[index].name(cx.global::<I18n>())
         } else {
             match &editor.choice {
                 Choice::Imported { .. } => t!("TopNav.icon_local_image"),
@@ -363,7 +318,7 @@ impl AppChromeView {
             v_stack()
                 .gap(spec.gap)
                 .children(
-                    BUILTIN
+                    BUILTIN_ICONS
                         .chunks(spec.columns)
                         .enumerate()
                         .map(|(row, presets)| {
@@ -372,7 +327,7 @@ impl AppChromeView {
                                 .children(presets.iter().enumerate().map(|(column, preset)| {
                                     let i = row * spec.columns + column;
                                     let selected = selected_preset == Some(i);
-                                    Tooltip::new(preset_name(preset, cx)).attach(
+                                    Tooltip::new(preset.name(cx.global::<I18n>())).attach(
                                         div()
                                             .id(("instance-icon-choice", i))
                                             .size(spec.cell)
@@ -485,7 +440,7 @@ impl AppChromeView {
                             .text_size(px(12.))
                             .line_height(px(16.))
                             .text_color(c.text_secondary)
-                            .child(t!("TopNav.icon_count", count = BUILTIN.len())),
+                            .child(t!("TopNav.icon_count", count = BUILTIN_ICONS.len())),
                     ),
             )
             .child(gallery)
@@ -535,6 +490,16 @@ mod tests {
     use super::*;
 
     #[::core::prelude::v1::test]
+    fn preset_icons_resolve_to_embedded_pngs() {
+        for preset in &BUILTIN_ICONS {
+            let bytes = crate::assets::asset_source::load_image_asset(preset.path)
+                .expect("load icon")
+                .expect(preset.path);
+            assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "{}", preset.path);
+        }
+    }
+
+    #[::core::prelude::v1::test]
     fn icon_picker_matches_reference_grid_at_standard_and_narrow_widths() {
         let standard = icon_grid(px(1069.));
         assert_eq!(
@@ -544,6 +509,6 @@ mod tests {
         let narrow = icon_grid(px(420.));
         assert_eq!((narrow.columns, narrow.gap), (6, px(5.)));
         assert_eq!(narrow.cell * 6. + narrow.gap * 5., px(340.));
-        assert_eq!(BUILTIN.len(), 24);
+        assert_eq!(BUILTIN_ICONS.len(), 24);
     }
 }

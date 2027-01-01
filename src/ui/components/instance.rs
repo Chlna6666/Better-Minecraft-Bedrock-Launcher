@@ -5,6 +5,55 @@ use gpui::*;
 
 pub(crate) const LAUNCHER_ROW_HEIGHT: Pixels = px(75.);
 
+pub(crate) struct IconPreset {
+    pub(crate) path: &'static str,
+    key: &'static str,
+    fallback: &'static str,
+}
+
+macro_rules! preset {
+    ($dir:literal, $file:literal, $name:literal) => {
+        IconPreset {
+            path: concat!("images/", $dir, "/", $file, ".png"),
+            key: concat!("TopNav.icon_preset.", $file),
+            fallback: $name,
+        }
+    };
+}
+
+pub(crate) const BUILTIN_ICONS: [IconPreset; 24] = [
+    preset!("minecraft", "Release", "Grass block"),
+    preset!("minecraft", "Preview", "Dirt"),
+    preset!("minecraft", "EducationEdition", "Bookshelf"),
+    preset!("minecraft", "EducationEditionPreview", "Old bookshelf"),
+    preset!("map/entity", "tnt", "TNT"),
+    preset!("map/entity", "pig", "Pig"),
+    preset!("map/entity", "creeper", "Creeper"),
+    preset!("map/entity", "slime", "Slime"),
+    preset!("map/entity", "player", "Player"),
+    preset!("map/entity", "fox", "Fox"),
+    preset!("map/entity", "panda", "Panda"),
+    preset!("map/entity", "wolf", "Wolf"),
+    preset!("map/entity", "cat", "Cat"),
+    preset!("map/entity", "cow", "Cow"),
+    preset!("map/entity", "sheep", "Sheep"),
+    preset!("map/entity", "chicken", "Chicken"),
+    preset!("map/entity", "bee", "Bee"),
+    preset!("map/entity", "allay", "Allay"),
+    preset!("map/entity", "axolotl", "Axolotl"),
+    preset!("map/entity", "frog", "Frog"),
+    preset!("map/entity", "parrot", "Parrot"),
+    preset!("map/entity", "ender_pearl", "Ender pearl"),
+    preset!("map/entity", "enderman", "Enderman"),
+    preset!("map/entity", "warden", "Warden"),
+];
+
+impl IconPreset {
+    pub(crate) fn name(&self, i18n: &crate::ui::state::i18n::I18n) -> SharedString {
+        i18n.lookup(self.key).unwrap_or_else(|| self.fallback.into())
+    }
+}
+
 fn picker_subtitle(entry: &ManagedVersionEntry) -> SharedString {
     let edition = if entry.is_preview() {
         t!("common.preview")
