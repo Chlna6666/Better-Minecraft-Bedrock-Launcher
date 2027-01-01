@@ -431,7 +431,7 @@ impl MainWindowView {
         window.is_minimized()
     }
 
-    fn maybe_trim_working_set_on_minimize(&mut self, window: &Window, cx: &mut Context<Self>) {
+    fn maybe_request_memory_maintenance_on_minimize(&mut self, window: &Window, cx: &mut Context<Self>) {
         let is_minimized = Self::is_window_minimized(window);
         if is_minimized == self.was_window_minimized {
             return;
@@ -442,14 +442,14 @@ impl MainWindowView {
             return;
         }
 
-        // Memory pressure wins over navigation locality. The active page remains available while
-        // the single inactive resident is released before the OS working-set trim.
+        // Keep active content available; release the inactive page and request
+        // delayed, non-forced maintenance instead of emptying the OS working set.
         self.recent_page_target = None;
         let active_target = crate::old_ui::navigation::current_route_target(cx);
         self.evict_nonresident_pages(&active_target, None, cx);
 
-        info!("window_minimized: scheduling working set trim");
-        crate::utils::memory::spawn_working_set_trim_task("window_minimized");
+        info!("window_minimized: requested idle memory maintenance");
+        crate::utils::memory::request_after_minimize();
     }
 
     fn theme_colors_for_render(

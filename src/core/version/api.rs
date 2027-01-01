@@ -9,31 +9,89 @@ use std::sync::Arc;
 use std::time::Instant;
 use tracing::debug;
 
-use crate::core::version::installed::scan;
 use crate::core::version::launch_versions::{self, LaunchVersionEntry};
 use super::locations;
 
+// Directory discovery is blocking filesystem work. A small catalog can finish
+// on the same already-running I/O executor rather than creating every Rayon
+// worker before the first window is presented. Larger catalogs still use the
+// application CPU pool for PE/resource and manifest parsing.
+const SERIAL_CATALOG_LIMIT: usize = 4;
+
+enum CatalogPlan {
+    Ready(Vec<LaunchVersionEntry>),
+    Parallel(Vec<PathBuf>),
+}
+
+fn authoritative_paths(paths: impl IntoIterator<Item = PathBuf>,
+    directory: impl Fn(&str) -> PathBuf,
+) -> Vec<PathBuf> {
+    let mut seen = BTreeSet::new();
+    paths.into_iter().filter(|path| {
+        path.file_name().and_then(|name| name.to_str())
+            .is_some_and(|folder| directory(folder) == *path)
+            && seen.insert(path.clone())
+    }).collect()
+}
+
+fn discover_catalog_paths() -> Result<Vec<PathBuf>> {
+    let started_at = Instant::now();
+    let default = locations::default_root();
+    let mut paths = if default.try_exists()? {
+        super::installed::discover(&default)?
+    } else { Vec::new() };
+    let legacy = locations::legacy_root().filter(|root| *root != default && root.is_dir());
+    if let Some(root) = &legacy {
+        paths.extend(super::installed::discover(root)?);
+    }
+    // Refresh the registry before resolving authoritative ownership. Missing,
+    // symlinked, or shadowed paths are excluded before expensive PE parsing.
+    let registered = locations::registered()?;
+    let paths = if legacy.is_none() && registered.is_empty() {
+        // The default root alone cannot contain duplicates or shadowed entries.
+        // It will still be validated immediately before publication.
+        paths
+    } else {
+        paths.extend(registered.into_iter().filter(|path| {
+            fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
+        }));
+        authoritative_paths(paths, locations::directory)
+    };
+    tracing::info!(entries = paths.len(), elapsed_ms = started_at.elapsed().as_millis(),
+        "本地版本目录枚举完成");
+    Ok(paths)
+}
+
+fn validate_catalog_ownership(versions: &mut Vec<LaunchVersionEntry>) {
+    // A catalog mutation can race discovery and parsing. Re-check ownership
+    // just before publishing, as the former full scan did.
+    versions.retain(|version| {
+        locations::directory(&version.folder) == Path::new(version.path.as_ref())
+    });
+}
+
 pub async fn list() -> Result<Vec<LaunchVersionEntry>> {
-    let versions = crate::tasks::runtime::run_cpu(|| {
-        let default = locations::default_root();
-        let mut versions = if default.try_exists()? { scan(&default)? } else { Vec::new() };
-        if let Some(root) = locations::legacy_root()
-            && root != default
-            && root.is_dir()
-        {
-            versions.extend(scan(&root)?);
+    let plan = crate::tasks::runtime::blocking::run_io(|| {
+        let paths = discover_catalog_paths()?;
+        if paths.len() <= SERIAL_CATALOG_LIMIT {
+            let mut versions = super::installed::scan_discovered_serial(&paths);
+            validate_catalog_ownership(&mut versions);
+            Ok::<_, anyhow::Error>(CatalogPlan::Ready(load_statistics_sync(versions)))
+        } else {
+            Ok(CatalogPlan::Parallel(paths))
         }
-        versions.extend(super::installed::scan_locations(&locations::registered()?));
-        let mut seen = BTreeSet::new();
-        versions.retain(|version| {
-            locations::directory(&version.folder) == Path::new(version.path.as_ref())
-                && seen.insert(version.path.clone())
-        });
-        Ok::<_, anyhow::Error>(versions)
-    })
-        .await
-        .map_err(anyhow::Error::msg)??;
-    load_statistics(versions).await
+    }).await.map_err(anyhow::Error::msg)??;
+    match plan {
+        CatalogPlan::Ready(versions) => Ok(versions),
+        CatalogPlan::Parallel(paths) => {
+            let versions = crate::tasks::runtime::run_cpu(move || {
+                let mut versions = super::installed::scan_locations(&paths);
+                validate_catalog_ownership(&mut versions);
+                versions
+            }).await.map_err(anyhow::Error::msg)?;
+            load_statistics(versions).await
+        }
+    }
 }
 
 pub(crate) async fn list_changed(paths: &BTreeSet<PathBuf>) -> Result<Vec<LaunchVersionEntry>> {
@@ -54,23 +112,27 @@ pub(crate) async fn list_changed(paths: &BTreeSet<PathBuf>) -> Result<Vec<Launch
     load_statistics(versions).await
 }
 
-async fn load_statistics(mut versions: Vec<LaunchVersionEntry>) -> Result<Vec<LaunchVersionEntry>> {
-    crate::tasks::runtime::blocking::run_io(move || {
-        for version in &mut versions {
-            match crate::core::version::game_info::load(Path::new(version.path.as_ref())) {
-                Ok(game_info) => version.game_info = Arc::new(game_info),
-                Err(error) => {
-                    Arc::make_mut(&mut version.game_info).load_failed = true;
-                    tracing::warn!(folder = %version.folder, %error, "failed to load game statistics");
-                }
+fn load_statistics_sync(mut versions: Vec<LaunchVersionEntry>) -> Vec<LaunchVersionEntry> {
+    for version in &mut versions {
+        match crate::core::version::game_info::load(Path::new(version.path.as_ref())) {
+            Ok(game_info) => version.game_info = Arc::new(game_info),
+            Err(error) => {
+                Arc::make_mut(&mut version.game_info).load_failed = true;
+                tracing::warn!(folder = %version.folder, %error, "failed to load game statistics");
             }
         }
-        launch_versions::sort(&mut versions);
-        Ok::<_, String>(versions)
-    })
-    .await
-    .map_err(anyhow::Error::msg)?
-    .map_err(anyhow::Error::msg)
+    }
+    launch_versions::sort(&mut versions);
+    versions
+}
+
+async fn load_statistics(versions: Vec<LaunchVersionEntry>) -> Result<Vec<LaunchVersionEntry>> {
+    if versions.is_empty() {
+        return Ok(versions);
+    }
+    crate::tasks::runtime::blocking::run_io(move || load_statistics_sync(versions))
+        .await
+        .map_err(anyhow::Error::msg)
 }
 
 enum VersionMutationOutcome {
@@ -339,4 +401,24 @@ pub fn start_rename_version_task(old_name: String, new_name: String) -> Result<S
             )))
         },
     )
+}
+
+#[cfg(test)]
+mod startup_catalog_tests {
+    use super::*;
+
+    #[test]
+    fn discovery_skips_shadowed_paths_and_deduplicates_before_parsing() {
+        let root = std::env::temp_dir().join("catalog-test");
+        let default = root.join("default/shadow");
+        let legacy = root.join("legacy/shadow");
+        let registered = root.join("registered/shadow");
+        let other = root.join("default/other");
+        let candidates = vec![default, legacy, registered.clone(), registered.clone(), other.clone()];
+        let resolved = authoritative_paths(candidates, |folder| match folder {
+            "shadow" => registered.clone(), "other" => other.clone(),
+            _ => unreachable!("unexpected catalog entry"),
+        });
+        assert_eq!(resolved, vec![registered, other]);
+    }
 }

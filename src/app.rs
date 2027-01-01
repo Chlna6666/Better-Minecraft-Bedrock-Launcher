@@ -258,6 +258,7 @@ fn image_pipeline_config() -> gpui::ImagePipelineConfig {
 #[derive(Default)]
 pub(crate) struct AppSubscriptions {
     window_close: Option<Subscription>,
+    _memory_maintenance: Option<Task<()>>,
 }
 
 impl Global for AppSubscriptions {}
@@ -381,7 +382,7 @@ pub(crate) fn run(bootstrap: AppBootstrap) -> Result<()> {
 
         register_lifecycle(cx);
         if bootstrap.launch_mode.is_main() {
-            start_background_maintenance();
+            start_background_maintenance(cx);
         }
     };
 
@@ -1015,11 +1016,11 @@ fn register_lifecycle(cx: &mut App) {
     });
 }
 
-fn start_background_maintenance() {
-    // Keep default runtime maintenance passive. Aggressive memory cleanup and
-    // working-set trimming are available from diagnostics when explicitly
-    // requested, but running them by default causes background CPU usage and
-    // frame pacing regressions.
+fn start_background_maintenance(cx: &mut App) {
+    let task = crate::utils::memory::start_application_maintenance(cx, main_window_is_visible);
+    cx.update_global(|subscriptions: &mut AppSubscriptions, _| {
+        subscriptions._memory_maintenance = Some(task);
+    });
 }
 
 fn force_exit_after_delay(delay: Duration) {

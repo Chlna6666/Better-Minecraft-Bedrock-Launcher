@@ -145,6 +145,16 @@ impl GpuiMemorySnapshot {
 }
 
 impl App {
+    /// Start a background maintenance task for reusable free image buffers.
+    /// Keep the task alive for the application's lifetime; dropping it stops
+    /// maintenance. Live decoded images, atlas textures and GPU fences are
+    /// unaffected.
+    pub fn spawn_idle_bitmap_maintenance(&self) -> crate::Task<()> {
+        let executor = self.background_executor().clone();
+        executor.spawn(crate::assets::maintain_idle_bitmap_pool(executor.clone()))
+    }
+
+
     /// Returns retained image asset totals from GPUI's global asset cache.
     pub fn global_image_asset_cache_snapshot(&self) -> GlobalImageAssetCacheSnapshot {
         let mut snapshot = GlobalImageAssetCacheSnapshot::default();

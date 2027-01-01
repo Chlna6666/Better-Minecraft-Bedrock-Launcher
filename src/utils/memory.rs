@@ -1,6 +1,6 @@
 // src/utils/memory.rs
 //! 内存管理工具模块
-//! 提供类似 MemReduct 的内存清理功能，以及 GPUI 资源管理
+//! 管理 BMCBL 的内存监控、生命周期回收与显式诊断清理。
 
 #![expect(
     unsafe_code,
@@ -9,12 +9,15 @@
 
 use tracing::debug;
 
+mod maintenance;
+pub(crate) use maintenance::{request_after_minimize, runtime_thread_idle, start_application_maintenance};
+
 /// 内存清理统计信息
 #[derive(Default, Clone)]
 pub struct MemoryStats {
     /// 工作集大小 (KB)
     pub working_set_kb: u64,
-    /// 私有内存 (KB)
+    /// Windows 私有提交内存；Linux 私有驻留页 (KB)
     pub private_kb: u64,
     /// 峰值工作集 (KB)
     pub peak_working_set_kb: u64,
@@ -54,10 +57,15 @@ impl MemoryStats {
 
     #[cfg(not(windows))]
     pub fn refresh(&mut self) {
-        let system = sysinfo::System::new_all();
         let Ok(process_id) = sysinfo::get_current_pid() else {
             return;
         };
+        let mut system = sysinfo::System::new();
+        system.refresh_processes_specifics(
+            sysinfo::ProcessesToUpdate::Some(&[process_id]),
+            true,
+            sysinfo::ProcessRefreshKind::nothing().with_memory(),
+        );
         let Some(process) = system.process(process_id) else {
             return;
         };
@@ -65,7 +73,32 @@ impl MemoryStats {
         self.working_set_kb = process.memory() / 1024;
         self.private_kb = self.working_set_kb;
         self.peak_working_set_kb = self.peak_working_set_kb.max(self.working_set_kb);
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+                if let Some(peak) = proc_kib(&status, "VmHWM:") {
+                    self.peak_working_set_kb = peak.max(self.working_set_kb);
+                }
+            }
+            // Linux has no Win32 PrivateUsage equivalent. Report private
+            // resident pages separately instead of mislabeling total RSS.
+            if let Ok(maps) = std::fs::read_to_string("/proc/self/smaps_rollup") {
+                if let (Some(clean), Some(dirty)) = (
+                    proc_kib(&maps, "Private_Clean:"),
+                    proc_kib(&maps, "Private_Dirty:"),
+                ) {
+                    self.private_kb = clean.saturating_add(dirty);
+                }
+            }
+        }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn proc_kib(contents: &str, key: &str) -> Option<u64> {
+    contents.lines().find_map(|line| {
+        line.strip_prefix(key)?.split_whitespace().next()?.parse().ok()
+    })
 }
 
 pub fn configure_mimalloc_optimizer() {
@@ -142,13 +175,15 @@ pub fn empty_working_set() -> MemoryStats {
 }
 
 pub fn trigger_mimalloc_collect(force: bool) {
-    // SAFETY: `mi_collect` is a process-global allocator maintenance hook. It does not access
-    // Rust references; the `force` flag only controls how aggressively mimalloc abandons pages.
+    // SAFETY: This native allocator operation collects the calling thread's
+    // initialized heap and eligible arena pages, not every live thread heap.
+    // It does not invalidate any live Rust allocations.
     unsafe {
         libmimalloc_sys::mi_collect(force);
     }
 }
 
+/// Explicit debug action only; never called by automatic maintenance.
 pub fn force_aggressive_cleanup() -> MemoryStats {
     trigger_mimalloc_collect(true);
     let stats = empty_working_set();
@@ -157,22 +192,6 @@ pub fn force_aggressive_cleanup() -> MemoryStats {
         stats.working_set_kb, stats.private_kb, stats.peak_working_set_kb
     );
     stats
-}
-
-pub fn spawn_working_set_trim_task(reason: &'static str) -> std::thread::JoinHandle<()> {
-    std::thread::spawn(move || {
-        let mut before = MemoryStats::new();
-        before.refresh();
-        debug!(
-            "Working set trim requested: reason={} before_working_set={}KB before_private={}KB",
-            reason, before.working_set_kb, before.private_kb
-        );
-        let after = empty_working_set();
-        debug!(
-            "Working set trim finished: reason={} after_working_set={}KB after_private={}KB",
-            reason, after.working_set_kb, after.private_kb
-        );
-    })
 }
 
 #[cfg(all(test, windows))]

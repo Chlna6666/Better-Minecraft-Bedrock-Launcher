@@ -20,7 +20,7 @@ pub(crate) use animation_stream::{AnimationQueueSnapshot, animation_queue_snapsh
 pub(crate) use bitmap_pool::{
     BitmapBytes, BitmapPoolSnapshot, acquire_bitmap_buffer, acquire_bitmap_buffer_capacity,
     configure_global_bitmap_pool, global_bitmap_pool, release_bitmap_buffer,
-    trim_global_bitmap_pool, trim_global_bitmap_pool_to,
+    trim_global_bitmap_pool, trim_global_bitmap_pool_to, maintain_idle_bitmap_pool,
 };
 pub use encoded_image::{CompressedImageBytes, EncodedImage};
 pub use pipeline::{ImageBoundsPolicy, ImageMemoryTrimLevel, ImagePipelineConfig};

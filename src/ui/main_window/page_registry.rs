@@ -361,19 +361,19 @@ impl MainWindowView {
     pub(super) fn install_window_observers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self._window_subscriptions
             .push(cx.observe_window_bounds(window, |this, window, cx| {
-                this.maybe_trim_working_set_on_minimize(window, cx);
+                this.maybe_request_memory_maintenance_on_minimize(window, cx);
                 if cx.global::<DebugState>().enabled {
                     crate::ui::window::debug::state::record_main_window_geometry(window);
                 }
             }));
         self._window_subscriptions
             .push(cx.observe_window_activation(window, |this, window, cx| {
-                this.maybe_trim_working_set_on_minimize(window, cx);
+                this.maybe_request_memory_maintenance_on_minimize(window, cx);
                 if this.sync_current_animation_policy(Instant::now(), cx) {
                     cx.notify();
                 }
             }));
-        self.maybe_trim_working_set_on_minimize(window, cx);
+        self.maybe_request_memory_maintenance_on_minimize(window, cx);
         if cx.global::<DebugState>().enabled {
             crate::ui::window::debug::state::record_main_window_geometry(window);
         }

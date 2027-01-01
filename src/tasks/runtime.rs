@@ -29,7 +29,7 @@ pub struct AppRuntime {
     /// 没有显式 shutdown 路径：运行时随进程存活，未初始化的 OnceCell 在进程退出时无需清理。
     download: OnceCell<Runtime>,
     archive: OnceCell<Runtime>,
-    cpu: ThreadPool,
+    cpu: OnceCell<ThreadPool>,
     blocking_slots: Arc<Semaphore>,
 }
 
@@ -47,6 +47,14 @@ fn build_download_runtime() -> std::io::Result<Runtime> {
         .worker_threads(download_workers)
         .max_blocking_threads(logical_threads.saturating_add(2).clamp(4, 8))
         .thread_name("bmcbl-download")
+        .on_thread_park(crate::utils::memory::runtime_thread_idle)
+        .build()
+}
+
+fn build_cpu_pool() -> Result<ThreadPool, rayon::ThreadPoolBuildError> {
+    ThreadPoolBuilder::new()
+        .num_threads(logical_thread_count().max(1))
+        .thread_name(|index| format!("bmcbl-cpu-{index}"))
         .build()
 }
 
@@ -58,6 +66,7 @@ fn build_archive_runtime() -> std::io::Result<Runtime> {
         .worker_threads(archive_workers)
         .max_blocking_threads(logical_threads.saturating_add(1).clamp(4, 6))
         .thread_name("bmcbl-archive")
+        .on_thread_park(crate::utils::memory::runtime_thread_idle)
         .build()
 }
 
@@ -74,19 +83,32 @@ impl AppRuntime {
             .max_blocking_threads(background_threads)
             .thread_stack_size(1024 * 1024)
             .thread_name("bmcbl-io")
-            .build()?;
-        let cpu = ThreadPoolBuilder::new()
-            .num_threads(logical_threads.max(1))
-            .thread_name(|index| format!("bmcbl-cpu-{index}"))
+            .on_thread_park(crate::utils::memory::runtime_thread_idle)
             .build()?;
 
         Ok(Self {
             io,
             download: OnceCell::new(),
             archive: OnceCell::new(),
-            cpu,
+            cpu: OnceCell::new(),
             blocking_slots: Arc::new(Semaphore::new(background_threads)),
         })
+    }
+
+    fn cpu_pool(&self) -> Result<&ThreadPool, String> {
+        self.cpu
+            .get_or_try_init(build_cpu_pool)
+            .map_err(|error| format!("初始化 CPU 运行时失败: {error}"))
+    }
+
+    async fn cpu_pool_async(&'static self) -> Result<&'static ThreadPool, String> {
+        if let Some(pool) = self.cpu.get() {
+            return Ok(pool);
+        }
+        self.io
+            .spawn_blocking(move || self.cpu_pool())
+            .await
+            .map_err(|error| format!("CPU 运行时初始化异常结束: {error}"))?
     }
 
     fn download_runtime(&self) -> Result<&Runtime, String> {
@@ -158,18 +180,18 @@ impl AppRuntime {
         Ok(self.archive_runtime()?.spawn_blocking(operation))
     }
 
-    fn spawn_cpu<T, F>(&self, operation: F) -> oneshot::Receiver<T>
+    async fn spawn_cpu<T, F>(&'static self, operation: F) -> Result<oneshot::Receiver<T>, String>
     where
         T: Send + 'static,
         F: FnOnce() -> T + Send + 'static,
     {
         let (sender, receiver) = oneshot::channel();
-        self.cpu.spawn(move || {
+        self.cpu_pool_async().await?.spawn(move || {
             if sender.send(operation()).is_err() {
                 debug!("CPU task result receiver was released");
             }
         });
-        receiver
+        Ok(receiver)
     }
 }
 
@@ -207,6 +229,7 @@ where
 {
     app_runtime()?
         .spawn_cpu(operation)
+        .await?
         .await
         .map_err(|error| format!("CPU 任务异常结束: {error}"))
 }
@@ -216,7 +239,7 @@ where
     T: Send,
     F: FnOnce() -> T + Send,
 {
-    Ok(app_runtime()?.cpu.install(operation))
+    Ok(app_runtime()?.cpu_pool()?.install(operation))
 }
 
 pub fn spawn_download_task<F>(task_id: String, future: F) -> Result<AbortHandle, String>
@@ -592,6 +615,26 @@ mod tests {
         .expect_err("blocking task should time out");
 
         assert!(error.contains("超时"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn cpu_pool_is_lazy_and_shared_by_concurrent_first_users() {
+        let runtime = AppRuntime::build().expect("runtime should initialize without the CPU pool");
+        assert!(runtime.cpu.get().is_none());
+
+        let gate = Barrier::new(2);
+        let (first, second) = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                gate.wait();
+                runtime.cpu_pool().expect("CPU pool should initialize")
+            });
+            gate.wait();
+            let caller = runtime.cpu_pool().expect("CPU pool should be shared");
+            (worker.join().expect("CPU initialization should not panic"), caller)
+        });
+        assert!(std::ptr::eq(first, second));
+        assert_eq!(first.current_num_threads(), logical_thread_count().max(1));
+        assert_eq!(second.install(|| rayon::current_num_threads()), first.current_num_threads());
     }
 
     #[test]

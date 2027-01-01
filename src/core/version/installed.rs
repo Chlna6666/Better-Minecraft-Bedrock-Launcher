@@ -162,6 +162,33 @@ pub(crate) fn scan(folder: &Path) -> Result<Vec<LaunchVersionEntry>> {
     Ok(versions)
 }
 
+/// Enumerates directory entries without opening manifests or executable mappings.
+pub(super) fn discover(folder: &Path) -> Result<Vec<std::path::PathBuf>> {
+    let _ui_io = crate::utils::ui_thread::blocking_scope("installed::discover");
+    let entries = std::fs::read_dir(folder)
+        .with_context(|| format!("读取版本目录失败: {}", folder.display()))?;
+    let mut paths = Vec::new();
+    for entry in entries {
+        let entry = entry.context("遍历版本目录失败")?;
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            paths.push(entry.path());
+        }
+    }
+    Ok(paths)
+}
+
+pub(super) fn scan_discovered_serial(paths: &[std::path::PathBuf]) -> Vec<LaunchVersionEntry> {
+    let _ui_io = crate::utils::ui_thread::blocking_scope("installed::scan_discovered_serial");
+    let start = Instant::now();
+    let versions: Vec<_> = paths.iter()
+        .filter(|path| std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir()))
+        .filter_map(|path| read_appx_version_entry(path, path.parent()?))
+        .collect();
+    info!(entries = paths.len(), versions = versions.len(), elapsed_ms = start.elapsed().as_millis(),
+        concurrency = 1, "本地小型版本目录扫描完成");
+    versions
+}
+
 pub(super) fn scan_locations(paths: &[std::path::PathBuf]) -> Vec<LaunchVersionEntry> {
     paths
         .par_iter()
@@ -197,6 +224,31 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].folder.as_ref(), "selected");
         assert_eq!(entries[0].version.as_ref(), "1.2.3.4");
+    }
+
+    #[test]
+    fn small_serial_catalog_matches_parallel_scan_for_valid_and_missing_paths() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        for name in ["a", "b", "broken"] {
+            let instance = root.join(name);
+            std::fs::create_dir(&instance).unwrap();
+            if name != "broken" {
+                std::fs::write(instance.join("Minecraft.exe"), b"not an actual executable").unwrap();
+                std::fs::write(instance.join("AppxManifest.xml"),
+                    r#"<Package><Identity Name="Minecraft" Version="1.2.3.4" /></Package>"#).unwrap();
+            }
+        }
+        std::fs::write(root.join("not_a_directory"), b"ignore").unwrap();
+        let mut paths = super::discover(root).unwrap();
+        assert_eq!(paths.len(), 3);
+        paths.push(root.join("missing"));
+        let mut serial = super::scan_discovered_serial(&paths);
+        let mut parallel = super::scan_locations(&paths);
+        serial.sort_by(|a,b| a.folder.cmp(&b.folder));
+        parallel.sort_by(|a,b| a.folder.cmp(&b.folder));
+        assert_eq!(serial, parallel);
+        assert_eq!(serial.len(), 2);
     }
 
     #[test]

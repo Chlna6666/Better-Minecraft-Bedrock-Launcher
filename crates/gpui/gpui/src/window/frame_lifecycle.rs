@@ -838,6 +838,17 @@ impl Window {
         self.platform_frame_watchdog_task.borrow_mut().take();
     }
 
+    /// Whether this window is quiet enough for optional, non-interactive
+    /// application maintenance. Hidden windows are exempt from pending-frame
+    /// work; becoming visible still uses the ordinary redraw lifecycle.
+    pub fn is_idle_for_memory_maintenance(&self, quiet: Duration) -> bool {
+        !self.is_window_visible()
+            || (self.is_content_ready()
+                && Instant::now().saturating_duration_since(self.last_input_timestamp.get()) >= quiet
+                && !self.invalidator.is_dirty()
+                && !self.has_pending_platform_frame_work())
+    }
+
     fn has_pending_platform_frame_work(&self) -> bool {
         self.dirty_frame_scheduled
             || self.refreshing

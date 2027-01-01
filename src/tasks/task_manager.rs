@@ -1955,6 +1955,13 @@ pub fn snapshot_arc(task_id: &str) -> Option<Arc<TaskSnapshot>> {
     map.get(task_id).cloned()
 }
 
+/// Memory maintenance must not contend on a task update or interrupt live work.
+pub(crate) fn has_live_work_for_maintenance() -> bool {
+    TASK_SNAPSHOTS
+        .try_read()
+        .map_or(true, |tasks| tasks.values().any(|task| !task.is_terminal()))
+}
+
 pub fn snapshot_arcs() -> Vec<Arc<TaskSnapshot>> {
     let map = TASK_SNAPSHOTS.read().unwrap();
     map.values().cloned().collect()

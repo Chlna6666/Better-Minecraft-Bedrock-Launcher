@@ -29,6 +29,7 @@ struct BitmapPoolState {
     free: BTreeMap<usize, Vec<Vec<u8>>>,
     free_buffers: usize,
     retained_bytes: usize,
+    activity_generation: u64,
 }
 
 pub(crate) struct BitmapPool {
@@ -43,6 +44,7 @@ impl BitmapPool {
                 free: BTreeMap::new(),
                 free_buffers: 0,
                 retained_bytes: 0,
+                activity_generation: 0,
             }),
             max_bytes: AtomicUsize::new(max_bytes),
         }
@@ -94,6 +96,7 @@ impl BitmapPool {
 
         let bucket = self.bucket_capacity(capacity);
         let mut state = self.state.lock();
+        state.activity_generation = state.activity_generation.wrapping_add(1);
         let available_capacity = state
             .free
             .range(capacity..)
@@ -182,6 +185,7 @@ impl BitmapPool {
         }
         let class = Self::reuse_class(capacity);
         let mut state = self.state.lock();
+        state.activity_generation = state.activity_generation.wrapping_add(1);
 
         // Keep resize/decode reuse local to a broad size class. In particular a returned 4K
         // buffer should replace stale 4K-class buffers before it evicts the small allocations
@@ -214,11 +218,62 @@ impl BitmapPool {
 
     pub(crate) fn trim_to(&self, max_bytes: usize) {
         let mut state = self.state.lock();
-        while state.retained_bytes > max_bytes {
-            if !Self::evict_largest_free_buffer(&mut state) {
-                break;
-            }
+        let retired = Self::detach_free_buffers(&mut state, max_bytes);
+        drop(state);
+        // Freeing large backing allocations can enter the OS allocator. Do
+        // not make a concurrent image decode wait for those releases.
+        drop(retired);
+    }
+
+    #[cold]
+    fn detach_free_buffers(
+        state: &mut BitmapPoolState,
+        max_bytes: usize,
+    ) -> BTreeMap<usize, Vec<Vec<u8>>> {
+        if max_bytes == 0 {
+            state.retained_bytes = 0;
+            state.free_buffers = 0;
+            return std::mem::take(&mut state.free);
         }
+        let mut retired = BTreeMap::<usize, Vec<Vec<u8>>>::new();
+        while state.retained_bytes > max_bytes {
+            let Some((&capacity, buffers)) = state.free.last_key_value() else {
+                break;
+            };
+            let count = (state.retained_bytes - max_bytes)
+                .div_ceil(capacity)
+                .min(buffers.len());
+            if count == buffers.len() {
+                let (_, buffers) = state.free.pop_last().unwrap();
+                retired.insert(capacity, buffers);
+            } else {
+                let buffers = state.free.get_mut(&capacity).unwrap();
+                let removed = buffers.split_off(buffers.len() - count);
+                retired.insert(capacity, removed);
+            }
+            state.free_buffers -= count;
+            state.retained_bytes -= capacity * count;
+        }
+        retired
+    }
+
+    fn trim_when_idle(&self, idle: &mut IdleBitmapTrim) -> usize {
+        let mut state = self.state.lock();
+        let Some(target) = idle.observe(
+            state.activity_generation,
+            self.max_bytes.load(Ordering::Relaxed),
+        ) else {
+            return 0;
+        };
+        let before = state.retained_bytes;
+        if before <= target {
+            return 0;
+        }
+        let retired = Self::detach_free_buffers(&mut state, target);
+        let reclaimed = before - state.retained_bytes;
+        drop(state);
+        drop(retired);
+        reclaimed
     }
 
     pub(crate) fn snapshot(&self) -> BitmapPoolSnapshot {
@@ -228,6 +283,39 @@ impl BitmapPool {
             free_buffers: state.free_buffers,
             max_bytes: self.max_bytes.load(Ordering::Relaxed),
         }
+    }
+}
+
+// A generation sampled once per maintenance interval avoids a wall-clock
+// call on every image decode. An entire interval with no acquire/release
+// is required before shrinking; any activity restarts the grace period.
+#[derive(Default)]
+struct IdleBitmapTrim {
+    observed: Option<u64>,
+    intervals: u8,
+}
+
+impl IdleBitmapTrim {
+    fn observe(&mut self, generation: u64, budget: usize) -> Option<usize> {
+        if self.observed != Some(generation) {
+            self.observed = Some(generation);
+            self.intervals = 0;
+            None
+        } else {
+            self.intervals = self.intervals.saturating_add(1);
+            Some(if self.intervals == 1 { budget / 4 } else { 0 })
+        }
+    }
+}
+
+/// Maintain only the global free bitmap buffers, never live image leases or
+/// GPU resources. The caller owns the task and cancels it on app shutdown.
+/// No foreground event, frame request, or forced allocator/working-set trim.
+pub(crate) async fn maintain_idle_bitmap_pool(executor: crate::BackgroundExecutor) {
+    let mut idle = IdleBitmapTrim::default();
+    loop {
+        executor.timer(std::time::Duration::from_secs(30)).await;
+        global_bitmap_pool().trim_when_idle(&mut idle);
     }
 }
 
@@ -333,3 +421,76 @@ impl Drop for BitmapBytes {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod idle_tests {
+    use super::*;
+
+    #[test]
+    fn idle_maintenance_reclaims_only_free_buffers_in_two_stages() {
+        let pool = BitmapPool::new(16 * 1024);
+        let active = pool.acquire(8192);
+        for size in [1024, 2048, 4096, 8192] {
+            pool.release(vec![7; size]);
+        }
+        assert_eq!(pool.snapshot().retained_bytes, 15360);
+        let mut idle = IdleBitmapTrim::default();
+        assert_eq!(pool.trim_when_idle(&mut idle), 0);
+        assert_eq!(pool.trim_when_idle(&mut idle), 12288);
+        assert_eq!(pool.snapshot().retained_bytes, 3072);
+        assert_eq!(pool.trim_when_idle(&mut idle), 3072);
+        assert_eq!(pool.snapshot().retained_bytes, 0);
+        assert_eq!(active.len(), 8192);
+        assert!(active.iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn activity_cancels_pending_idle_trim_and_partial_bucket_keeps_smallest() {
+        let pool = BitmapPool::new(8192);
+        for _ in 0..8 {
+            pool.release(Vec::with_capacity(1024));
+        }
+        let mut idle = IdleBitmapTrim::default();
+        pool.trim_when_idle(&mut idle);
+        let buffer = pool.acquire(1024);
+        pool.release(buffer);
+        assert_eq!(pool.trim_when_idle(&mut idle), 0);
+        assert_eq!(pool.snapshot().retained_bytes, 8192);
+        assert_eq!(pool.trim_when_idle(&mut idle), 6144);
+        assert_eq!(pool.snapshot().free_buffers, 2);
+        pool.trim_to(1024);
+        assert_eq!(pool.snapshot().free_buffers, 1);
+        assert_eq!(pool.acquire(512).capacity(), 1024);
+    }
+
+    #[test]
+    fn batch_trim_matches_previous_largest_first_eviction() {
+        for limit in [0, 1, 1024, 2049, 4096, 12_288, 24_000] {
+            let old = BitmapPool::new(64 * 1024);
+            let new = BitmapPool::new(64 * 1024);
+            for size in [1024, 1024, 1024, 2048, 2048, 4096, 8192] {
+                old.release(Vec::with_capacity(size));
+                new.release(Vec::with_capacity(size));
+            }
+            {
+                let mut state = old.state.lock();
+                while state.retained_bytes > limit {
+                    if !BitmapPool::evict_largest_free_buffer(&mut state) {
+                        break;
+                    }
+                }
+            }
+            new.trim_to(limit);
+            assert_eq!(old.snapshot(), new.snapshot());
+            let keys = |pool: &BitmapPool| {
+                pool.state
+                    .lock()
+                    .free
+                    .iter()
+                    .map(|(k, v)| (*k, v.len()))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(keys(&old), keys(&new));
+        }
+    }
+}
