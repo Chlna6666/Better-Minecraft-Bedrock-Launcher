@@ -50,8 +50,10 @@ jobs:
         include:
           - arch: x86_64
             target: x86_64-pc-windows-msvc
+            cache_key: release-dependencies-v5-x86_64-pc-windows-msvc
           - arch: aarch64
             target: aarch64-pc-windows-msvc
+            cache_key: release-dependencies-v6-short-target-aarch64-pc-windows-msvc
     # Host tools and build scripts execute on x64; output is cross-compiled.
     runs-on: windows-2025
     timeout-minutes: 120
@@ -62,6 +64,18 @@ jobs:
         with:
           fetch-depth: 0
           ref: ${{ inputs.ref }}
+
+      # MSVC FileTracker uses MAX_PATH even when the host supports long paths.
+      # Keep CMake dependency scratch/tlog paths out of the deep checkout.
+      - name: Select short Windows Cargo target directory
+        id: short_target
+        if: matrix.arch == 'aarch64'
+        shell: pwsh
+        run: |
+          $targetDir = Join-Path $env:RUNNER_TEMP 'cargo'
+          $relative = [IO.Path]::GetRelativePath($env:GITHUB_WORKSPACE, $targetDir)
+          Add-Content -Path $env:GITHUB_ENV -Value "CARGO_TARGET_DIR=$targetDir"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "relative=$relative"
 
       - name: Setup Rust 1.101.0
         uses: dtolnay/rust-toolchain@master
@@ -91,8 +105,8 @@ jobs:
       - name: Restore release dependency cache
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          workspaces: ". -> target"
-          key: release-dependencies-v5-${{ matrix.target }}
+          workspaces: ". -> ${{ steps.short_target.outputs.relative || 'target' }}"
+          key: ${{ matrix.cache_key }}
           cache-workspace-crates: "false"
           cache-bin: "false"
           cache-on-failure: "false"
@@ -132,12 +146,14 @@ jobs:
             choco install nsis --yes --no-progress
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-          python scripts/package_windows.py --binary target/${{ matrix.target }}/release/BMCBL.exe --output-dir dist/windows --tag $env:RELEASE_TAG --channel $env:RELEASE_CHANNEL --arch ${{ matrix.arch }} --makensis $nsis
+          $targetRoot = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
+          $binary = Join-Path $targetRoot '${{ matrix.target }}/release/BMCBL.exe'
+          python scripts/package_windows.py --binary $binary --output-dir dist/windows --tag $env:RELEASE_TAG --channel $env:RELEASE_CHANNEL --arch ${{ matrix.arch }} --makensis $nsis
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           # ARM64 is cross-compiled on this x64 runner: package_windows has
           # already extracted and hashed both installer and ZIP payloads.
           if ('${{ matrix.arch }}' -eq 'x86_64') {
-            ./scripts/tests/windows_installer_smoke.ps1 -ArtifactDir dist/windows -Tag $env:RELEASE_TAG -Channel $env:RELEASE_CHANNEL -Binary target/${{ matrix.target }}/release/BMCBL.exe
+            ./scripts/tests/windows_installer_smoke.ps1 -ArtifactDir dist/windows -Tag $env:RELEASE_TAG -Channel $env:RELEASE_CHANNEL -Binary $binary
           }
 
       - name: Upload Windows artifacts
