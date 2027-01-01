@@ -172,13 +172,52 @@ impl<P: OccurrencePage> Node<P> {
         }
     }
 
-    fn edit_tail(node: &mut Tree<P>, edit: impl FnOnce(&mut Vec<P>)) {
+    // Appending a page cannot change an earlier ID, density break or bound.
+    // Update the existing summary without scanning the entire bounded leaf.
+    fn push_tail(node: &mut Tree<P>, item: P) {
         let node = Rc::make_mut(node);
         match &mut node.kind {
-            Kind::Leaf(items) => edit(items),
-            Kind::Branch(_, right) => Self::edit_tail(right, edit),
+            Kind::Leaf(items) => {
+                let first = item.first();
+                let len = item.len();
+                node.dense = node.dense && node.max.advance(1) == first;
+                node.weight += len;
+                node.pages += 1;
+                node.min = node.min.min(first);
+                node.max = node.max.max(first.advance(len - 1));
+                items.push(item);
+                node.capacity = items.capacity();
+            }
+            Kind::Branch(_, right) => {
+                Self::push_tail(right, item);
+                node.refresh();
+            }
         }
-        node.refresh();
+    }
+
+    fn extend_tail(node: &mut Tree<P>, edit: impl FnOnce(&mut P)) {
+        let node = Rc::make_mut(node);
+        match &mut node.kind {
+            Kind::Leaf(items) => {
+                let last = items.last_mut().unwrap();
+                let first = last.first();
+                let len = last.len();
+                edit(last);
+                if last.first() == first && last.len() >= len {
+                    // Only the right endpoint of this page grew.
+                    // Adjacency to the preceding page is unchanged.
+                    node.weight += last.len() - len;
+                    node.max = node.max.max(first.advance(last.len() - 1));
+                } else {
+                    // Preserve the existing generic edit API's behavior.
+                    node.refresh();
+                }
+            }
+            Kind::Branch(_, right) => {
+                Self::extend_tail(right, edit);
+                node.refresh();
+            }
+        }
     }
 
     // The caller changes only a page's payload, never its identity or length.
@@ -317,7 +356,7 @@ impl<P: OccurrencePage> OccurrenceDirectory<P> {
     }
 
     pub(crate) fn extend_last(&mut self, edit: impl FnOnce(&mut P)) {
-        Node::edit_tail(self.0.as_mut().expect("tail"), |items| edit(items.last_mut().unwrap()));
+        Node::extend_tail(self.0.as_mut().expect("tail"), edit);
     }
 
     pub(crate) fn pop_last(&mut self) -> Option<P> {
@@ -329,7 +368,7 @@ impl<P: OccurrencePage> OccurrenceDirectory<P> {
     pub(crate) fn push(&mut self, item: P) {
         if let Some(root) = self.0.as_mut() {
             if root.tail_count() < LEAF_LIMIT {
-                Node::edit_tail(root, |items| items.push(item));
+                Node::push_tail(root, item);
                 return;
             }
         }
@@ -482,6 +521,56 @@ impl<P: OccurrencePage> DoubleEndedIterator for PageRange<'_, P> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Clone)]
+    struct TestPage {
+        first: OccurrenceId,
+        len: usize,
+    }
+
+    impl OccurrencePage for TestPage {
+        fn len(&self) -> usize { self.len }
+        fn first(&self) -> OccurrenceId { self.first }
+        fn slice(&self, range: Range<usize>) -> Self {
+            Self { first: self.first.advance(range.start), len: range.len() }
+        }
+    }
+
+    #[test]
+    fn tail_edits_preserve_summaries_after_shared_slices_and_reordered_ids() {
+        let mut writer = OccurrenceWriter::default();
+        let first = writer.reserve(1024);
+        let mut source = OccurrenceDirectory::default();
+        for index in 0..48 {
+            source.push(TestPage { first: first.advance(index * 8), len: 8 });
+        }
+        let mut target = OccurrenceDirectory::default();
+        target.append_slice(&source, 8..376);
+        target.extend_last(|last| last.len += 5);
+        assert_eq!(target.weight(), 373);
+        assert_eq!(source.weight(), 384);
+        assert_eq!(source.identity_at(375), Some(first.advance(375)));
+        assert_eq!(target.identity_at(372), Some(first.advance(380)));
+        assert_eq!(target.resolve(first.advance(380)), Some(372));
+
+        // The generic edit may also move or shorten the last descriptor.
+        // Such edits must rebuild the bounded leaf summary, not retain
+        // an obsolete maximum or dense-identity proof.
+        target.extend_last(|last| {
+            last.first = first.advance(9);
+            last.len = 2;
+        });
+        assert_eq!(target.weight(), 362);
+        assert_eq!(target.resolve(first.advance(9)), Some(1));
+        assert_eq!(target.resolve(first.advance(380)), None);
+
+        target.push(TestPage { first: first.advance(900), len: 3 });
+        assert_eq!(target.identity_at(362), Some(first.advance(900)));
+        target.extend_last(|last| last.len += 4);
+        assert_eq!(target.resolve(first.advance(906)), Some(368));
+        assert_eq!(target.identity_at(369), None);
+        assert_eq!(source.resolve(first.advance(900)), None);
+    }
 
     #[test]
     fn occurrence_reservation_blocks_never_overlap_or_reuse_abandoned_ids() {

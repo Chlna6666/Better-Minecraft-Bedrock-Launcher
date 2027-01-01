@@ -96,37 +96,34 @@ impl Node {
         }
     }
 
-    fn refresh(&mut self) {
-        match &self.kind {
-            Kind::Leaf(items) => {
-                self.len = items.iter().map(|item| item.len).sum();
-                self.slots = items.capacity();
-                self.dense = items.windows(2).all(|pair| pair[0].identity.advance(pair[0].len) == pair[1].identity);
-                self.min = items.iter().map(|item| item.identity).min().unwrap();
-                self.max = items.iter().map(|item| item.identity.advance(item.len - 1)).max().unwrap();
-            }
-            Kind::Branch(left, right) => {
-                self.len = left.len + right.len;
-                self.slots = left.slots + right.slots + 1;
-                self.dense = left.dense && right.dense && left.max.advance(1) == right.min;
-                self.min = left.min.min(right.min);
-                self.max = left.max.max(right.max);
-            }
-            Kind::Rebased(_) => unreachable!("immutable rebased access subtree"),
-        }
-    }
-
     fn edit_tail(node: &mut Tree, item: Block, merge: bool) {
         let node = Rc::make_mut(node);
         match &mut node.kind {
             Kind::Leaf(items) => {
-                if merge { items.last_mut().unwrap().len += item.len; }
-                else { items.push(item); }
+                node.len += item.len;
+                let max = node.max.max(item.identity.advance(item.len - 1));
+                if merge {
+                    // The caller has certified adjacent logical IDs and
+                    // physical ownership. Earlier adjacency is unchanged.
+                    items.last_mut().unwrap().len += item.len;
+                } else {
+                    node.dense = node.dense && node.max.advance(1) == item.identity;
+                    node.min = node.min.min(item.identity);
+                    items.push(item);
+                    node.slots = items.capacity();
+                }
+                node.max = max;
             }
-            Kind::Branch(_, right) => Self::edit_tail(right, item, merge),
+            Kind::Branch(left, right) => {
+                Self::edit_tail(right, item, merge);
+                node.len = left.len + right.len;
+                node.slots = left.slots + right.slots + 1;
+                node.dense = left.dense && right.dense && left.max.advance(1) == right.min;
+                node.min = left.min.min(right.min);
+                node.max = left.max.max(right.max);
+            }
             Kind::Rebased(_) => unreachable!("immutable rebased access subtree"),
         }
-        node.refresh();
     }
 
     fn identity_at(&self, index: usize) -> Option<AccessIdentity> {

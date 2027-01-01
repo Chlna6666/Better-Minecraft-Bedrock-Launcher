@@ -60,38 +60,31 @@ impl Node {
         }
     }
 
-    fn refresh(&mut self) {
-        match &self.kind {
-            Kind::Leaf(items) => {
-                self.len = items.iter().map(|item| item.len()).sum();
-                self.capacity = items.iter().map(|item| item.items.capacity()).sum();
-                self.events = items.iter().fold(0, |mask, item| mask | item.events);
-                self.hover = items.iter().fold(HoverCoverage::default(), |coverage, item| coverage.merge(item.hover));
-                self.dense = items.windows(2).all(|pair| pair[0].identity.advance(pair[0].len()) == pair[1].identity);
-                self.min = items.iter().map(|item| item.identity).min().unwrap();
-                self.max = items.iter().map(|item| item.identity.advance(item.len() - 1)).max().unwrap();
-            }
-            Kind::Branch(left, right) => {
-                self.len = left.len + right.len;
-                self.capacity = left.capacity + right.capacity;
-                self.events = left.events | right.events;
-                self.hover = left.hover.merge(right.hover);
-                self.dense = left.dense && right.dense && left.max.advance(1) == right.min;
-                self.min = left.min.min(right.min);
-                self.max = left.max.max(right.max);
-            }
-        }
-    }
-
     fn edit_tail(node: &mut Tree, item: Page) {
         let node = Rc::make_mut(node);
         match &mut node.kind {
             Kind::Leaf(items) => {
+                let len = item.len();
+                node.len += len;
+                node.capacity += item.items.capacity();
+                node.events |= item.events;
+                node.hover = node.hover.merge(item.hover);
+                node.dense = node.dense && node.max.advance(1) == item.identity;
+                node.min = node.min.min(item.identity);
+                node.max = node.max.max(item.identity.advance(len - 1));
                 items.push(item);
             }
-            Kind::Branch(_, right) => Self::edit_tail(right, item),
+            Kind::Branch(left, right) => {
+                Self::edit_tail(right, item);
+                node.len = left.len + right.len;
+                node.capacity = left.capacity + right.capacity;
+                node.events = left.events | right.events;
+                node.hover = left.hover.merge(right.hover);
+                node.dense = left.dense && right.dense && left.max.advance(1) == right.min;
+                node.min = left.min.min(right.min);
+                node.max = left.max.max(right.max);
+            }
         }
-        node.refresh();
     }
 
     fn identity_at(&self, index: usize) -> Option<MouseIdentity> {
