@@ -67,6 +67,7 @@ impl RasterTileWrite {
     pub fn target_extent(&self) -> Extent2d { self.target_extent }
 }
 
+#[cfg_attr(test, derive(Clone))]
 struct Entry {
     raster: RasterTile,
     format: Format,
@@ -115,6 +116,7 @@ fn page_cell(extent: Extent2d) -> Option<Extent2d> {
         extent.height().next_power_of_two().max(16)).ok()
 }
 
+#[cfg_attr(test, derive(Clone))]
 struct Page {
     cell: Extent2d,
     extent: Extent2d,
@@ -181,14 +183,32 @@ impl RasterTileCache {
     }
 
     fn evict_to<D: ResourceDevice + ?Sized>(&mut self, device: &mut D, limit: u64) -> Result<bool> {
-        while self.bytes > limit {
+        // A normal single-tile replacement needs no temporary allocation.
+        // For a large budget reduction (or several page cells before a
+        // physical page releases), bound repeated full-table LRU scans.
+        for _ in 0..4 {
+            if self.bytes <= limit { return Ok(true); }
             let Some(victim) = self.entries.iter()
                 .filter(|(_, e)| e.idle() && e.last_used != self.frame)
                 .min_by_key(|(_, e)| e.last_used).map(|(&k, _)| k)
             else { return Ok(false); };
             self.release(device, victim)?;
         }
-        Ok(true)
+        if self.bytes <= limit { return Ok(true); }
+
+        // Successful release removes only its own entry. Freeing a page slot
+        // never changes another tile's native ownership or last-used frame.
+        // Preserve scan order for equal-age entries, as min_by_key did.
+        let mut victims: Vec<_> = self.entries.iter().enumerate()
+            .filter(|(_, (_, e))| e.idle() && e.last_used != self.frame)
+            .map(|(order, (&key, e))| (e.last_used, order, key))
+            .collect();
+        victims.sort_unstable_by_key(|&(age, order, _)| (age, order));
+        for (_, _, key) in victims {
+            self.release(device, key)?;
+            if self.bytes <= limit { return Ok(true); }
+        }
+        Ok(false)
     }
 
     /// Adopt clean tiles (including pending writes) across consecutive generations only.
@@ -665,6 +685,183 @@ mod tests {
             region: entry.region(None), target_extent: entry.raster.extent };
         cache.entries.insert(key, entry);
         cache.finish_write(write, Some(writer)).unwrap();
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum Destroyed { Binding(BindGroupId), View(TextureViewId), Texture(TextureId) }
+
+    #[derive(Default)]
+    struct EvictionDevice {
+        calls: Vec<Destroyed>,
+        fail_at: Option<usize>,
+    }
+    impl EvictionDevice {
+        fn record(&mut self, call: Destroyed) -> Result<()> {
+            self.calls.push(call);
+            if self.fail_at == Some(self.calls.len()) {
+                return Err(Error::Unavailable("injected tile destruction failure".into()));
+            }
+            Ok(())
+        }
+    }
+    impl ResourceDevice for EvictionDevice {
+        fn create_buffer(&mut self, _: &crate::BufferDescriptor) -> Result<crate::BufferId> { unreachable!() }
+        fn write_buffer(&mut self, _: crate::BufferId, _: u64, _: &[u8]) -> Result<()> { unreachable!() }
+        fn create_texture(&mut self, _: &crate::TextureDescriptor) -> Result<TextureId> { unreachable!() }
+        fn write_texture(&mut self, _: crate::TextureWriteDescriptor, _: &[u8]) -> Result<()> { unreachable!() }
+        fn create_texture_view(&mut self, _: &crate::TextureViewDescriptor) -> Result<TextureViewId> { unreachable!() }
+        fn create_sampler(&mut self, _: &crate::SamplerDescriptor) -> Result<crate::SamplerId> { unreachable!() }
+        fn create_bind_group_layout(&mut self, _: &crate::BindGroupLayoutDescriptor) -> Result<crate::BindGroupLayoutId> { unreachable!() }
+        fn create_bind_group(&mut self, _: &BindGroupDescriptor) -> Result<BindGroupId> { unreachable!() }
+        fn destroy_buffer(&mut self, _: crate::BufferId) -> Result<()> { unreachable!() }
+        fn destroy_texture(&mut self, texture: TextureId) -> Result<()> { self.record(Destroyed::Texture(texture)) }
+        fn destroy_texture_view(&mut self, view: TextureViewId) -> Result<()> { self.record(Destroyed::View(view)) }
+        fn destroy_sampler(&mut self, _: crate::SamplerId) -> Result<()> { unreachable!() }
+        fn destroy_bind_group_layout(&mut self, _: crate::BindGroupLayoutId) -> Result<()> { unreachable!() }
+        fn destroy_bind_group(&mut self, group: BindGroupId) -> Result<()> { self.record(Destroyed::Binding(group)) }
+    }
+
+    fn eviction_fixture(count: u32, seed: u32, mixed: bool) -> RasterTileCache {
+        let mut cache = RasterTileCache::new(u64::from(count) * 1024);
+        cache.frame = 100;
+        let mut rng = seed;
+        for i in 0..count {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            let paged = mixed && i / 4 % 2 == 0;
+            let physical = if paged { (i / 4) * 4 } else { i };
+            let texture = TextureId::from_parts(physical + 1, 1);
+            let view = TextureViewId::from_parts(physical + 1, 1);
+            let mut e = entry(1, State::Ready);
+            e.texture = texture;
+            e.view = Some(view);
+            e.last_used = u64::from(rng % 13);
+            e.serial = u64::from(i) + 1;
+            if mixed {
+                match i % 29 {
+                    0 => e.last_used = cache.frame,
+                    1 => e.state = State::Reserved,
+                    2 => e.state = State::Submitted(SubmissionId::from_parts(1, 1)),
+                    3 => e.state = State::Quarantined,
+                    4 => e.readers.push(SubmissionId::from_parts(2, 1)),
+                    5 => e.state = State::Invalid,
+                    _ => {}
+                }
+            }
+            if paged {
+                e.page_slot = Some((i % 4) as u8);
+                e.bytes = 0;
+                let page = cache.pages.entry(texture).or_insert_with(|| {
+                    cache.bytes += 4096;
+                    let mut bindings = SmallVec::new();
+                    bindings.push((0, BindGroupId::from_parts(physical + 1, 1)));
+                    Page {
+                        cell: raster().extent,
+                        extent: Extent2d::new(16, 64).unwrap(),
+                        format: Format::Bgra8Unorm,
+                        view: Some(view), bytes: 4096, cells: 4, occupied: 0,
+                        sampling_bindings: bindings,
+                    }
+                });
+                page.occupied |= 1 << (i % 4);
+            } else {
+                cache.bytes += 1024;
+                e.sampling_bindings.push((0, BindGroupId::from_parts(physical + 1, 1)));
+            }
+            cache.entries.insert(key(i as i32), e);
+        }
+        cache
+    }
+
+    fn copy_cache(cache: &RasterTileCache) -> RasterTileCache {
+        // Clone the actual HashMap layout/seed, including iteration tie order.
+        RasterTileCache {
+            entries: cache.entries.clone(), pages: cache.pages.clone(),
+            submission_tiles: cache.submission_tiles.clone(),
+            frame: cache.frame, serial: cache.serial, bytes: cache.bytes, budget: cache.budget,
+        }
+    }
+
+    fn evict_reference(cache: &mut RasterTileCache, device: &mut EvictionDevice, limit: u64) -> Result<bool> {
+        while cache.bytes > limit {
+            let Some(victim) = cache.entries.iter()
+                .filter(|(_, e)| e.idle() && e.last_used != cache.frame)
+                .min_by_key(|(_, e)| e.last_used).map(|(&k, _)| k)
+            else { return Ok(false); };
+            cache.release(device, victim)?;
+        }
+        Ok(true)
+    }
+
+    fn assert_equivalent_cache(a: &RasterTileCache, b: &RasterTileCache) {
+        assert_eq!((a.bytes, a.entries.len(), a.pages.len()), (b.bytes, b.entries.len(), b.pages.len()));
+        for (key, x) in &a.entries {
+            let y = &b.entries[key];
+            assert_eq!((x.texture, x.view, x.state, x.stale, x.last_used, x.page_slot),
+                (y.texture, y.view, y.state, y.stale, y.last_used, y.page_slot));
+            assert_eq!(x.readers, y.readers);
+            assert_eq!(x.sampling_bindings, y.sampling_bindings);
+        }
+        for (id, x) in &a.pages {
+            let y = &b.pages[id];
+            assert_eq!((x.occupied, x.view, x.bytes), (y.occupied, y.view, y.bytes));
+            assert_eq!(x.sampling_bindings, y.sampling_bindings);
+        }
+    }
+
+    #[test]
+    fn batched_eviction_matches_scan_order_budget_fences_and_failure() {
+        for count in [0, 1, 4, 13, 64, 257] {
+            for seed in 0..16 {
+                for mixed in [false, true] {
+                    let source = eviction_fixture(count, seed, mixed);
+                    for remove in [0, 1, 3, 4, 5, 17, count] {
+                        let limit = source.bytes.saturating_sub(u64::from(remove) * 1024);
+                        for fail_at in [None, Some(1), Some(8), Some(23), Some(67)] {
+                            let mut a = copy_cache(&source);
+                            let mut b = copy_cache(&source);
+                            let mut ad = EvictionDevice { fail_at, ..Default::default() };
+                            let mut bd = EvictionDevice { fail_at, ..Default::default() };
+                            let ar = evict_reference(&mut a, &mut ad, limit);
+                            let br = b.evict_to(&mut bd, limit);
+                            assert_eq!(ar.ok(), br.ok(), "count={count}, seed={seed}, mixed={mixed}, remove={remove}, fail={fail_at:?}");
+                            assert_eq!(ad.calls, bd.calls);
+                            assert_equivalent_cache(&a, &b);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn benchmark_eviction_ab() {
+        use std::{hint::black_box,time::Instant};
+        for count in [64u32,256,1024,4096] {
+            for mixed in [false,true] {
+                for remove in [1u32,4,8,32,128,512] {
+                    if remove > count { continue; }
+                    let source = eviction_fixture(count, 42, mixed);
+                    let limit = source.bytes.saturating_sub(u64::from(remove)*1024);
+                    let repeats = if count <= 256 { 80 } else { 30 };
+                    let mut times = [Vec::<u128>::new(),Vec::new()];
+                    for run in 0..repeats {
+                       for candidate in [run % 2,(run+1)%2] {
+                           let mut c = copy_cache(&source);
+                           let mut d = EvictionDevice {calls: Vec::with_capacity(count as usize*3),fail_at:None};
+                           let start=Instant::now();
+                           let result=if candidate==0 {evict_reference(&mut c,&mut d,limit)} else {c.evict_to(&mut d,limit)};
+                           black_box(result.unwrap());
+                           times[candidate].push(start.elapsed().as_nanos());
+                           black_box(c.bytes);
+                       }
+                    }
+                    for t in &mut times {t.sort_unstable();}
+                    let a=times[0][repeats/2]; let b=times[1][repeats/2];
+                    println!("count={count} mixed={mixed} remove={remove} base={a}ns candidate={b}ns ratio={:.3}",b as f64/a as f64);
+                }
+            }
+        }
     }
 
     #[test]
