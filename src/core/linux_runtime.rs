@@ -1,6 +1,7 @@
 mod assets;
 mod preflight;
 pub(crate) mod setup;
+mod sync_backend;
 use crate::tasks::TaskStage;
 use crate::tasks::task_manager::{
     ProgressUpdate, TaskFinishStatus, TaskOptions, append_task_log, create_task, finish_task,
@@ -8,6 +9,7 @@ use crate::tasks::task_manager::{
 };
 use crate::utils::file_ops;
 pub(crate) use preflight::{RuntimeComponent, RuntimeComponentStatus};
+pub(crate) use sync_backend::SyncBackend;
 use std::env;
 use std::fs::File;
 use std::io::{self, Write};
@@ -332,6 +334,12 @@ pub(crate) fn validate_proton_game_runtime(runner: &Runner) -> Result<(), String
         return Ok(()); // Non-GDK call sites may deliberately select plain Wine.
     }
     preflight::validate(runner)
+}
+
+/// runner 的 wineserver 当前可用的同步后端；没有 `files/bin*/wineserver` 时返回 `None`。
+/// 只读检测，不创建 prefix，也不启动 Wine。
+pub(crate) fn detect_sync_backend(runner: &Runner) -> Option<SyncBackend> {
+    runner_runtime_root(runner).and_then(|root| sync_backend::detect(&root))
 }
 
 pub(crate) fn resolve_proton_runner() -> Result<Runner, String> {

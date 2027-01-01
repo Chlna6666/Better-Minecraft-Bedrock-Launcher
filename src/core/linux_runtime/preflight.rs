@@ -1,8 +1,8 @@
 //! Read-only runner compatibility inspection. A detected version is not proof of
 //! game compatibility; the actual GDK components must also be present.
 use super::{
-    ROUNDMCDEV_RELEASE_TAG, Runner, RunnerKind, find_in_path, is_executable_file,
-    read_proton_gdk_metadata, roundmcdev_bundle_root, runner_runtime_root,
+    ROUNDMCDEV_RELEASE_TAG, Runner, RunnerKind, SyncBackend, find_in_path, is_executable_file,
+    read_proton_gdk_metadata, roundmcdev_bundle_root, runner_runtime_root, sync_backend,
 };
 use std::{
     fs,
@@ -19,6 +19,8 @@ pub(crate) enum RuntimeComponentStatus {
     Incompatible,
     Unknown,
     Optional,
+    /// 不阻断启动，但会明显影响体验的状态（例如缺少 Wine 快速同步后端）。
+    Warning,
 }
 
 #[derive(Clone, Debug)]
@@ -353,6 +355,19 @@ fn inspect_runner(report: &mut Inspection, runner: &Runner, versions: bool) {
         &["files/bin/wineserver", "files/bin-wow64/wineserver"].map(|p| root.join(p)),
         true,
     );
+    // 没有 ntsync/fsync 时每次 Win32 等待都往返 wineserver；只作为非致命警告报告，不阻断启动。
+    if let Some(backend) = sync_backend::detect(&root) {
+        report.add(
+            SyncBackend::COMPONENT_NAME,
+            backend.description(),
+            if backend.is_warning() {
+                RuntimeComponentStatus::Warning
+            } else {
+                RuntimeComponentStatus::Present
+            },
+            false,
+        );
+    }
     report.executable(
         "wineboot",
         &["files/bin/wineboot", "files/bin-wow64/wineboot"].map(|p| root.join(p)),

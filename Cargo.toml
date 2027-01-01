@@ -242,6 +242,8 @@ aes09 = { package = "aes", version = "=0.9.4" }
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1.1.6", features = ["fs", "pipe"] }
 keyring = { version = "3.6.3", default-features = false, features = ["async-io", "crypto-rust", "linux-native-async-persistent"] }
+# futex_waitv 系统调用号与 ENOSYS 取自 libc 的架构常量（已是依赖图中的 crate）。
+libc = "0.2"
 
 [dev-dependencies]
 bedrock-scene = { path = "crates/bedrock-scene", features = ["test-support"] }

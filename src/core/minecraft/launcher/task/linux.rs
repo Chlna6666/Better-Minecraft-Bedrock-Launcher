@@ -5,7 +5,7 @@
 // reproducing or adapting copyrighted code. See the repository NOTICE.md.
 use super::super::bloader;
 use crate::core::linux_runtime::{
-    RunnerKind, resolve_runner, runner_runtime_root, validate_proton_game_runtime,
+    RunnerKind, detect_sync_backend, resolve_runner, runner_runtime_root, validate_proton_game_runtime,
 };
 use crate::tasks::TaskStage;
 use crate::tasks::task_manager::{
@@ -726,6 +726,23 @@ async fn launch_game(
         task_id,
         format!("使用 {:?}：{}", runner.kind, runner.executable.display()),
     );
+    // 没有 ntsync/fsync 时每次 Win32 等待都要往返 wineserver，是卡顿/无响应的常见来源；
+    // 这里只做无副作用的检测并记入日志，不阻断启动。
+    if let Ok(Some(sync_backend)) = crate::tasks::runtime::blocking::run_io({
+        let runner = runner.clone();
+        move || detect_sync_backend(&runner)
+    })
+    .await
+    {
+        append_task_log(
+            task_id,
+            t!(
+                "LinuxRuntime.sync_backend_log",
+                backend = sync_backend.description()
+            )
+            .to_string(),
+        );
+    }
 
     let package_path = PathBuf::from(request.package_folder.as_ref());
     let package_path_for_probe = package_path.clone();

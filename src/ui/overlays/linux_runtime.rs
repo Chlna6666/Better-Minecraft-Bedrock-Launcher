@@ -469,6 +469,9 @@ pub fn render(state: &LinuxRuntimeState, c: &ThemeColors) -> AnyElement {
                                         RuntimeComponentStatus::Present => {
                                             lucide_gpui::icon!(circle_check)
                                         }
+                                        RuntimeComponentStatus::Warning => {
+                                            lucide_gpui::icon!(triangle_alert)
+                                        }
                                         RuntimeComponentStatus::Missing
                                         | RuntimeComponentStatus::Incompatible => {
                                             lucide_gpui::icon!(circle_alert)
@@ -736,9 +739,9 @@ fn group_row(
 fn status_color(c: &ThemeColors, status: RuntimeComponentStatus) -> Hsla {
     match status {
         RuntimeComponentStatus::Present => c.stat_green_text,
-        RuntimeComponentStatus::Missing | RuntimeComponentStatus::Incompatible => {
-            c.stat_orange_text
-        }
+        RuntimeComponentStatus::Missing
+        | RuntimeComponentStatus::Incompatible
+        | RuntimeComponentStatus::Warning => c.stat_orange_text,
         _ => c.text_secondary,
     }
 }
@@ -748,6 +751,7 @@ pub(crate) fn component_status_text(status: RuntimeComponentStatus) -> SharedStr
         Present => t!("LinuxRuntime.component_present"),
         Missing => t!("LinuxRuntime.component_missing"),
         Incompatible => t!("LinuxRuntime.component_incompatible"),
+        Warning => t!("LinuxRuntime.component_warning"),
         Unknown => t!("LinuxRuntime.component_unknown"),
         Optional => t!("LinuxRuntime.component_optional"),
     }

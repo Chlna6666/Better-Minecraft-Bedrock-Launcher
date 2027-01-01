@@ -1255,6 +1255,7 @@ dependencies = [
  "keyring",
  "kryptering 0.7.1",
  "kurbo",
+ "libc",
  "libloading",
  "libmimalloc-sys",
  "lucide_gpui",
