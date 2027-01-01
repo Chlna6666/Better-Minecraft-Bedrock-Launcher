@@ -184,3 +184,55 @@ fn saturated_queue_drops_are_reported_to_the_log_file() -> io::Result<()> {
     fs::remove_dir_all(directory)?;
     Ok(())
 }
+
+#[test]
+fn empty_archive_preflight_keeps_all_existing_maintenance_jobs() -> io::Result<()> {
+    let directory = test_directory("empty-archive");
+    assert!(archive_needs_maintenance(&directory).is_err());
+    let archive = directory.join(ARCHIVE_DIRECTORY);
+    fs::create_dir_all(&archive)?;
+    fs::write(directory.join(ACTIVE_LOG_FILE), b"active")?;
+    fs::write(directory.join(PREVIOUS_LOG_FILE), b"previous")?;
+    fs::write(directory.join("ui_foreground_stall.log"), b"diagnostic")?;
+    assert!(!archive_needs_maintenance(&directory)?);
+    for name in ["old.log.pending", "retained.log.zst"] {
+        let path = archive.join(name);
+        fs::write(&path, b"existing")?;
+        assert!(archive_needs_maintenance(&directory)?);
+        fs::remove_file(path)?;
+    }
+    let legacy = directory.join("legacy.log");
+    fs::write(&legacy, b"old")?;
+    assert!(archive_needs_maintenance(&directory)?);
+    fs::remove_file(legacy)?;
+    let proton = directory.join("proton");
+    fs::create_dir_all(&proton)?;
+    let path = proton.join("output.log");
+    fs::write(&path, b"game log")?;
+    assert!(!archive_needs_maintenance(&directory)?);
+    OpenOptions::new().write(true).open(&path)?.set_times(std::fs::FileTimes::new().set_modified(
+        SystemTime::now() - AUXILIARY_LOG_SETTLE_AGE - Duration::from_secs(1),
+    ))?;
+    assert!(archive_needs_maintenance(&directory)?);
+    fs::remove_dir_all(directory)?;
+    Ok(())
+}
+
+#[test]
+fn large_log_tail_preserves_exact_bytes_and_truncates_destination() -> io::Result<()> {
+    let directory = test_directory("large-tail");
+    fs::create_dir_all(&directory)?;
+    let source = directory.join("latest.log");
+    let destination = directory.join("previous.log");
+    let bytes: Vec<u8> = (0..200_000_u32).map(|value| (value >> 4) as u8).collect();
+    fs::write(&source, &bytes)?;
+    for tail in [65_535_u64, 65_536, 65_537, 300_000, 0] {
+        fs::write(&destination, vec![0; 400_000])?;
+        let copied = copy_file_tail(&source, &destination, tail)?;
+        let expected = &bytes[bytes.len().saturating_sub(tail as usize)..];
+        assert_eq!(copied, expected.len() as u64);
+        assert_eq!(fs::read(&destination)?, expected);
+    }
+    fs::remove_dir_all(directory)?;
+    Ok(())
+}

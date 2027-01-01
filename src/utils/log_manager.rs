@@ -117,16 +117,23 @@ impl ManagedLogWriter {
 
         let active_path = logs_directory.join(ACTIVE_LOG_FILE);
         let previous_path = logs_directory.join(PREVIOUS_LOG_FILE);
-        if active_path.is_file() {
-            copy_file_tail(&active_path, &previous_path, policy.max_previous_bytes)?;
+        let staged_active_log = if active_path.is_file() {
+            let copied = copy_file_tail(&active_path, &previous_path, policy.max_previous_bytes)?;
             stage_log_file(&active_path, &archive_directory, 0)?;
-        }
+            copied != 0
+        } else {
+            false
+        };
 
         let file = open_active_log(&active_path)?;
         let bytes_written = file.metadata()?.len();
         let policy = Arc::new(RwLock::new(policy));
         let (archive_wake, worker) =
-            match start_archive_worker(logs_directory.to_path_buf(), Arc::clone(&policy)) {
+            match start_archive_worker(
+                logs_directory.to_path_buf(),
+                Arc::clone(&policy),
+                cfg!(windows) && !staged_active_log,
+            ) {
                 Ok((sender, worker)) => (Some(sender), Some(Arc::new(worker))),
                 Err(error) => {
                     eprintln!("Failed to start log archive maintenance: {error}");
@@ -475,15 +482,28 @@ fn open_active_log(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-fn copy_file_tail(source: &Path, destination: &Path, max_bytes: u64) -> io::Result<()> {
+fn copy_file_tail(source: &Path, destination: &Path, max_bytes: u64) -> io::Result<u64> {
     let mut source_file = File::open(source)?;
     let source_length = source_file.metadata()?.len();
     let start = source_length.saturating_sub(max_bytes);
     source_file.seek(SeekFrom::Start(start))?;
 
     let mut destination_file = File::create(destination)?;
-    io::copy(&mut source_file, &mut destination_file)?;
-    destination_file.flush()
+    // Windows ordinary File-to-File io::copy uses relatively small userspace
+    // transfers. A larger buffer is beneficial for real multi-megabyte log
+    // tails. Preserve the native io::copy strategy on other platforms and
+    // avoid allocating the larger buffer for small logs.
+    #[cfg(windows)]
+    let copied = if source_length - start >= 64 * 1024 {
+        let mut reader = io::BufReader::with_capacity(64 * 1024, source_file);
+        io::copy(&mut reader, &mut destination_file)?
+    } else {
+        io::copy(&mut source_file, &mut destination_file)?
+    };
+    #[cfg(not(windows))]
+    let copied = io::copy(&mut source_file, &mut destination_file)?;
+    destination_file.flush()?;
+    Ok(copied)
 }
 
 fn stage_log_file(source: &Path, archive_directory: &Path, sequence: u32) -> io::Result<()> {
@@ -519,10 +539,25 @@ fn stage_log_file(source: &Path, archive_directory: &Path, sequence: u32) -> io:
 fn start_archive_worker(
     logs_directory: PathBuf,
     policy: Arc<RwLock<LogRetentionPolicy>>,
+    mut check_initial_empty: bool,
 ) -> Result<(mpsc::Sender<()>, ArchiveWorker), String> {
     let (sender, mut receiver) = mpsc::channel(ARCHIVE_WAKE_CAPACITY);
     let task = tasks::runtime::spawn_io(async move {
         while receiver.recv().await.is_some() {
+            if std::mem::take(&mut check_initial_empty) {
+                // No old active log was staged. Check on the existing I/O
+                // runtime before constructing the dedicated archive runtime
+                // merely to scan a completely empty archive. Later wakes
+                // bypass this check, including rotation and explicit settings.
+                let directory = logs_directory.clone();
+                if matches!(
+                    tasks::runtime::blocking::run_io(move || archive_needs_maintenance(&directory))
+                        .await,
+                    Ok(Ok(false))
+                ) {
+                    continue;
+                }
+            }
             let logs_directory = logs_directory.clone();
             let policy = *policy
                 .read()
@@ -581,6 +616,45 @@ fn maintain_archives(
     Ok(report)
 }
 
+fn is_legacy_log(path: &Path) -> bool {
+    path.is_file()
+        && path.extension().is_some_and(|extension| extension == "log")
+        && path.file_name().is_some_and(|name| {
+            name != ACTIVE_LOG_FILE && name != PREVIOUS_LOG_FILE && name != "ui_foreground_stall.log"
+        })
+}
+
+/// Only an entirely unambiguous empty archive permits skipping initial
+/// maintenance. Existing archives still need retention; uncompressed and
+/// legacy logs must still be migrated. I/O errors trigger normal maintenance.
+fn archive_needs_maintenance(logs_directory: &Path) -> io::Result<bool> {
+    for entry in fs::read_dir(logs_directory.join(ARCHIVE_DIRECTORY))? {
+        let path = entry?.path();
+        if path.is_file()
+            && path.extension().is_some_and(|value| {
+                value == PENDING_EXTENSION || value == ARCHIVE_EXTENSION
+            })
+        {
+            return Ok(true);
+        }
+    }
+    for entry in fs::read_dir(logs_directory)? {
+        if is_legacy_log(&entry?.path()) {
+            return Ok(true);
+        }
+    }
+    let proton_directory = logs_directory.join("proton");
+    if proton_directory.is_dir() {
+        for entry in fs::read_dir(proton_directory)? {
+            let path = entry?.path();
+            if path.is_file() && !is_recently_modified(&path, AUXILIARY_LOG_SETTLE_AGE) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 fn stage_legacy_and_auxiliary_logs(
     logs_directory: &Path,
     archive_directory: &Path,
@@ -589,14 +663,7 @@ fn stage_legacy_and_auxiliary_logs(
     for entry in fs::read_dir(logs_directory)? {
         let entry = entry?;
         let path = entry.path();
-        if !path.is_file()
-            || path.file_name().is_some_and(|name| {
-                name == ACTIVE_LOG_FILE
-                    || name == PREVIOUS_LOG_FILE
-                    || name == "ui_foreground_stall.log"
-            })
-            || path.extension().is_none_or(|extension| extension != "log")
-        {
+        if !is_legacy_log(&path) {
             continue;
         }
         stage_log_file(&path, archive_directory, sequence)?;
