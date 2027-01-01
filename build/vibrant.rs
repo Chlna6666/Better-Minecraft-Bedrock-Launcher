@@ -33,6 +33,7 @@ pub fn compile() {
     let world = Path::new("src/ui/window/map_viewer/world3d/rendering");
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").expect("Cargo target OS");
     let mut shaders = ShaderSet::new("vibrant")
+        .compress_dx11()
         .backend_selection(shader_backends(&target_os))
         .dx12_artifact_policy(Dx12ArtifactPolicy::RequireBytecode)
         .shader(

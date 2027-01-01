@@ -18,6 +18,7 @@ all = "warn"
 pedantic = "warn"
 
 [dependencies]
+zstd = "0.14.0"
 gfx-core = { version = "0.1.0", path = "../gfx-core" }
 gfx-shader = { version = "0.1.0", path = "../gfx-shader" }
 thiserror = "2.0.17"

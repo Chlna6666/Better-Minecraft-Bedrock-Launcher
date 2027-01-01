@@ -45,7 +45,7 @@
     reason = "Render target and aspect conversion operates on validated u32 pixel extents, and the animated render entry point mirrors the static entry point's parameter list."
 )]
 
-mod artifacts;
+pub(crate) mod artifacts;
 mod gpu;
 
 use crate::{

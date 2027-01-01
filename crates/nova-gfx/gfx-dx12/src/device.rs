@@ -3508,12 +3508,16 @@ mod platform {
             self.upload_command_pool.truncate(retained_upload_commands);
             self.free_command_encoders
                 .truncate(retained_upload_commands);
+            // Completed timestamp heaps and their readback buffers are idle
+            // native resources. Keep only the same small warm pool as encoders.
+            self.gpu_draw_query_pool.truncate(retained_upload_commands);
             if matches!(level, MemoryTrimLevel::Aggressive) {
                 self.free_upload_copy = None;
                 self.upload_pages.shrink_to_fit();
                 self.upload_command_pool.shrink_to_fit();
                 self.free_command_encoders.shrink_to_fit();
                 self.deferred_command_encoders.shrink_to_fit();
+                self.gpu_draw_query_pool.shrink_to_fit();
             }
             Ok(())
         }

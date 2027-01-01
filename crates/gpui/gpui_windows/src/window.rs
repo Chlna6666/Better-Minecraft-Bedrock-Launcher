@@ -23,7 +23,7 @@ use parking_lot::Mutex as ParkingMutex;
 use slotmap::Key;
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM, RECT, WPARAM},
+        Foundation::{HWND, LPARAM, POINT, RECT, WPARAM},
         Graphics::{
             Dwm::{
                 DWM_SYSTEMBACKDROP_TYPE, DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TABBEDWINDOW,
@@ -33,7 +33,7 @@ use windows::{
                 DwmGetWindowAttribute, DwmSetWindowAttribute,
             },
             Gdi::{
-                CreateRoundRectRgn, DeleteObject, HDC, HGDIOBJ, RDW_ERASE, RDW_INVALIDATE,
+                CreateRoundRectRgn, DeleteObject, HDC, HGDIOBJ, RDW_ERASE, RDW_INVALIDATE, ScreenToClient,
                 RDW_NOERASE, RDW_UPDATENOW, RedrawWindow, SetWindowRgn,
             },
         },
@@ -52,6 +52,9 @@ use windows::{
                 ShowWindow, USER_TIMER_MINIMUM, WM_CAPTURECHANGED, WM_ENDSESSION, WM_ENTERSIZEMOVE,
                 WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_NCDESTROY, WM_POWERBROADCAST,
                 WM_QUERYENDSESSION, WM_SETICON, WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGED,
+                WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP,
+                WM_MBUTTONDOWN, WM_MBUTTONUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
+                WM_MOUSEWHEEL, WM_MOUSEHWHEEL,
             },
         },
     },
@@ -318,6 +321,81 @@ thread_local! {
     static OBSERVING_DESKTOP_VISIBILITY: Cell<bool> = const { Cell::new(false) };
     static WINDOWS_BY_HWND: RefCell<HashMap<isize, Weak<WindowsWindowInner>>> =
         RefCell::new(HashMap::new());
+}
+
+/// The native mouse message carries its own position, unlike winit's button and wheel events.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum NativeMouseKind {
+    Button(::winit::event::MouseButton, ::winit::event::ElementState),
+    Wheel(f32, f32),
+}
+
+impl NativeMouseKind {
+    fn from_message(message: u32, wparam: WPARAM) -> Option<Self> {
+        use ::winit::event::{ElementState::{Pressed, Released}, MouseButton::*};
+        let wheel = ((wparam.0 >> 16) as i16) as f32 / 120.0;
+        Some(match message {
+            WM_MOUSEWHEEL => Self::Wheel(0.0, wheel),
+            WM_MOUSEHWHEEL => Self::Wheel(-wheel, 0.0),
+            WM_LBUTTONDOWN => Self::Button(Left, Pressed),
+            WM_LBUTTONUP => Self::Button(Left, Released),
+            WM_RBUTTONDOWN => Self::Button(Right, Pressed),
+            WM_RBUTTONUP => Self::Button(Right, Released),
+            WM_MBUTTONDOWN => Self::Button(Middle, Pressed),
+            WM_MBUTTONUP => Self::Button(Middle, Released),
+            WM_XBUTTONDOWN | WM_XBUTTONUP => {
+                let button = match (wparam.0 >> 16) as u16 {
+                    1 => Back,
+                    2 => Forward,
+                    _ => return None,
+                };
+                Self::Button(button, if message == WM_XBUTTONDOWN { Pressed } else { Released })
+            }
+            _ => return None,
+        })
+    }
+}
+
+fn native_mouse_point(lparam: LPARAM) -> POINT {
+    // Signed 16-bit coordinates support negative client/monitor positions.
+    POINT { x: (lparam.0 as i16) as i32, y: ((lparam.0 >> 16) as i16) as i32 }
+}
+
+/// A synchronous hint, never a second input dispatcher. Winit retains ownership of
+/// button capture, modifier updates and event order. A nested native mouse message
+/// may be buffered by winit and delivered out of the outer message's scope, so
+/// invalidate the hint rather than associate a later position with an older event.
+#[derive(Default)]
+pub(crate) struct NativeMousePosition {
+    depth: Cell<u32>,
+    hint: Cell<Option<(NativeMouseKind, POINT)>>,
+}
+
+struct NativeMouseScope<'a>(&'a NativeMousePosition);
+
+impl NativeMousePosition {
+    fn enter(&self, kind: NativeMouseKind, position: Option<POINT>) -> NativeMouseScope<'_> {
+        let depth = self.depth.get();
+        self.depth.set(depth + 1);
+        self.hint.set(if depth == 0 { position.map(|point| (kind, point)) } else { None });
+        NativeMouseScope(self)
+    }
+
+    pub(crate) fn take(&self, kind: NativeMouseKind, scale_factor: f32) -> Option<Point<Pixels>> {
+        let (captured_kind, position) = self.hint.get()?;
+        if captured_kind != kind {
+            return None;
+        }
+        self.hint.set(None);
+        Some(point(px(position.x as f32 / scale_factor), px(position.y as f32 / scale_factor)))
+    }
+}
+
+impl Drop for NativeMouseScope<'_> {
+    fn drop(&mut self) {
+        self.0.hint.set(None);
+        self.0.depth.set(self.0.depth.get() - 1);
+    }
 }
 
 fn register_native_window(hwnd: HWND, window: &WindowsWindow) {
@@ -622,6 +700,17 @@ unsafe extern "system" fn size_move_loop_subclass_proc(
     _subclass_id: usize,
     _reference_data: usize,
 ) -> windows::Win32::Foundation::LRESULT {
+    if let Some(kind) = NativeMouseKind::from_message(message, wparam)
+        && let Some(window) = native_window(hwnd)
+    {
+        let mut position = native_mouse_point(lparam);
+        // WM_MOUSEWHEEL/HWHEEL use screen coordinates; button messages carry client coordinates.
+        let valid = !matches!(kind, NativeMouseKind::Wheel(..))
+            || unsafe { ScreenToClient(hwnd, &mut position) }.as_bool();
+        let _scope = window.0.native_mouse_position.enter(kind, valid.then_some(position));
+        // The native winit procedure still dispatches and owns all input state.
+        return unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
+    }
     if message == WM_CAPTURECHANGED && lparam.0 != hwnd.0 as isize {
         if let Some(window) = native_window(hwnd) {
             // Capture can leave this window without a subsequent MouseInput release.
@@ -1676,6 +1765,7 @@ pub(crate) struct WindowsWindowInner {
     pub(crate) use_native_decorations: bool,
     pub(crate) state: RefCell<WindowsWindowState>,
     pub(crate) pressed_button: Cell<Option<MouseButton>>,
+    pub(crate) native_mouse_position: NativeMousePosition,
     pub(crate) input_handler: RefCell<Option<PlatformInputHandler>>,
     ime_cursor_area: Cell<Option<ImeCursorArea>>,
     pub(crate) handle: AnyWindowHandle,
@@ -2170,6 +2260,7 @@ impl WindowsWindow {
         let window = Self(Rc::new(WindowsWindowInner {
             use_native_decorations,
             pressed_button: Cell::new(None),
+            native_mouse_position: NativeMousePosition::default(),
             state: RefCell::new(WindowsWindowState {
                 callbacks: Callbacks::default(),
                 mouse_position: Cell::new(Point::default()),
@@ -3645,6 +3736,38 @@ impl ClickState {
 #[cfg(test)]
 mod tests {
     use super::rotate_modal_window_dispatch;
+
+    #[test]
+    fn native_mouse_message_coordinates_and_scope_are_exact() {
+        use super::*;
+        use ::winit::event::{ElementState, MouseButton as WinitButton};
+        let button = NativeMouseKind::Button(WinitButton::Left, ElementState::Pressed);
+        let wheel = NativeMouseKind::Wheel(-0.25, 0.0);
+        assert!(NativeMouseKind::from_message(WM_MOUSEHWHEEL, WPARAM(30 << 16)) == Some(wheel));
+        assert!(NativeMouseKind::from_message(WM_MOUSEWHEEL, WPARAM(((-15i16 as u16) as usize) << 16)) == Some(NativeMouseKind::Wheel(0.0, -0.125)));
+        let coordinates = native_mouse_point(LPARAM(((-18i16 as u16) as isize) | (((-11i16 as u16) as isize) << 16)));
+        assert_eq!((coordinates.x, coordinates.y), (-18, -11));
+        let state = NativeMousePosition::default();
+        {
+            let _first = state.enter(button, Some(coordinates));
+            assert!(state.take(wheel, 1.5).is_none());
+            assert_eq!(state.take(button, 1.5), Some(point(px(-12.), px(-11. / 1.5))));
+            assert!(state.take(button, 1.5).is_none());
+        }
+        assert!(state.take(button, 1.5).is_none());
+        {
+            let _outer = state.enter(button, Some(coordinates));
+            {
+                let _nested = state.enter(button, Some(POINT { x: 40, y: 50 }));
+                assert!(state.take(button, 1.5).is_none());
+            }
+            assert!(state.take(button, 1.5).is_none());
+        }
+        {
+            let _next = state.enter(wheel, Some(POINT { x: 40, y: 50 }));
+            assert_eq!(state.take(wheel, 2.), Some(point(px(20.), px(25.))));
+        }
+    }
 
     #[test]
     fn stale_pending_resize_retargets_only_to_a_committed_native_size() {

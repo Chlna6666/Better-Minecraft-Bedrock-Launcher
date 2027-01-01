@@ -267,3 +267,23 @@ fn verify_submission_invalidation(device: &mut Dx12Device, chain: SwapchainId) {
         .wait_submission(submitted)
         .expect("new reader retirement");
 }
+
+#[test]
+#[ignore = "requires D3D12 native timestamp heaps"]
+fn memory_trim_releases_only_idle_timestamp_queries() {
+    let mut d = Dx12Device::new(&DeviceDescriptor::default()).unwrap();
+    for _ in 0..12 {
+        d.gpu_draw_query_pool
+            .push(create_dx12_timestamp_queries(&d.device, "trim query test").unwrap());
+    }
+    d.trim_memory(MemoryTrimLevel::Light).unwrap();
+    assert_eq!(d.gpu_draw_query_pool.len(), 12);
+    d.trim_memory(MemoryTrimLevel::Moderate).unwrap();
+    assert_eq!(d.gpu_draw_query_pool.len(), 1);
+    d.trim_memory(MemoryTrimLevel::Aggressive).unwrap();
+    assert!(d.gpu_draw_query_pool.is_empty());
+    // Native heap/readback creation remains available after aggressive trim.
+    d.gpu_draw_query_pool
+        .push(create_dx12_timestamp_queries(&d.device, "trim query reuse").unwrap());
+    assert_eq!(d.gpu_draw_query_pool.len(), 1);
+}

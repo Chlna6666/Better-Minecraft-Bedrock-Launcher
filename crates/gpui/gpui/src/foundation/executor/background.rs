@@ -94,7 +94,7 @@ impl BackgroundExecutor {
         }
     }
 
-    #[cfg(not(any(test, feature = "test-support")))]
+    #[track_caller]
     pub(crate) fn block_internal<Fut: Future>(
         &self,
         _background_only: bool,
@@ -105,6 +105,13 @@ impl BackgroundExecutor {
         if timeout == Some(Duration::ZERO) {
             return Err(future);
         }
+        // A test-support build can also host a native window. Only a simulated
+        // dispatcher needs the deterministic tick loop.
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(dispatcher) = self.dispatcher.as_test() {
+            return Self::block_simulated(dispatcher, _background_only, future, timeout);
+        }
+
         let deadline = timeout.map(|timeout| Instant::now() + timeout);
 
         let parker = parking::Parker::new();
@@ -140,22 +147,14 @@ impl BackgroundExecutor {
 
     #[cfg(any(test, feature = "test-support"))]
     #[track_caller]
-    pub(crate) fn block_internal<Fut: Future>(
-        &self,
+    fn block_simulated<Fut: Future>(
+        dispatcher: &crate::TestDispatcher,
         background_only: bool,
-        future: Fut,
+        mut future: std::pin::Pin<Box<Fut>>,
         timeout: Option<Duration>,
-    ) -> Result<Fut::Output, impl Future<Output = Fut::Output> + use<Fut>> {
+    ) -> Result<Fut::Output, std::pin::Pin<Box<Fut>>> {
         use parking::Parker;
         use std::sync::atomic::AtomicBool;
-
-        let mut future = Box::pin(future);
-        if timeout == Some(Duration::ZERO) {
-            return Err(future);
-        }
-        let Some(dispatcher) = self.dispatcher.as_test() else {
-            return Err(future);
-        };
 
         let mut max_ticks = if timeout.is_some() {
             dispatcher.gen_block_on_ticks()
@@ -338,10 +337,10 @@ impl BackgroundExecutor {
     /// How many CPUs are available to the dispatcher.
     pub fn num_cpus(&self) -> usize {
         #[cfg(any(test, feature = "test-support"))]
-        return 4;
-
-        #[cfg(not(any(test, feature = "test-support")))]
-        return num_cpus::get();
+        if self.dispatcher.as_test().is_some() {
+            return 4;
+        }
+        num_cpus::get()
     }
 
     /// Whether we're on the main thread.

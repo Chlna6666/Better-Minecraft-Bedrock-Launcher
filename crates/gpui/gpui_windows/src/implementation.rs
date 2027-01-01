@@ -1664,13 +1664,18 @@ impl ApplicationHandler<WindowsUserEvent> for WindowsApplication {
                 }
             }
             ::winit::event::WindowEvent::MouseInput { state, button, .. } => {
+                let native_kind = NativeMouseKind::Button(button, state);
                 if let Some(button) = mouse_button_from_winit(button) {
                     let mut window_state = window.0.state.borrow_mut();
                     let modifiers = self.current_modifiers;
                     let scale_factor = window.committed_scale_factor();
                     let position = window
-                        .native_hwnd()
-                        .and_then(|hwnd| current_cursor_position(hwnd, scale_factor))
+                        .0
+                        .native_mouse_position
+                        .take(native_kind, scale_factor)
+                        .or_else(|| {
+                            window.native_hwnd().and_then(|hwnd| current_cursor_position(hwnd, scale_factor))
+                        })
                         .unwrap_or_else(|| window_state.mouse_position.get());
                     window_state.mouse_position.set(position);
                     let input_callback = window_state.callbacks.input.take();
@@ -1716,9 +1721,17 @@ impl ApplicationHandler<WindowsUserEvent> for WindowsApplication {
             ::winit::event::WindowEvent::MouseWheel { delta, phase, .. } => {
                 let mut state = window.0.state.borrow_mut();
                 let scale_factor = window.committed_scale_factor();
-                let position = window
-                    .native_hwnd()
-                    .and_then(|hwnd| current_cursor_position(hwnd, scale_factor))
+                let native_position = match delta {
+                    ::winit::event::MouseScrollDelta::LineDelta(x, y) => window
+                        .0
+                        .native_mouse_position
+                        .take(NativeMouseKind::Wheel(x, y), scale_factor),
+                    ::winit::event::MouseScrollDelta::PixelDelta(_) => None,
+                };
+                let position = native_position
+                    .or_else(|| {
+                        window.native_hwnd().and_then(|hwnd| current_cursor_position(hwnd, scale_factor))
+                    })
                     .unwrap_or_else(|| state.mouse_position.get());
                 state.mouse_position.set(position);
                 let delta = match delta {
@@ -1726,7 +1739,6 @@ impl ApplicationHandler<WindowsUserEvent> for WindowsApplication {
                         ScrollDelta::Lines(point(x, y))
                     }
                     ::winit::event::MouseScrollDelta::PixelDelta(pixel) => {
-                        let scale_factor = window.scale_factor();
                         ScrollDelta::Pixels(point(
                             px(pixel.x as f32 / scale_factor),
                             px(pixel.y as f32 / scale_factor),

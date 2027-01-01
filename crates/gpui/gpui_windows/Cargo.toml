@@ -18,6 +18,7 @@ gpui = { path = "../gpui", default-features = false }
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
 itertools = "0.14"
 parking_lot = "0.12"
+rustversion = "1.0.22"
 slotmap = "1"
 smallvec = "1.15"
 unicode-segmentation = "1"

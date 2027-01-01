@@ -294,8 +294,12 @@ impl Dx11Device {
             return Ok(());
         }
         self.indirect_constants.trim(level);
-        self.queries
-            .truncate(usize::from(level == MemoryTrimLevel::Moderate));
+        let retained_queries = usize::from(level == MemoryTrimLevel::Moderate);
+        self.queries.truncate(retained_queries);
+        // Only completed probes enter these pools. Preserve pending probes,
+        // the open frame scope, and all already-collected timestamp samples.
+        self.frame_timestamp_queries.truncate(retained_queries);
+        self.gpu_work_query_pool.truncate(retained_queries);
         for commands in self.encoders.values_mut() {
             commands.shrink_to_fit();
         }
@@ -303,6 +307,8 @@ impl Dx11Device {
             self.trim_registries();
             self.pending.shrink_to_fit();
             self.queries.shrink_to_fit();
+            self.frame_timestamp_queries.shrink_to_fit();
+            self.gpu_work_query_pool.shrink_to_fit();
         }
         Ok(())
     }
@@ -865,5 +871,60 @@ mod conformance_tests {
             Dx11Device::new(&gfx_core::DeviceDescriptor::default()).expect("hardware device");
         gfx_core::conformance::texture_buffer_roundtrip(&mut device)
             .expect("texture buffer roundtrip");
+    }
+
+    #[test]
+    #[ignore = "requires D3D11 native timestamp queries"]
+    fn memory_trim_releases_only_idle_timestamp_queries() {
+        let mut d = Dx11Device::new(&gfx_core::DeviceDescriptor::default()).unwrap();
+        assert!(d.timestamp_queries_supported);
+        // Real D3D11 query scopes, queued ahead of the same native signal.
+        for batch_id in 1..=12 {
+            let tag = gfx_core::GpuTimestampTag {
+                batch_id,
+                stage: gfx_core::GpuTimestampStage::Raster,
+            };
+            d.profile_gpu_work(tag, |_| Ok(())).unwrap();
+        }
+        let fence = d.signal().unwrap();
+        d.wait_submission(fence).unwrap();
+        assert_eq!(d.gpu_work_query_pool.len(), 12);
+        // Model several idle native frame probes after previous frames retired.
+        while d.frame_timestamp_queries.len() < 4 {
+            d.frame_timestamp_queries
+                .push(Dx11TimestampQueries::new(&d.native).unwrap());
+        }
+        let samples = d.gpu_work_samples.clone();
+        // A probe that has begun but has not been submitted is not idle.
+        d.begin_frame_timestamps();
+        assert!(d.next_frame_timestamps.is_some());
+        d.trim_memory(MemoryTrimLevel::Light).unwrap();
+        assert_eq!(d.gpu_work_query_pool.len(), 12);
+        assert_eq!(d.frame_timestamp_queries.len(), 3);
+        d.trim_memory(MemoryTrimLevel::Moderate).unwrap();
+        assert_eq!(
+            (d.frame_timestamp_queries.len(), d.gpu_work_query_pool.len()),
+            (1, 1)
+        );
+        d.trim_memory(MemoryTrimLevel::Aggressive).unwrap();
+        assert_eq!(
+            (d.frame_timestamp_queries.len(), d.gpu_work_query_pool.len()),
+            (0, 0)
+        );
+        assert!(d.next_frame_timestamps.is_some());
+        assert_eq!(d.gpu_work_samples, samples);
+        d.end_frame_timestamps();
+        let id = d.signal().unwrap();
+        d.wait_submission(id).unwrap();
+        assert_eq!(d.frame_timestamp_queries.len(), 1);
+        // New GPU work resumes normally with a freshly allocated query.
+        let tag = gfx_core::GpuTimestampTag {
+            batch_id: 13,
+            stage: gfx_core::GpuTimestampStage::Raster,
+        };
+        d.profile_gpu_work(tag, |_| Ok(())).unwrap();
+        let id = d.signal().unwrap();
+        d.wait_submission(id).unwrap();
+        assert_eq!(d.gpu_work_query_pool.len(), 1);
     }
 }

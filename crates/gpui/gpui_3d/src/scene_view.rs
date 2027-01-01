@@ -33,7 +33,7 @@ mod fog;
 pub use fog::DistanceFog;
 mod voxel_style;
 pub use voxel_style::{VoxelDisplay, VoxelIllumination, VoxelShading, VoxelShadingError};
-mod artifacts;
+use crate::render::artifacts;
 mod batching;
 mod command_runs;
 mod culling;
@@ -929,13 +929,17 @@ mod tests {
     #[cfg(all(target_os = "windows", any(not(feature = "gpui-shader-backends"), feature = "nova-gfx-dx11")))]
     #[test]
     fn scene_view_dx11_artifacts_are_precompiled_sm5_bytecode() {
-        for entry_point in ["vs_main", "fs_main"] {
+        for (entry_point, original) in [
+            ("vs_main", &include_bytes!(concat!(env!("OUT_DIR"), "/gfx_shaders/dx11/vs_main.dxbc"))[..]),
+            ("fs_main", &include_bytes!(concat!(env!("OUT_DIR"), "/gfx_shaders/dx11/fs_main.dxbc"))[..]),
+        ] {
             let Some(gfx_core::EmbeddedShader::DxBytecode(bytes)) =
                 super::artifacts::scene_view_dx11_shader(entry_point)
             else {
                 panic!("missing DX11 bytecode for {entry_point}");
             };
             assert!(bytes.starts_with(b"DXBC"));
+            assert_eq!(bytes, original);
         }
     }
 

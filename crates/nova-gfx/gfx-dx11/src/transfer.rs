@@ -35,20 +35,22 @@ impl Dx11Device {
         }
         .map_err(backend)?;
         let row_bytes = texture.desc.size.width() * texture.desc.format.bytes_per_pixel();
-        let mut bytes = vec![0u8; row_bytes as usize * texture.desc.size.height() as usize];
-        for (row, destination) in bytes.chunks_exact_mut(row_bytes as usize).enumerate() {
-            // SAFETY: mapped staging image covers Height rows of RowPitch bytes; copy only pixel bytes.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    mapped
-                        .pData
-                        .cast::<u8>()
-                        .add(row * mapped.RowPitch as usize),
-                    destination.as_mut_ptr(),
-                    destination.len(),
-                );
+        let row = row_bytes as usize;
+        let height = texture.desc.size.height() as usize;
+        let pitch = mapped.RowPitch as usize;
+        let source = mapped.pData.cast::<u8>();
+        let bytes = if pitch == row {
+            // SAFETY: tightly packed mapped rows are contiguous and initialized.
+            unsafe { std::slice::from_raw_parts(source, row * height) }.to_vec()
+        } else {
+            let mut bytes = Vec::with_capacity(row * height);
+            for index in 0..height {
+                // SAFETY: each mapped row covers its pixel bytes; never copy padding.
+                let pixels = unsafe { std::slice::from_raw_parts(source.add(index * pitch), row) };
+                bytes.extend_from_slice(pixels);
             }
-        }
+            bytes
+        };
         // SAFETY: successful Map above is paired with exactly one Unmap.
         unsafe {
             self.context.Unmap(&staging, 0);

@@ -1016,13 +1016,6 @@ impl Dx11Device {
             let row = u64::from(width) * u64::from(texture.desc.format.bytes_per_pixel());
             let bytes = usize::try_from(row * u64::from(height))
                 .map_err(|_| Error::InvalidInput("D3D11 copy size exceeds usize".into()))?;
-            let staging_texture = create_staging_texture(
-                &self.native,
-                width,
-                height,
-                crate::resources::format(texture.desc.format),
-                copy.direction == gfx_core::CopyDirection::BufferToTexture,
-            )?;
             let region = windows::Win32::Graphics::Direct3D11::D3D11_BOX {
                 left: copy.texture_origin.x,
                 top: copy.texture_origin.y,
@@ -1033,6 +1026,12 @@ impl Dx11Device {
             };
             match copy.direction {
                 gfx_core::CopyDirection::TextureToBuffer => {
+                    let staging_texture = create_staging_texture(
+                        &self.native,
+                        width,
+                        height,
+                        crate::resources::format(texture.desc.format),
+                    )?;
                     // SAFETY: Both textures are live, same format; the box is inside the source.
                     unsafe {
                         self.context.CopySubresourceRegion(
@@ -1045,35 +1044,6 @@ impl Dx11Device {
                             0,
                             Some(&region),
                         );
-                    }
-                    let mut mapped =
-                        windows::Win32::Graphics::Direct3D11::D3D11_MAPPED_SUBRESOURCE::default();
-                    // SAFETY: Staging texture is CPU-readable and not bound to the pipeline.
-                    unsafe {
-                        self.context
-                            .Map(
-                                &staging_texture,
-                                0,
-                                windows::Win32::Graphics::Direct3D11::D3D11_MAP_READ,
-                                0,
-                                Some(&mut mapped),
-                            )
-                            .map_err(backend)?;
-                    }
-                    let mut pixels = vec![0u8; bytes];
-                    // SAFETY: The mapped region covers the whole staging texture.
-                    unsafe {
-                        let source = std::slice::from_raw_parts(
-                            mapped.pData.cast::<u8>(),
-                            mapped.RowPitch as usize * height as usize,
-                        );
-                        for y in 0..height as usize {
-                            let from = y * mapped.RowPitch as usize;
-                            let to = y * row as usize;
-                            pixels[to..to + row as usize]
-                                .copy_from_slice(&source[from..from + row as usize]);
-                        }
-                        self.context.Unmap(&staging_texture, 0);
                     }
                     let target = windows::Win32::Graphics::Direct3D11::D3D11_BOX {
                         left: u32::try_from(copy.buffer_offset).map_err(|_| {
@@ -1088,32 +1058,13 @@ impl Dx11Device {
                         bottom: 1,
                         back: 1,
                     };
-                    // SAFETY: The destination box lies inside the validated buffer range.
-                    unsafe {
-                        self.context.UpdateSubresource(
-                            &buffer.native,
-                            0,
-                            Some(&target),
-                            pixels.as_ptr().cast(),
-                            0,
-                            0,
-                        );
-                    }
-                }
-                gfx_core::CopyDirection::BufferToTexture => {
-                    let staging_buffer = create_staging_buffer(&self.native, buffer.native_size)?;
-                    // SAFETY: Both buffers are live; CopyResource needs identical descriptors,
-                    // so the staging buffer is created with the source's byte width.
-                    unsafe {
-                        self.context.CopyResource(&staging_buffer, &buffer.native);
-                    }
                     let mut mapped =
                         windows::Win32::Graphics::Direct3D11::D3D11_MAPPED_SUBRESOURCE::default();
-                    // SAFETY: Staging buffer is CPU-readable and not bound to the pipeline.
+                    // SAFETY: Staging texture is CPU-readable and not bound to the pipeline.
                     unsafe {
                         self.context
                             .Map(
-                                &staging_buffer,
+                                &staging_texture,
                                 0,
                                 windows::Win32::Graphics::Direct3D11::D3D11_MAP_READ,
                                 0,
@@ -1121,59 +1072,111 @@ impl Dx11Device {
                             )
                             .map_err(backend)?;
                     }
-                    let mut pixels = vec![0u8; bytes];
-                    // SAFETY: The mapped region covers the staged buffer bytes.
-                    unsafe {
-                        let offset = usize::try_from(copy.buffer_offset).unwrap_or(usize::MAX);
-                        let source = std::slice::from_raw_parts(
-                            mapped.pData.cast::<u8>(),
-                            usize::try_from(buffer.native_size).unwrap_or(0),
-                        );
-                        match source.get(offset..offset + bytes) {
-                            Some(range) => pixels.copy_from_slice(range),
-                            None => {
-                                self.context.Unmap(&staging_buffer, 0);
-                                return Err(Error::InvalidInput(
-                                    "D3D11 copy range exceeds the source buffer".into(),
-                                ));
-                            }
+                    let pitch = mapped.RowPitch as usize;
+                    let row = row as usize;
+                    let source = mapped.pData.cast::<u8>();
+                    if pitch == row {
+                        // SAFETY: Tight, initialized rows are contiguous. The validated
+                        // destination's byte range is copied before UpdateSubresource returns.
+                        unsafe {
+                            self.context.UpdateSubresource(
+                                &buffer.native,
+                                0,
+                                Some(&target),
+                                source.cast(),
+                                0,
+                                0,
+                            );
+                            self.context.Unmap(&staging_texture, 0);
                         }
-                        self.context.Unmap(&staging_buffer, 0);
+                    } else {
+                        let mut pixels = Vec::with_capacity(bytes);
+                        for y in 0..height as usize {
+                            // SAFETY: Each mapped row covers its pixel bytes; padding is not read.
+                            let pixels_in_row =
+                                unsafe { std::slice::from_raw_parts(source.add(y * pitch), row) };
+                            pixels.extend_from_slice(pixels_in_row);
+                        }
+                        // SAFETY: Map succeeded above and the destination box is validated.
+                        unsafe {
+                            self.context.Unmap(&staging_texture, 0);
+                            self.context.UpdateSubresource(
+                                &buffer.native,
+                                0,
+                                Some(&target),
+                                pixels.as_ptr().cast(),
+                                0,
+                                0,
+                            );
+                        }
                     }
-                    let mut write =
-                        windows::Win32::Graphics::Direct3D11::D3D11_MAPPED_SUBRESOURCE::default();
-                    // SAFETY: Staging texture is CPU-writable and not bound to the pipeline.
+                }
+                gfx_core::CopyDirection::BufferToTexture => {
+                    let offset = u32::try_from(copy.buffer_offset)
+                        .map_err(|_| Error::InvalidInput("D3D11 copy offset exceeds u32".into()))?;
+                    let bytes = u32::try_from(bytes)
+                        .map_err(|_| Error::InvalidInput("D3D11 copy size exceeds u32".into()))?;
+                    let end = offset
+                        .checked_add(bytes)
+                        .filter(|end| *end <= buffer.native_size)
+                        .ok_or_else(|| {
+                            Error::InvalidInput("D3D11 copy range exceeds the source buffer".into())
+                        })?;
+                    let row = u32::try_from(row).map_err(|_| {
+                        Error::InvalidInput("D3D11 copy row pitch exceeds u32".into())
+                    })?;
+                    // Ordinary buffers support byte-range copies. Preserve a whole-resource
+                    // copy for constant buffers, and avoid staging unrelated source bytes.
+                    let partial = !buffer.desc.usage.contains(BufferUsage::UNIFORM)
+                        && bytes != buffer.native_size;
+                    let staging_buffer = create_staging_buffer(
+                        &self.native,
+                        if partial { bytes } else { buffer.native_size },
+                    )?;
+                    // SAFETY: The checked source range fits the live buffer and staging resource.
+                    unsafe {
+                        if partial {
+                            let source = D3D11_BOX {
+                                left: offset,
+                                right: end,
+                                top: 0,
+                                bottom: 1,
+                                front: 0,
+                                back: 1,
+                            };
+                            self.context.CopySubresourceRegion(
+                                &staging_buffer,
+                                0,
+                                0,
+                                0,
+                                0,
+                                &buffer.native,
+                                0,
+                                Some(&source),
+                            );
+                        } else {
+                            self.context.CopyResource(&staging_buffer, &buffer.native);
+                        }
+                    }
+                    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                    // SAFETY: Staging buffer is CPU-readable and not used as a GPU binding.
+                    // The validated destination is a default, single-sampled color texture.
+                    // UpdateSubresource copies the CPU data before returning, so the mapped
+                    // source stays valid until the call completes and can then be unmapped.
                     unsafe {
                         self.context
-                            .Map(
-                                &staging_texture,
-                                0,
-                                windows::Win32::Graphics::Direct3D11::D3D11_MAP_WRITE,
-                                0,
-                                Some(&mut write),
-                            )
+                            .Map(&staging_buffer, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                             .map_err(backend)?;
-                        let target = std::slice::from_raw_parts_mut(
-                            write.pData.cast::<u8>(),
-                            write.RowPitch as usize * height as usize,
-                        );
-                        for y in 0..height as usize {
-                            let from = y * row as usize;
-                            let to = y * write.RowPitch as usize;
-                            target[to..to + row as usize]
-                                .copy_from_slice(&pixels[from..from + row as usize]);
-                        }
-                        self.context.Unmap(&staging_texture, 0);
-                        self.context.CopySubresourceRegion(
+                        let source_offset = if partial { 0 } else { offset as usize };
+                        self.context.UpdateSubresource(
                             &texture.native,
                             0,
-                            copy.texture_origin.x,
-                            copy.texture_origin.y,
+                            Some(&region),
+                            mapped.pData.cast::<u8>().add(source_offset).cast(),
+                            row,
                             0,
-                            &staging_texture,
-                            0,
-                            None,
                         );
+                        self.context.Unmap(&staging_buffer, 0);
                     }
                 }
             }
@@ -1187,7 +1190,6 @@ fn create_staging_texture(
     width: u32,
     height: u32,
     format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
-    write: bool,
 ) -> Result<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D> {
     use windows::Win32::Graphics::{Direct3D11::*, Dxgi::Common::DXGI_SAMPLE_DESC};
     let desc = D3D11_TEXTURE2D_DESC {
@@ -1202,11 +1204,7 @@ fn create_staging_texture(
         },
         Usage: D3D11_USAGE_STAGING,
         BindFlags: 0,
-        CPUAccessFlags: if write {
-            D3D11_CPU_ACCESS_WRITE.0 as u32
-        } else {
-            D3D11_CPU_ACCESS_READ.0 as u32
-        },
+        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
         MiscFlags: 0,
     };
     let mut staging = None;

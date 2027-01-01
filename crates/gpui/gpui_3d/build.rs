@@ -109,6 +109,7 @@ fn main() {
         BackendSelection::Platform
     };
     let mut shaders = ShaderSet::new("scene_view")
+        .compress_dx11()
         .dx12_artifact_policy(Dx12ArtifactPolicy::RequireBytecode)
         .backend_selection(backends);
     if !cfg!(feature = "gpui-shader-backends") || cfg!(feature = "nova-gfx-opengl") {

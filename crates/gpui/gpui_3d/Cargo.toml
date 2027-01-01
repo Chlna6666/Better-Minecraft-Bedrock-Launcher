@@ -80,6 +80,9 @@ gfx-core = { path = "../../nova-gfx/gfx-core" }
 # build-generated artifacts.
 gfx-shader = { path = "../../nova-gfx/gfx-shader" }
 
+[target.'cfg(windows)'.dependencies]
+zstd = "0.14.0"
+
 [target.'cfg(windows)'.dev-dependencies]
 gfx-dx11 = { path = "../../nova-gfx/gfx-dx11" }
 gfx-dx12 = { path = "../../nova-gfx/gfx-dx12" }

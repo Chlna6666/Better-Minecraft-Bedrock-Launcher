@@ -228,6 +228,7 @@ pub struct ShaderSet {
     backend_selection: BackendSelection,
     dx12_artifact_policy: Dx12ArtifactPolicy,
     android_gles_artifacts: bool,
+    compress_dx11: bool,
 }
 
 impl ShaderSet {
@@ -240,6 +241,7 @@ impl ShaderSet {
             backend_selection: BackendSelection::Features,
             dx12_artifact_policy: Dx12ArtifactPolicy::RequireBytecode,
             android_gles_artifacts: false,
+            compress_dx11: false,
         }
     }
 
@@ -267,6 +269,13 @@ impl ShaderSet {
     /// [`BackendSelection::Platform`]. Non-Android targets ignore this option.
     pub fn android_gles_artifacts(mut self) -> Self {
         self.android_gles_artifacts = true;
+        self
+    }
+
+    /// Pack DX11 bytecode into one Zstd frame, decoded on the first successful lookup.
+    /// The consuming Windows target must depend on zstd and include the table only once.
+    pub fn compress_dx11(mut self) -> Self {
+        self.compress_dx11 = true;
         self
     }
 
@@ -373,6 +382,8 @@ impl ShaderSet {
         ));
 
         let mut arms = String::new();
+        let mut dxbc = Vec::new();
+        let mut ranges = std::collections::HashMap::new();
         for prepared in shaders {
             let shader = prepared.shader;
             if (shader.vulkan_sampled_table && backend != Backend::Vulkan)
@@ -389,6 +400,16 @@ impl ShaderSet {
                     backend.slug()
                 );
                 write_artifact(&out_dir.join(&relative), &payload)?;
+
+                if backend == Backend::Dx11 && self.compress_dx11 {
+                    let range = ranges.entry(payload).or_insert_with_key(|bytes| {
+                        let start = dxbc.len();
+                        dxbc.extend_from_slice(bytes);
+                        start..dxbc.len()
+                    });
+                    arms.push_str(&format!("        {entry_point:?} => {range:?},\n"));
+                    continue;
+                }
 
                 let constant = format!("{prefix_upper}_{}", entry_point.to_uppercase());
                 if let Some(glsl) = glsl {
@@ -410,6 +431,30 @@ impl ShaderSet {
                 }
                 arms.push_str(&format!("        \"{entry_point}\" => Some({constant}),\n"));
             }
+        }
+
+        if !dxbc.is_empty() {
+            let relative = format!("{ARTIFACT_DIR}/dx11/{prefix}.dxbc.zst");
+            let compressed = zstd::bulk::compress(&dxbc, 15)
+                .map_err(|e| Error::Invalid(format!("could not compress {prefix}: {e}")))?;
+            write_artifact(&out_dir.join(&relative), &compressed)?;
+            let len = dxbc.len();
+            generated.push_str(&format!(
+                r#"pub fn {prefix}_shader(entry_point: &str) -> Option<::gfx_core::EmbeddedShader> {{
+    let range = match entry_point {{
+{arms}        _ => return None,
+    }};
+    static BYTECODE: ::std::sync::OnceLock<Vec<u8>> = ::std::sync::OnceLock::new();
+    let bytes = BYTECODE.get_or_init(|| {{
+        ::zstd::bulk::decompress(include_bytes!(concat!(env!("OUT_DIR"), "/{relative}")), {len})
+            .expect("invalid embedded DX11 shader archive")
+    }});
+    Some(::gfx_core::EmbeddedShader::DxBytecode(&bytes[range]))
+}}
+
+"#
+            ));
+            return Ok(());
         }
 
         generated.push_str(&format!(

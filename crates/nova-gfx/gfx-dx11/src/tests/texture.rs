@@ -220,3 +220,183 @@ fn ordered_offscreen_batch_returns_native_completion() {
     device.destroy_texture_view(view).unwrap();
     device.destroy_texture(target).unwrap();
 }
+
+#[test]
+#[ignore = "requires Windows D3D11 hardware; byte-range transfer and untouched texels"]
+fn texture_buffer_regions_preserve_native_pixels_and_constant_fallback() {
+    use gfx_core::{CopyDirection, TextureBufferCopy};
+    let mut device = Dx11Device::new(&DeviceDescriptor::default()).expect("hardware DX11");
+    gfx_core::conformance::texture_buffer_roundtrip(&mut device).expect("both-way roundtrip");
+
+    for (usage, size, offset, format) in [
+        (
+            BufferUsage::COPY_SRC | BufferUsage::COPY_DST,
+            4 * 1024 * 1024,
+            13,
+            Format::R8Unorm,
+        ),
+        (
+            BufferUsage::COPY_SRC
+                | BufferUsage::COPY_DST
+                | BufferUsage::STORAGE
+                | BufferUsage::STORAGE_WRITE,
+            4 * 1024 * 1024,
+            513,
+            Format::Rgba8Unorm,
+        ),
+        (
+            BufferUsage::COPY_SRC | BufferUsage::COPY_DST | BufferUsage::UNIFORM,
+            1024,
+            13,
+            Format::R8Unorm,
+        ),
+    ] {
+        let buffer = device
+            .create_buffer(&BufferDescriptor {
+                label: None,
+                size,
+                usage,
+                memory_location: MemoryLocation::GpuOnly,
+            })
+            .unwrap();
+        let data: Vec<u8> = (0..size as usize)
+            .map(|i| (i.wrapping_mul(71) ^ (i >> 5)) as u8)
+            .collect();
+        device.write_buffer(buffer, 0, &data).unwrap();
+        let extent = Extent2d::new(17, 15).unwrap();
+        let region = Extent2d::new(7, 9).unwrap();
+        let bpp = format.bytes_per_pixel() as usize;
+        let stride = extent.width() as usize * bpp;
+        let texture = device
+            .create_texture(&TextureDescriptor {
+                label: None,
+                size: extent,
+                format,
+                mip_level_count: 1,
+                usage: TextureUsage::COPY_DST | TextureUsage::COPY_SRC,
+                memory_location: MemoryLocation::GpuOnly,
+                dimension: TextureDimension::D2,
+                sample_count: 1,
+            })
+            .unwrap();
+        let mut expected = vec![0x5a; stride * extent.height() as usize];
+        device
+            .write_texture(
+                TextureWriteDescriptor {
+                    texture,
+                    mip_level: 0,
+                    origin: Origin2d::ZERO,
+                    size: extent,
+                    layout: TextureDataLayout::new(0, stride as u32, extent.height()).unwrap(),
+                },
+                &expected,
+            )
+            .unwrap();
+        device
+            .copy_texture_buffer_batch(&[TextureBufferCopy {
+                direction: CopyDirection::BufferToTexture,
+                texture,
+                buffer,
+                buffer_offset: offset,
+                texture_origin: Origin2d { x: 3, y: 2 },
+                size: region,
+            }])
+            .unwrap();
+        let row = region.width() as usize * bpp;
+        for y in 0..region.height() as usize {
+            let from = offset as usize + y * row;
+            let to = (y + 2) * stride + 3 * bpp;
+            expected[to..to + row].copy_from_slice(&data[from..from + row]);
+        }
+        assert_eq!(device.read_texture(texture).unwrap().bytes, expected);
+        device.destroy_texture(texture).unwrap();
+        device.destroy_buffer(buffer).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires Windows D3D11 hardware; texture row pitch and buffer guards"]
+fn texture_to_buffer_regions_preserve_offset_and_row_padding() {
+    use gfx_core::{CopyDirection, TextureBufferCopy};
+    let mut device = Dx11Device::new(&DeviceDescriptor::default()).expect("hardware DX11");
+    for (format, width) in [(Format::R8Unorm, 7), (Format::Rgba8Unorm, 64)] {
+        let region = Extent2d::new(width, 9).unwrap();
+        let extent = Extent2d::new(width + 7, 15).unwrap();
+        let usage = TextureUsage::COPY_SRC | TextureUsage::COPY_DST;
+        let create = |device: &mut Dx11Device, size, format| {
+            device
+                .create_texture(&TextureDescriptor {
+                    label: None,
+                    size,
+                    format,
+                    usage,
+                    mip_level_count: 1,
+                    memory_location: MemoryLocation::GpuOnly,
+                    dimension: TextureDimension::D2,
+                    sample_count: 1,
+                })
+                .unwrap()
+        };
+        let texture = create(&mut device, extent, format);
+        let bpp = format.bytes_per_pixel() as usize;
+        let stride = extent.width() as usize * bpp;
+        let source: Vec<_> = (0..stride * extent.height() as usize)
+            .map(|i| ((i * 51) ^ (i >> 3)) as u8)
+            .collect();
+        device
+            .write_texture(
+                TextureWriteDescriptor {
+                    texture,
+                    mip_level: 0,
+                    origin: Origin2d::ZERO,
+                    size: extent,
+                    layout: TextureDataLayout::new(0, stride as u32, extent.height()).unwrap(),
+                },
+                &source,
+            )
+            .unwrap();
+        let buffer = device
+            .create_buffer(&BufferDescriptor {
+                label: None,
+                size: 4096,
+                usage: BufferUsage::COPY_SRC | BufferUsage::COPY_DST | BufferUsage::STORAGE,
+                memory_location: MemoryLocation::GpuOnly,
+            })
+            .unwrap();
+        let mut expected = vec![0xA5; 4096];
+        device.write_buffer(buffer, 0, &expected).unwrap();
+        let offset = 13;
+        device
+            .copy_texture_buffer_batch(&[TextureBufferCopy {
+                direction: CopyDirection::TextureToBuffer,
+                texture,
+                buffer,
+                buffer_offset: offset,
+                texture_origin: Origin2d { x: 3, y: 2 },
+                size: region,
+            }])
+            .unwrap();
+        let row = width as usize * bpp;
+        for y in 0..region.height() as usize {
+            let from = (y + 2) * stride + 3 * bpp;
+            let to = offset as usize + y * row;
+            expected[to..to + row].copy_from_slice(&source[from..from + row]);
+        }
+        let check_extent = Extent2d::new(64, 64).unwrap();
+        let check = create(&mut device, check_extent, Format::R8Unorm);
+        device
+            .copy_texture_buffer_batch(&[TextureBufferCopy {
+                direction: CopyDirection::BufferToTexture,
+                texture: check,
+                buffer,
+                buffer_offset: 0,
+                texture_origin: Origin2d::ZERO,
+                size: check_extent,
+            }])
+            .unwrap();
+        assert_eq!(device.read_texture(check).unwrap().bytes, expected);
+        device.destroy_texture(texture).unwrap();
+        device.destroy_texture(check).unwrap();
+        device.destroy_buffer(buffer).unwrap();
+    }
+}

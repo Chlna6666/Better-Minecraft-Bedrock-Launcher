@@ -1051,11 +1051,13 @@ impl DirectWriteState {
                 &mut clear_type,
             )?;
         }
-        let mut bgra = Vec::with_capacity(pixel_count * 4);
-        for channels in clear_type.chunks_exact(3) {
-            bgra.extend_from_slice(&[channels[0], channels[1], channels[2], 255]);
-        }
-        Ok(bgra)
+        // Collect fixed-size pixels once, then reinterpret the allocation as bytes.
+        // This preserves DirectWrite's RGB channel order and the atlas' opaque alpha.
+        Ok(clear_type
+            .chunks_exact(3)
+            .map(|channels| [channels[0], channels[1], channels[2], 255])
+            .collect::<Vec<_>>()
+            .into_flattened())
     }
 
     fn rasterize_grayscale(
@@ -1654,15 +1656,20 @@ fn first_run_utf16_length(text: &str, start: usize, end: usize, full_length: u32
     }
 }
 
+#[rustversion::attr(since(1.101), optimize(speed))]
 fn utf16_cluster_contains_cjk(text: &str, utf8_start: usize, utf16_len: usize) -> bool {
     let Some(rest) = text.get(utf8_start..) else {
         return false;
     };
+    if utf16_len == 1 && rest.as_bytes().first().is_some_and(u8::is_ascii) {
+        return false;
+    }
     let mut consumed = 0usize;
-    for character in rest.chars() {
-        if consumed >= utf16_len {
+    let mut chars = rest.chars();
+    while consumed < utf16_len {
+        let Some(character) = chars.next() else {
             break;
-        }
+        };
         let character_utf16_len = character.len_utf16();
         let next = consumed.saturating_add(character_utf16_len);
         if next > utf16_len {
@@ -1724,14 +1731,17 @@ impl<'a> StringIndexConverter<'a> {
     }
 
     fn advance_to_utf16_ix(&mut self, utf16_target: usize) {
-        for (ix, c) in self.text[self.utf8_ix..].char_indices() {
-            if self.utf16_ix >= utf16_target {
-                self.utf8_ix += ix;
-                return;
-            }
+        if self.utf16_ix >= utf16_target {
+            return;
+        }
+        let mut chars = self.text[self.utf8_ix..].chars();
+        while self.utf16_ix < utf16_target {
+            let Some(c) = chars.next() else {
+                break;
+            };
             self.utf16_ix += c.len_utf16();
         }
-        self.utf8_ix = self.text.len();
+        self.utf8_ix = self.text.len() - chars.as_str().len();
     }
 }
 
@@ -2068,7 +2078,8 @@ mod missing_glyph_tests {
 #[cfg(test)]
 mod tests {
     use super::{
-        ClusterAnalyzer, DirectWriteTextSystem, first_run_utf16_length, glyph_rendering_mode,
+        ClusterAnalyzer, DirectWriteTextSystem, StringIndexConverter, first_run_utf16_length,
+        glyph_rendering_mode,
         should_use_system_subpixel_rendering, utf8_run_end, utf8_run_start,
         utf16_cluster_contains_cjk,
     };
@@ -2126,6 +2137,23 @@ mod tests {
     }
 
     #[test]
+    fn utf16_index_converter_preserves_forward_cursor_and_surrogate_boundaries() {
+        let mut converter = StringIndexConverter::new("A𠀀地");
+        for (target, utf8, utf16) in [
+            (0, 0, 0),
+            (1, 1, 1),
+            (2, 5, 3),
+            (1, 5, 3),
+            (3, 5, 3),
+            (4, 8, 4),
+            (100, 8, 4),
+        ] {
+            converter.advance_to_utf16_ix(target);
+            assert_eq!((converter.utf8_ix, converter.utf16_ix), (utf8, utf16));
+        }
+    }
+
+    #[test]
     fn cjk_detection_tracks_directwrite_utf16_clusters() {
         let text = "A地图😀";
         let di = text.find('地').unwrap();
@@ -2138,6 +2166,12 @@ mod tests {
         assert!(utf16_cluster_contains_cjk("カ", 0, 1));
         assert!(utf16_cluster_contains_cjk("한", 0, 1));
         assert!(utf16_cluster_contains_cjk("𠀀", 0, 2));
+        assert!(!utf16_cluster_contains_cjk("𠀀", 0, 1));
+        assert!(!utf16_cluster_contains_cjk("𠀀", 1, 2));
+        assert!(!utf16_cluster_contains_cjk("A地", 0, 1));
+        assert!(utf16_cluster_contains_cjk("A地", 0, 2));
+        assert!(!utf16_cluster_contains_cjk("地图", 0, 0));
+        assert!(!utf16_cluster_contains_cjk("", 0, 1));
     }
 
     #[test]
