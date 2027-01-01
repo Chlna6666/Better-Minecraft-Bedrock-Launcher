@@ -24,8 +24,12 @@ impl BlockModelRepository {
     pub fn light_properties(&self, state: &BlockStateQuery) -> BlockLightProperties {
         static TABLE: OnceLock<LightTable> = OnceLock::new();
         let table = TABLE.get_or_init(|| {
-            serde_json::from_slice(include_bytes!("../generated/block_lighting.json"))
-                .expect("embedded block lighting metadata must be valid")
+            let bytes = zstd::bulk::decompress(
+                include_bytes!(concat!(env!("OUT_DIR"), "/block_lighting.json.zst")),
+                include_bytes!("../generated/block_lighting.json").len(),
+            )
+            .expect("decompress block lighting metadata");
+            serde_json::from_slice(&bytes).expect("embedded block lighting metadata must be valid")
         });
         let name = state.name.strip_prefix("minecraft:").unwrap_or(&state.name);
         let default = if state.name.starts_with("minecraft:") || !state.name.contains(':') {

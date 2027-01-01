@@ -11,6 +11,11 @@ fn main() {
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("manifest dir"));
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("out dir"));
+    let map_path = manifest_dir.join("data/colors/bedrock-map-color.json");
+    println!("cargo:rerun-if-changed={}", map_path.display());
+    let map = fs::read(map_path).expect("read map colors");
+    let compressed = zstd::bulk::compress(&map, 15).expect("compress map colors");
+    fs::write(out_dir.join("map_colors.json.zst"), compressed).expect("write map colors");
     let block_json = fs::read_to_string(manifest_dir.join("data/colors/bedrock-block-color.json"))
         .expect("read block palette JSON");
     let biome_json = fs::read_to_string(manifest_dir.join("data/colors/bedrock-biome-color.json"))

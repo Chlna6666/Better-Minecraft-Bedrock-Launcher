@@ -41,6 +41,10 @@ thiserror = "2.0.17"
 zip = { version = "9.0.0", default-features = false, features = ["deflate-flate2"] }
 walkdir = "2.5.0"
 image = { version = "0.25.9", default-features = false, features = ["png", "tga"] }
+zstd = "0.14.0"
+
+[build-dependencies]
+zstd = "0.14.0"
 
 [dev-dependencies]
 tempfile = "3.23.0"

@@ -8,6 +8,14 @@ fn main() {
     println!("cargo:rerun-if-env-changed=BMCBL_BSC_EXPORT");
     println!("cargo:rerun-if-env-changed=BMCBL_PYTHON");
     let out=PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR")).join("bsc_models.bin");
+    for name in ["item_texture_map.json", "block_lighting.json"] {
+        let path = manifest.join("generated").join(name);
+        println!("cargo:rerun-if-changed={}", path.display());
+        let bytes = fs::read(path).expect("read block model data");
+        let compressed = zstd::bulk::compress(&bytes, 15).expect("compress block model data");
+        fs::write(out.with_file_name(format!("{name}.zst")), compressed)
+            .expect("write compressed block model data");
+    }
     // Optional direct conversion of a BSC ZIP or export directory during
     // compilation. No Python interpreter is needed for ordinary builds.
     if let Some(export)=env::var_os("BMCBL_BSC_EXPORT").filter(|value|!value.is_empty()) {

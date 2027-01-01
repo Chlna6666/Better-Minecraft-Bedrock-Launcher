@@ -6,8 +6,6 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
-const BUILTIN_MAP_COLOR_JSON: &str = include_str!("../../data/colors/bedrock-map-color.json");
-
 /// Vanilla Bedrock map tint attached to a block's base map color.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MapTintMethod {
@@ -89,7 +87,12 @@ impl MapColorTable {
     pub(super) fn builtin() -> Arc<Self> {
         static TABLE: OnceLock<Arc<MapColorTable>> = OnceLock::new();
         Arc::clone(TABLE.get_or_init(|| {
-            Arc::new(Self::parse(BUILTIN_MAP_COLOR_JSON).expect("valid bundled Bedrock map colors"))
+            let bytes = zstd::bulk::decompress(
+                include_bytes!(concat!(env!("OUT_DIR"), "/map_colors.json.zst")),
+                include_bytes!("../../data/colors/bedrock-map-color.json").len(),
+            )
+            .expect("decompress map colors");
+            Arc::new(Self::parse(&bytes).expect("valid bundled Bedrock map colors"))
         }))
     }
 
@@ -123,8 +126,8 @@ impl MapColorTable {
             }))
     }
 
-    fn parse(json: &str) -> Option<Self> {
-        let root: Value = serde_json::from_str(json).ok()?;
+    fn parse(json: &[u8]) -> Option<Self> {
+        let root: Value = serde_json::from_slice(json).ok()?;
         if root.get("format")?.as_str()? != "bedrock-map-color-v1"
             || root.get("bedrock_version")?.as_str()? != "1.26.32.2"
             || root.get("color_encoding")?.as_str()? != "#RRGGBBAA"

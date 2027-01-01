@@ -60,6 +60,7 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 zstd = "0.13.3"
 
 [build-dependencies]
+zstd = "0.13.3"
 serde_json = { version = "1.0", features = ["preserve_order"] }
 
 [target.'cfg(windows)'.build-dependencies]

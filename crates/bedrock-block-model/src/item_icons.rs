@@ -11,8 +11,6 @@ use std::sync::OnceLock;
 
 use serde::Deserialize;
 
-const ITEM_MAP_JSON: &str = include_str!("../generated/item_texture_map.json");
-
 #[derive(Debug, Deserialize)]
 struct ItemMapJson {
     items: BTreeMap<String, ItemEntry>,
@@ -30,8 +28,13 @@ pub struct ItemEntry {
 fn item_map() -> &'static BTreeMap<String, ItemEntry> {
     static ITEMS: OnceLock<BTreeMap<String, ItemEntry>> = OnceLock::new();
     ITEMS.get_or_init(|| {
+        let bytes = zstd::bulk::decompress(
+            include_bytes!(concat!(env!("OUT_DIR"), "/item_texture_map.json.zst")),
+            include_bytes!("../generated/item_texture_map.json").len(),
+        )
+        .expect("decompress item texture map");
         let parsed: ItemMapJson =
-            serde_json::from_str(ITEM_MAP_JSON).expect("embedded item_texture_map.json must parse");
+            serde_json::from_slice(&bytes).expect("embedded item_texture_map.json must parse");
         parsed.items
     })
 }
