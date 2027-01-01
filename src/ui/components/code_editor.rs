@@ -1074,6 +1074,12 @@ impl CodeEditorState {
 
         let delta = event.delta.pixel_delta(self.last_line_height);
         let scroll_delta = scroll_offset_delta(delta, event.modifiers.shift);
+        // A native gesture can end without moving the viewport. Do not
+        // cancel selection or start a scroll transaction for that event.
+        if scroll_delta.x == px(0.0) && scroll_delta.y == px(0.0) {
+            cx.stop_propagation();
+            return;
+        }
         if self.is_selecting {
             self.is_selecting = false;
             cx.emit(CodeEditorEvent::PointerInteractionEnded);

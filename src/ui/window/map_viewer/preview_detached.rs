@@ -307,6 +307,10 @@ impl Render for DetachedPreview3dView {
                     )
                     .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _window, cx| {
                         let delta = event.delta.pixel_delta(px(48.0));
+                        if delta.y == px(0.0) {
+                            cx.stop_propagation();
+                            return;
+                        }
                         let factor = if delta.y > px(0.0) { 1.12 } else { 0.90 };
                         this.with_owner(cx, |main, cx| main.preview_3d_zoom_by(factor, cx));
                         cx.stop_propagation();

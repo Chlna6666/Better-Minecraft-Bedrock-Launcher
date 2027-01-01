@@ -845,8 +845,12 @@ fn render_interaction_layer(
         .cursor(cursor)
         .on_scroll_wheel(
             cx.listener(move |_this, event: &ScrollWheelEvent, window, cx| {
-                focus_for_scroll.focus(window, cx);
                 let delta = event.delta.pixel_delta(px(48.0));
+                if delta.y == px(0.0) {
+                    cx.stop_propagation();
+                    return;
+                }
+                focus_for_scroll.focus(window, cx);
                 let factor = if delta.y > px(0.0) { 1.15 } else { 0.87 };
                 cx.emit(MapCanvasAction::ZoomAt(event.position, factor));
                 cx.stop_propagation();

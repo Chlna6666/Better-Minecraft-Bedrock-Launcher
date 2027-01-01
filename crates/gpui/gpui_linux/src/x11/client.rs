@@ -313,13 +313,13 @@ struct ScrollAxisState {
     /// Valuator number for looking up this axis's scroll value.
     valuator_number: Option<u16>,
     /// Conversion factor from scroll units to lines.
-    multiplier: f32,
+    multiplier: f64,
     /// Last scroll value for calculating scroll delta.
     ///
     /// This gets set to `None` whenever it might be invalid - when devices change or when window focus changes.
     /// The logic errs on the side of invalidating this, since the consequence is just skipping the delta of one scroll event.
     /// The consequence of not invalidating it can be large invalid deltas, which are much more user visible.
-    scroll_value: Option<f32>,
+    scroll_value: Option<i64>,
 }
 
 pub struct X11ClientState {
@@ -2263,8 +2263,20 @@ pub fn mode_refresh_rate(mode: &randr::ModeInfo) -> Duration {
     Duration::from_micros(micros)
 }
 
-fn fp3232_to_f32(value: xinput::Fp3232) -> f32 {
-    value.integral as f32 + value.frac as f32 / u32::MAX as f32
+fn fp3232_to_bits(value: xinput::Fp3232) -> i64 {
+    (i64::from(value.integral) << 32) | i64::from(value.frac)
+}
+
+fn fp3232_delta_lines(previous: i64, current: i64, multiplier: f64) -> f32 {
+    // XInput reports accumulated absolute valuators, not a per-event float.
+    // Difference in the exact fixed-point domain before converting to lines.
+    // The normal per-event difference fits i64; the cold overflow path
+    // remains exact even across the full signed valuator range.
+    let difference = previous.checked_sub(current).map_or_else(
+        || (i128::from(previous) - i128::from(current)) as f64,
+        |difference| difference as f64,
+    );
+    (difference * multiplier) as f32
 }
 
 fn check_compositor_present(xcb_connection: &XCBConnection, root: u32) -> bool {
@@ -2514,7 +2526,7 @@ fn scroll_data_to_axis_state(
 ) -> ScrollAxisState {
     ScrollAxisState {
         valuator_number: Some(data.number),
-        multiplier: SCROLL_LINES / fp3232_to_f32(data.increment),
+        multiplier: f64::from(SCROLL_LINES) / fp3232_to_bits(data.increment) as f64,
         scroll_value: old_axis_state_with_valid_scroll_value.and_then(|state| state.scroll_value),
     }
 }
@@ -2552,12 +2564,12 @@ fn axis_scroll_delta_and_update_state(
 ) -> Option<f32> {
     let axis_index = valuator_axis_index(&event.valuator_mask, axis.valuator_number?)?;
     if let Some(axis_value) = event.axisvalues.get(axis_index) {
-        let new_scroll = fp3232_to_f32(*axis_value);
+        let new_scroll = fp3232_to_bits(*axis_value);
         let delta_scroll = axis
             .scroll_value
-            .map(|old_scroll| (old_scroll - new_scroll) * axis.multiplier);
+            .map(|old_scroll| fp3232_delta_lines(old_scroll, new_scroll, axis.multiplier));
         axis.scroll_value = Some(new_scroll);
-        delta_scroll
+        delta_scroll.filter(|delta| delta.is_finite() && *delta != 0.)
     } else {
         log::error!("Encountered invalid XInput valuator_mask, scrolling may not work properly.");
         None
@@ -2856,6 +2868,19 @@ fn valid_scale_factor(scale_factor: f32) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn scroll_accumulator_keeps_subdetents_at_large_signed_coordinates() {
+        use super::{fp3232_delta_lines, fp3232_to_bits, xinput};
+        for integral in [0, 1_000_000, -1_000_000, i32::MAX - 1, i32::MIN + 1] {
+            let start = fp3232_to_bits(xinput::Fp3232 { integral, frac: 0 });
+            let end = fp3232_to_bits(xinput::Fp3232 { integral, frac: 1 << 24 });
+            let lines_per_bit = 3.0 / ((1u64 << 32) as f64);
+            assert_eq!(fp3232_delta_lines(start, end, lines_per_bit), -3.0 / 256.0);
+            assert_eq!(fp3232_delta_lines(end, start, lines_per_bit), 3.0 / 256.0);
+        }
+        assert!(fp3232_delta_lines(i64::MAX, i64::MIN, 1e-10).is_finite());
+    }
+
     use super::*;
 
     #[test]

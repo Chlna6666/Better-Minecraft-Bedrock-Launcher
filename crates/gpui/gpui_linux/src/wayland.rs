@@ -9,6 +9,7 @@ mod queue_source;
 #[cfg(test)]
 mod queue_source_tests;
 mod serial;
+mod scroll;
 mod window;
 
 pub(crate) use client::*;

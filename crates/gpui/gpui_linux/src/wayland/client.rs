@@ -37,7 +37,6 @@ use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_ini
 use wayland_client::protocol::wl_callback::{self, WlCallback};
 use wayland_client::protocol::wl_data_device_manager::DndAction;
 use wayland_client::protocol::wl_data_offer::WlDataOffer;
-use wayland_client::protocol::wl_pointer::AxisSource;
 use wayland_client::protocol::{
     wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source, wl_output, wl_region,
     wl_subcompositor, wl_subsurface,
@@ -85,15 +84,9 @@ use xkbcommon::xkb::{self, KEYMAP_COMPILE_NO_FLAGS, Keycode};
 
 use super::{
     display::WaylandDisplay,
+    scroll::{NativeScroll, ScrollAxis, ScrollSample},
     window::{ImeInput, WaylandWindowStatePtr},
 };
-
-fn ensure_option<T>(option: &mut Option<T>, value: T) -> &mut T {
-    match option {
-        Some(current) => current,
-        None => option.insert(value),
-    }
-}
 
 use gpui::platform::PlatformWindow;
 use gpui::{
@@ -392,13 +385,8 @@ pub(crate) struct WaylandClientState {
     repeat: KeyRepeat,
     pub modifiers: Modifiers,
     pub capslock: Capslock,
-    axis_source: AxisSource,
+    native_scroll: NativeScroll,
     pub mouse_location: Option<Point<Pixels>>,
-    continuous_scroll_delta: Option<Point<Pixels>>,
-    discrete_scroll_delta: Option<Point<f32>>,
-    vertical_modifier: f32,
-    horizontal_modifier: f32,
-    scroll_event_received: bool,
     enter_token: Option<()>,
     button_pressed: Option<MouseButton>,
     mouse_focused_window: Option<WaylandWindowStatePtr>,
@@ -801,13 +789,8 @@ impl WaylandClient {
                 platform: false,
             },
             capslock: Capslock { on: false },
-            scroll_event_received: false,
-            axis_source: AxisSource::Wheel,
+            native_scroll: NativeScroll::default(),
             mouse_location: None,
-            continuous_scroll_delta: None,
-            discrete_scroll_delta: None,
-            vertical_modifier: -1.0,
-            horizontal_modifier: -1.0,
             button_pressed: None,
             mouse_focused_window: None,
             client_frame_focused_window: None,
@@ -1523,6 +1506,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
                     wl_pointer.release();
                 }
 
+                state.native_scroll.reset();
                 state.wl_pointer = Some(pointer);
             }
         }
@@ -1870,6 +1854,16 @@ fn set_client_frame_cursor(
     }
 }
 
+impl ScrollAxis {
+    fn from_wayland(axis: wl_pointer::Axis) -> Option<Self> {
+        match axis {
+            wl_pointer::Axis::HorizontalScroll => Some(Self::Horizontal),
+            wl_pointer::Axis::VerticalScroll => Some(Self::Vertical),
+            _ => None,
+        }
+    }
+}
+
 impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
     fn event(
         this: &mut Self,
@@ -1890,6 +1884,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 surface_y,
                 ..
             } => {
+                state.native_scroll.reset();
                 state.serial_tracker.update(SerialKind::MouseEnter, serial);
                 state.mouse_location = Some(point(px(surface_x as f32), px(surface_y as f32)));
                 state.button_pressed = None;
@@ -1941,6 +1936,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 }
             }
             wl_pointer::Event::Leave { .. } => {
+                state.native_scroll.reset();
                 if let Some(focused_window) = state.client_frame_focused_window.take() {
                     state.client_frame_focused_surface = None;
                     state.mouse_location = None;
@@ -2101,127 +2097,57 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 }
             }
 
-            // Axis Events
+            // The compositor groups both axes and associated scroll metadata
+            // into one native pointer frame. AxisSource is optional and may
+            // follow an Axis event; do not interpret either until Frame.
             wl_pointer::Event::AxisSource {
-                axis_source: WEnum::Value(axis_source),
-            } => {
-                state.axis_source = axis_source;
-            }
-            wl_pointer::Event::Axis {
-                axis: WEnum::Value(axis),
-                value,
-                ..
-            } => {
-                if state.axis_source == AxisSource::Wheel {
-                    return;
-                }
-                let axis = if state.modifiers.shift {
-                    wl_pointer::Axis::HorizontalScroll
-                } else {
-                    axis
-                };
-                let axis_modifier = match axis {
-                    wl_pointer::Axis::VerticalScroll => state.vertical_modifier,
-                    wl_pointer::Axis::HorizontalScroll => state.horizontal_modifier,
-                    _ => 1.0,
-                };
-                state.scroll_event_received = true;
-                let scroll_delta =
-                    ensure_option(&mut state.continuous_scroll_delta, point(px(0.0), px(0.0)));
-                let modifier = 3.0;
-                match axis {
-                    wl_pointer::Axis::VerticalScroll => {
-                        scroll_delta.y += px(value as f32 * modifier * axis_modifier);
-                    }
-                    wl_pointer::Axis::HorizontalScroll => {
-                        scroll_delta.x += px(value as f32 * modifier * axis_modifier);
-                    }
-                    _ => unreachable!(),
+                axis_source: WEnum::Value(source),
+            } => state.native_scroll.source(source == wl_pointer::AxisSource::Finger),
+            wl_pointer::Event::Axis { axis: WEnum::Value(axis), value, .. } => {
+                if let Some(axis) = ScrollAxis::from_wayland(axis) {
+                    state.native_scroll.pixels(axis, value);
                 }
             }
-            wl_pointer::Event::AxisDiscrete {
-                axis: WEnum::Value(axis),
-                discrete,
-            } => {
-                state.scroll_event_received = true;
-                let axis = if state.modifiers.shift {
-                    wl_pointer::Axis::HorizontalScroll
-                } else {
-                    axis
-                };
-                let axis_modifier = match axis {
-                    wl_pointer::Axis::VerticalScroll => state.vertical_modifier,
-                    wl_pointer::Axis::HorizontalScroll => state.horizontal_modifier,
-                    _ => 1.0,
-                };
-
-                let scroll_delta = ensure_option(&mut state.discrete_scroll_delta, point(0.0, 0.0));
-                match axis {
-                    wl_pointer::Axis::VerticalScroll => {
-                        scroll_delta.y += discrete as f32 * axis_modifier * SCROLL_LINES;
-                    }
-                    wl_pointer::Axis::HorizontalScroll => {
-                        scroll_delta.x += discrete as f32 * axis_modifier * SCROLL_LINES;
-                    }
-                    _ => unreachable!(),
+            wl_pointer::Event::AxisDiscrete { axis: WEnum::Value(axis), discrete } => {
+                if let Some(axis) = ScrollAxis::from_wayland(axis) {
+                    state.native_scroll.detents(axis, f64::from(discrete));
                 }
             }
-            wl_pointer::Event::AxisValue120 {
-                axis: WEnum::Value(axis),
-                value120,
-            } => {
-                state.scroll_event_received = true;
-                let axis = if state.modifiers.shift {
-                    wl_pointer::Axis::HorizontalScroll
-                } else {
-                    axis
-                };
-                let axis_modifier = match axis {
-                    wl_pointer::Axis::VerticalScroll => state.vertical_modifier,
-                    wl_pointer::Axis::HorizontalScroll => state.horizontal_modifier,
-                    _ => unreachable!(),
-                };
-
-                let scroll_delta = ensure_option(&mut state.discrete_scroll_delta, point(0.0, 0.0));
-                let wheel_percent = value120 as f32 / 120.0;
-                match axis {
-                    wl_pointer::Axis::VerticalScroll => {
-                        scroll_delta.y += wheel_percent * axis_modifier * SCROLL_LINES;
-                    }
-                    wl_pointer::Axis::HorizontalScroll => {
-                        scroll_delta.x += wheel_percent * axis_modifier * SCROLL_LINES;
-                    }
-                    _ => unreachable!(),
+            wl_pointer::Event::AxisValue120 { axis: WEnum::Value(axis), value120 } => {
+                if let Some(axis) = ScrollAxis::from_wayland(axis) {
+                    state.native_scroll.detents(axis, f64::from(value120) / 120.0);
+                }
+            }
+            wl_pointer::Event::AxisStop { axis: WEnum::Value(axis), .. } => {
+                if let Some(axis) = ScrollAxis::from_wayland(axis) {
+                    state.native_scroll.stop(axis);
                 }
             }
             wl_pointer::Event::Frame => {
-                if state.scroll_event_received {
-                    state.scroll_event_received = false;
-                    let continuous = state.continuous_scroll_delta.take();
-                    let discrete = state.discrete_scroll_delta.take();
-                    if let Some(continuous) = continuous {
-                        if let Some(window) = state.mouse_focused_window.clone() {
-                            let input = PlatformInput::ScrollWheel(ScrollWheelEvent {
-                                position: state.mouse_location.unwrap(),
-                                delta: ScrollDelta::Pixels(continuous),
-                                modifiers: state.modifiers,
-                                touch_phase: TouchPhase::Moved,
-                            });
-                            drop(state);
-                            window.dispatch_input(input);
-                        }
-                    } else if let Some(discrete) = discrete
-                        && let Some(window) = state.mouse_focused_window.clone()
-                    {
-                        let input = PlatformInput::ScrollWheel(ScrollWheelEvent {
-                            position: state.mouse_location.unwrap(),
-                            delta: ScrollDelta::Lines(discrete),
-                            modifiers: state.modifiers,
-                            touch_phase: TouchPhase::Moved,
-                        });
-                        drop(state);
-                        window.dispatch_input(input);
+                if !state.native_scroll.has_pending_frame() {
+                    return;
+                }
+                let shift = state.modifiers.shift;
+                let samples = state.native_scroll.finish(shift, SCROLL_LINES);
+                if samples[0].is_none() {
+                    return;
+                }
+                if let (Some(window), Some(position)) =
+                    (state.mouse_focused_window.clone(), state.mouse_location)
+                {
+                    let modifiers = state.modifiers;
+                    drop(state);
+                    for sample in samples.into_iter().flatten() {
+                        let (delta, touch_phase) = match sample {
+                            ScrollSample::Lines([x, y]) => (ScrollDelta::Lines(point(x, y)), TouchPhase::Moved),
+                            ScrollSample::Pixels([x, y], phase) => (ScrollDelta::Pixels(point(px(x), px(y))), phase),
+                        };
+                        window.dispatch_input(PlatformInput::ScrollWheel(ScrollWheelEvent {
+                            position, delta, modifiers, touch_phase,
+                        }));
                     }
+                } else {
+                    state.native_scroll.reset();
                 }
             }
             _ => {}
